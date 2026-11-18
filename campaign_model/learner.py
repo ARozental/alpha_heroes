@@ -817,11 +817,13 @@ class CampaignLearner:
 				print(f"campaign: FAILURE: the updates are HELD at version {self.version} ({self.held}); {self.held_updates} updates' games dropped since. A restart lifts the hold", flush=True)
 			return False
 		started, memory = time.time(), [("waited", rss_gb())]
+		marks = [("waited", time.perf_counter())]  # (each stage's moment: the seconds between them on the memory line)
 		unread = [game for game, _ in games if not restore_inputs(game)]  # (strip_inputs: only their spool files had them)
 		if unread:
 			games = [(game, info) for game, info in games if not any(game is u for u in unread)]
 			unspool(unread)
 		memory.append(("taken", rss_gb()))
+		marks.append(("taken", time.perf_counter()))
 		played = []
 		for game, _ in games:
 			game.all_decisions = game.decisions  # (the foresight's labels count record serials: the battles' point at them)
@@ -836,6 +838,7 @@ class CampaignLearner:
 		starts = critic_day_starts(self.critic, played, self.model_lock, self.empire) if getattr(self, "critic", None) is not None else day_starts(self.model, played, self.model_lock)
 		trust, (weight, outcome) = self.grade_trust(), self.end_credit()
 		memory.append(("starts", rss_gb()))
+		marks.append(("starts", time.perf_counter()))
 		foresight = [] if self.kwargs.get("architecture") == "v2" else None  # (v2's foresight labels, each game's)
 		sets = [] if getattr(self.config, "nk2_advice", 0) > 0 else None  # (the teacher's entries beyond the advice's: advice.teacher_sets)
 		decisions, targets, labels, growth, returns, advantages, errors, players, forecasts, row = [], [], [], [], [], [], [], [], [], Counter()
@@ -936,6 +939,7 @@ class CampaignLearner:
 		if not decisions:
 			return False
 		memory.append(("labels", rss_gb()))
+		marks.append(("labels", time.perf_counter()))
 		self._note_head_ev(forecasts)  # (for the next update's grades: these were graded by the trust before them)
 		targets, labels, growth = np.concatenate(targets), np.concatenate(labels), np.concatenate(growth)
 		gather_weight = self.gather_weight_now()
@@ -1039,6 +1043,7 @@ class CampaignLearner:
 			row.update(self._note_segments(decisions, surprises, np.concatenate(streams[0]), np.concatenate(hidden) if hidden else None))
 		self._relabel_waiting()
 		memory.append(("updated", rss_gb()))
+		marks.append(("updated", time.perf_counter()))
 		features = getattr(self.model, "features", None)
 		if features is not None and hasattr(features, "correction_values"):  # (2026-11-15: the new bounded corrections, each update)
 			values = features.correction_values()
@@ -1048,6 +1053,7 @@ class CampaignLearner:
 					self.writer.add_scalar(f"campaign_corrections/{name}", value, self.version)
 		self._log(epoch, games, decisions, row, metrics, time.time() - started)
 		memory.append(("logged", rss_gb()))
+		marks.append(("logged", time.perf_counter()))
 		# The update's freed memory back to the system: glibc kept it, and the trainer climbed from ~4 GB after each
 		# restart to 11-14 GB within ~4 updates (2026-11-01), memory the games here could not have. Every name holding the
 		# update's games or their arrays goes first (2026-11-14, the heap census: `played` and the loops' last `game` kept
@@ -1058,8 +1064,10 @@ class CampaignLearner:
 		if self.device.type == "cuda" and hasattr(torch._C, "_host_emptyCache"):
 			torch._C._host_emptyCache()  # (the pinned staging's cached blocks: the trainer held 1.85 GB of such mappings)
 		memory.append(("trimmed", rss_gb()))
+		marks.append(("trimmed", time.perf_counter()))
 		if all(value == value for _, value in memory):
 			print("campaign memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
+		print("campaign stages (seconds): " + "  ".join(f"{b[0]} {b[1] - a[1]:.1f}" for a, b in zip(marks, marks[1:])), flush=True)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: TensorBoard's critic/ set)
 			for name, key in (("unexplained_own", "critic_unexplained_own"), ("unexplained_pool", "critic_unexplained_pool"), ("loss_own", "critic_loss_own_last"), ("loss_pool", "critic_loss_pool_last"), ("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool")):
 				if key in metrics and float(metrics[key]) == float(metrics[key]):
