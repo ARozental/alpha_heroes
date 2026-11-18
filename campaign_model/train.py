@@ -1115,59 +1115,82 @@ def critic_unexplained(out, rows, targets, valid):
 CRITIC_HEADS = ("V2", "V5", "V7", "G2", "G5", "G7", "Vend")
 
 
-def critic_head_fit(out, rows, phi, targets, share_valid, growth=None, growth_valid=None, end=None, end_valid=None):
+def critic_head_fit(out, rows, phi, targets, share_valid, growth=None, growth_valid=None, end=None, end_valid=None, head_w=None):
 	"""{head: its fresh excess loss over a constant guess's (each head's mean target in these rows)} for V2 V5 V7 (the
-	share heads), G2 G5 G7 (growth on the loss's 0..1 scale, over these rows' Phi) and Vend: 1 no fit, 0 exact; nan with
-	no graded row (e5 for the user, 2026-11-18: per-head charts)."""
-	def fit(logits, t, v):
+	share heads), G2 G5 G7 (growth on the loss's 0..1 scale, over these rows' Phi) and Vend, and "total": the seven at
+	the loss's head weights (head_w, 1 each without), sum of excess over sum of the guess's: 1 no fit, 0 exact; nan with
+	no graded row (e5 for the user, 2026-11-18: every output's unexplained share and the weighted total)."""
+	parts = []  # (head, its excess, the guess's excess, its weight)
+
+	def fit(names, logits, t, v, weights):
 		v = v.float()
 		count = v.sum(dim=0)
 		mean = (t * v).sum(dim=0) / count.clamp(min=1)
 		guess = torch.logit(mean.clamp(1e-4, 1 - 1e-4)).expand_as(t)
 		ours = (excess_loss(logits.float(), t) * v).sum(dim=0) / count.clamp(min=1)
 		base = (excess_loss(guess, t) * v).sum(dim=0) / count.clamp(min=1)
-		return [float(o / b) if c > 0 and b > 1e-6 else float("nan") for o, b, c in zip(ours.tolist(), base.tolist(), count.tolist())]
+		for k, name in enumerate(names):
+			if count[k] > 0:
+				parts.append((name, float(ours[k]), float(base[k]), float(weights[k]) if weights is not None else 1.0))
+			else:
+				parts.append((name, float("nan"), float("nan"), 0.0))
 
+	weight = lambda key: head_w[key].float().tolist() if head_w is not None and key in head_w else None  # noqa: E731
 	out_rows = {k: v[rows] for k, v in out.items() if torch.is_tensor(v) and v.shape[:1] == phi.shape[:1]}
-	result = dict(zip(CRITIC_HEADS[:3], fit(out_rows["value_logit"], targets[rows], share_valid[rows])))
+	fit(CRITIC_HEADS[:3], out_rows["value_logit"], targets[rows], share_valid[rows], weight("w:share"))
 	if growth is not None and "growth_logit" in out_rows:
 		now = phi[rows].float().clamp(min=PHI_FLOOR).log().unsqueeze(-1)
 		scaled = ((growth[rows] - now).clamp(-GROWTH_CAP, GROWTH_CAP) + GROWTH_CAP) / (2 * GROWTH_CAP)
-		result.update(zip(CRITIC_HEADS[3:6], fit(out_rows["growth_logit"], scaled, growth_valid[rows])))
+		fit(CRITIC_HEADS[3:6], out_rows["growth_logit"], scaled, growth_valid[rows], weight("w:growth"))
 	if end is not None and "end_logit" in out_rows:
-		result["Vend"] = fit(out_rows["end_logit"].unsqueeze(-1), end[rows].unsqueeze(-1), end_valid[rows].unsqueeze(-1))[0]
+		fit(CRITIC_HEADS[6:], out_rows["end_logit"].unsqueeze(-1), end[rows].unsqueeze(-1), end_valid[rows].unsqueeze(-1), weight("w:end"))
+	result = {name: (ours / base if base > 1e-6 else float("nan")) for name, ours, base, _ in parts}
+	graded = [(o, b, w) for _, o, b, w in parts if w > 0 and o == o and b == b]
+	total_base = sum(w * b for _, b, w in graded)
+	result["total"] = sum(w * o for o, _, w in graded) / total_base if total_base > 1e-6 else float("nan")
 	return result
 
 
-def head_stats(prefix, fits):
-	"""{"critic_heads/<head>_<prefix>": value} of critic_head_fit's dict (TensorBoard's critic_heads/)."""
-	return {f"critic_heads/{head}_{prefix}": value for head, value in fits.items()}
+def head_stats(rows, fits, visible=False):
+	"""{"critic_heads/unexplained_[visible_]<head>_<rows>": value} of critic_head_fit's dict (TensorBoard's critic_heads/;
+	the privileged head's unprefixed)."""
+	return {f"critic_heads/unexplained_{'visible_' if visible else ''}{head}_{rows}": value for head, value in fits.items()}
 
 
-def critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, head_w, growth_weight, share_now=None):
+def excess_head_loss(logits, targets, valid):
+	"""[heads] each head's EXCESS cross-entropy (excess_loss: the cross-entropy less the targets' own entropy, a constant
+	of the targets with no gradient through it) over the rows that have a target: 0 when it predicts them exactly."""
+	return (excess_loss(logits, targets) * valid).sum(dim=0) / valid.sum(dim=0).clamp(min=1)
+
+
+def critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, head_w, growth_weight, share_now=None, raw=False):
 	"""The critic's loss on its rows: the share heads, the growth heads (our value's log growth on their 0..1 scale) and
-	V_end, each at the update's head weight (head_w, config.head_scale) where it has one, their mean. share_now (the free
-	head's, critic.FreeHead): our true share's logit as the day began [B], its guess out["share_now_logit"] graded as a
-	share head is (cross-entropy on the 0..1 share) at critic.FREE_SHARE_AUX_WEIGHT x the share heads' mean weight."""
+	V_end, each at the update's head weight (head_w, config.head_scale) where it has one, their mean. Each head's term is
+	its EXCESS cross-entropy (the user, 2026-11-18: "the current loss minus the 'perfect answer' ... inside the graph"):
+	0 for a perfect critic, the gradient the cross-entropy's; raw=True: the cross-entropy itself (logged for a restart,
+	so the series join). share_now (the visible head's, critic.FreeHead): our true share's logit as the day began [B],
+	its guess out["share_now_logit"] graded as a share head is at critic.FREE_SHARE_AUX_WEIGHT x the share heads' mean
+	weight."""
 	from .critic import FREE_SHARE_AUX_WEIGHT
 
-	share = head_loss(out["value_logit"], targets, share_valid)
+	head_loss_ = head_loss if raw else excess_head_loss
+	share = head_loss_(out["value_logit"], targets, share_valid)
 	total = (share * head_w["w:share"]).sum() if head_w is not None and "w:share" in head_w else share.sum()
 	heads = float(c.N_VALUE_OFFSETS)
 	if share_now is not None and "share_now_logit" in out:
 		known = torch.isfinite(share_now).float().unsqueeze(-1)
 		truth = torch.sigmoid(share_now.float().nan_to_num(0.0).clamp(-10.0, 10.0)).unsqueeze(-1)
-		guessed = head_loss(out["share_now_logit"].float().unsqueeze(-1), truth, known)
+		guessed = head_loss_(out["share_now_logit"].float().unsqueeze(-1), truth, known)
 		weight = head_w["w:share"].float().mean() if head_w is not None and "w:share" in head_w else 1.0
 		total = total + FREE_SHARE_AUX_WEIGHT * weight * guessed.sum()
 	if growth is not None:
 		now = phi.detach().clamp(min=PHI_FLOOR).log().unsqueeze(-1)
 		scaled = ((growth - now).clamp(-GROWTH_CAP, GROWTH_CAP) + GROWTH_CAP) / (2 * GROWTH_CAP)
-		grown = head_loss(out["growth_logit"], scaled, growth_valid)
+		grown = head_loss_(out["growth_logit"], scaled, growth_valid)
 		total = total + ((grown * head_w["w:growth"]).sum() if head_w is not None and "w:growth" in head_w else growth_weight * grown.sum())
 		heads += growth_weight * c.N_VALUE_OFFSETS
 	if end is not None:
-		ended = head_loss(out["end_logit"].unsqueeze(-1), end.unsqueeze(-1), end_valid.unsqueeze(-1))
+		ended = head_loss_(out["end_logit"].unsqueeze(-1), end.unsqueeze(-1), end_valid.unsqueeze(-1))
 		total = total + ((ended * head_w["w:end"]).sum() if head_w is not None and "w:end" in head_w else ended.sum())
 		heads += 1.0
 	return total / heads
@@ -1218,12 +1241,16 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		h_rows = torch.arange(h_m, device=device)
 		stats["critic_unexplained_pool_heldout"] = critic_unexplained(h_out, h_rows, h_t["targets"], h_t["share_valid"])
 		h_args = (h_t["growth"], h_t["growth_valid"], h_t["end"], h_t["end_valid"])
-		stats.update(head_stats("heldout_privileged", critic_head_fit(h_out, h_rows, h_phi, h_t["targets"], h_t["share_valid"], *h_args)))
+		stats.update(head_stats("heldout", critic_head_fit(h_out, h_rows, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w=head_w)))
+		with torch.no_grad():  # (the loss on the held-out rows before the steps: 0 a perfect critic)
+			h_sl = h_t["share_logit"].float()
+			stats["critic_loss_pool_heldout"] = float(critic_loss(h_out, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight))
 		if hasattr(cm, "free"):
 			with torch.no_grad():
 				h_free = cm.free(h_hidden, h_players)
-				stats["critic_unexplained_free_pool_heldout"] = critic_unexplained(h_free, h_rows, h_t["targets"], h_t["share_valid"])
-				stats.update(head_stats("heldout_free", critic_head_fit(h_free, h_rows, h_phi, h_t["targets"], h_t["share_valid"], *h_args)))
+				stats["critic_unexplained_visible_pool_heldout"] = critic_unexplained(h_free, h_rows, h_t["targets"], h_t["share_valid"])
+				stats.update(head_stats("heldout", critic_head_fit(h_free, h_rows, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w=head_w), visible=True))
+				stats["critic_loss_visible_pool_heldout"] = float(critic_loss(h_free, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight, share_now=h_sl))
 		stats["critic_rows_pool_heldout"] = int(h_m)
 		del h_t, h_hidden, h_phi, h_out
 	if pool is not None and len(pool["decisions"]):
@@ -1232,13 +1259,13 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		stats["critic_unexplained_pool"] = critic_unexplained(p_out, torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
 		if hasattr(cm, "free"):
 			with torch.no_grad():
-				stats["critic_unexplained_free_pool"] = critic_unexplained(cm.free(p_hidden), torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
+				stats["critic_unexplained_visible_pool"] = critic_unexplained(cm.free(p_hidden), torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
 		perm = np.random.permutation(m)
 		pool_chunks = [perm[i : i + size] for i in range(0, m, size)]
 		pool_iter = _prefetched(pool_chunks, decode_pool, device, threads=config.decode_threads)
 		stats["critic_rows_pool"] = int(m)
 	cm.train()
-	losses = {"own": [], "pool": [], "free_own": [], "free_pool": []}
+	losses = {name: [] for name in ("own", "pool", "visible_own", "visible_pool", "raw_own", "raw_pool")}
 	oom = crit.get("oom") if isinstance(crit.get("oom"), dict) else {"retries": 0}
 
 	def step_rows(name, idx, x):
@@ -1256,10 +1283,13 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 				r, mk, sl = pool_t["rivals"][idx], pool_t["mask"][idx], pool_t["share_logit"][idx].float()
 				raw = cm.head(h, p_hidden[r], mk, sl, rival_extra(p.detach().float(), p_phi[r], mk))
 				t, sv, g, gv, e, ev = pool_t["targets"][idx], pool_t["share_valid"][idx], pool_t["growth"][idx], pool_t["growth_valid"][idx], pool_t["end"][idx], pool_t["end_valid"][idx]
-			loss = critic_loss(cm.outputs(raw.float(), sl), p, t, sv, g, gv, e, ev, head_w, config.growth_weight)
-			if hasattr(cm, "free"):  # (the free head: the same rows, targets and weights, from the body's state alone)
+			out_p = cm.outputs(raw.float(), sl)
+			loss = critic_loss(out_p, p, t, sv, g, gv, e, ev, head_w, config.growth_weight)
+			with torch.no_grad():  # (the raw cross-entropy, logged for one restart so the series join: progress.csv)
+				losses[f"raw_{name}"].append(float(critic_loss({k: v.detach() for k, v in out_p.items()}, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, raw=True)))
+			if hasattr(cm, "free"):  # (the visible head: the same rows, targets and weights, from the body's state alone)
 				free_loss = critic_loss(cm.free(h, x.get("g_players")), p, t, sv, g, gv, e, ev, head_w, config.growth_weight, share_now=sl)
-				losses[f"free_{name}"].append(float(free_loss.detach()))
+				losses[f"visible_{name}"].append(float(free_loss.detach()))
 				losses[name].append(float(loss.detach()))  # (critic_loss_own / _pool: the privileged head's alone, as before)
 				loss = loss + free_loss
 			opt.zero_grad(set_to_none=True)
@@ -1298,8 +1328,15 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		if values:
 			q = max(1, len(values) // 4)
 			stats[f"critic_loss_{name}_first"], stats[f"critic_loss_{name}_last"] = float(np.mean(values[:q])), float(np.mean(values[-q:]))
-			if not name.startswith("free_"):
+			stats[f"critic_loss_{name}_mean"] = float(np.mean(values))  # (the whole pass's, less noisy than a quarter's)
+			if name in ("own", "pool"):
 				stats[f"critic_steps_{name}"] = len(values)
+				stats[f"critic_pass_{name}"] = [round(v, 4) for v in values]  # (each minibatch's loss in order: the log's pass line)
+	if heldout is not None and len(heldout["decisions"]):  # (the held-out tenth again after the steps: does the pass's gain reach games it never saw?)
+		h_t, h_hidden, h_phi, _, h_m = pool_states(cm, heldout, device, config, oom=crit.get("oom"))
+		h_out = critic_outputs(cm, h_hidden, h_phi, h_t["rivals"], h_t["mask"], h_t["share_logit"].float())
+		stats["critic_unexplained_pool_heldout_after"] = critic_unexplained(h_out, torch.arange(h_m, device=device), h_t["targets"], h_t["share_valid"])
+		del h_t, h_hidden, h_phi, h_out
 	return stats
 
 
@@ -1923,13 +1960,7 @@ def ppo_update(
 		critic_stats["critic_unexplained_own"] = critic_unexplained(c_out, own_rows, targets_t, share_valid)
 		if hasattr(cm, "free"):  # (the free head's change heads need no prior: share_target "change"'s)
 			with torch.no_grad():
-				critic_stats["critic_unexplained_free_own"] = critic_unexplained(cm.free(c_hidden_all), own_rows, targets_t, share_valid)
-		with torch.no_grad():  # (the per-head readings on our rows: TensorBoard's critic_heads/)
-			g_args = (growth_t, growth_valid) if growth is not None else (None, None)
-			e_args = (end_t, end_valid) if end is not None else (None, None)
-			critic_stats.update(head_stats("own_privileged", critic_head_fit(c_out, own_rows, c_phi_all, targets_t, share_valid, *g_args, *e_args)))
-			if hasattr(cm, "free"):
-				critic_stats.update(head_stats("own_free", critic_head_fit(cm.free(c_hidden_all, c_players_all), own_rows, c_phi_all, targets_t, share_valid, *g_args, *e_args)))
+				critic_stats["critic_unexplained_visible_own"] = critic_unexplained(cm.free(c_hidden_all), own_rows, targets_t, share_valid)
 		# The value readings from the critic, not the policy's dead heads (the audit of 2026-11-18): value_fresh and
 		# value_unexplained over every row of the update (the update line, the value-loss guard's input)
 		with torch.no_grad():
@@ -2285,6 +2316,12 @@ def ppo_update(
 	gpu_mb = max(gpu_mb, gpu_held(device, release=True))  # (CUDA: the peak logged, the cache released: the other GPU process keeps its headroom)
 	if crit is not None:  # (the critic's own steps: its rows of this update and the pool's)
 		crit["oom"] = c_oom
+		with torch.no_grad():  # (the per-head readings on our rows, before the critic's steps as the prepass read them, at the update's head weights: TensorBoard's critic_heads/)
+			g_args = (growth_t, growth_valid) if growth is not None else (None, None)
+			e_args = (end_t, end_valid) if end is not None else (None, None)
+			critic_stats.update(head_stats("own", critic_head_fit(c_out, own_rows, c_phi_all, targets_t, share_valid, *g_args, *e_args, head_w=head_w)))
+			if hasattr(cm, "free"):
+				critic_stats.update(head_stats("own", critic_head_fit(cm.free(c_hidden_all, c_players_all), own_rows, c_phi_all, targets_t, share_valid, *g_args, *e_args, head_w=head_w), visible=True))
 		critic_stats.update(train_critic(cm, crit, config, own_rows, c_hidden_all, c_phi_all, c_rivals, c_mask, c_share, targets_t, share_valid,
 			growth_t if growth is not None else None, growth_valid if growth is not None else None, end_t if end is not None else None, end_valid if end is not None else None,
 			head_w, lambda chunks: _prefetched(chunks, decode, device, fed, config.decode_threads), model_inputs, device))

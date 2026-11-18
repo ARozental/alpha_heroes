@@ -98,6 +98,10 @@ LOSS_SCALE_MEMORY = 0.9  # (each term's log gradient norm, averaged over ~10 upd
 # 0.33-0.47 against 0.15 and its weight fell 356 -> 146; the 7-day growth heads' explained variance 0.40-0.45 -> 0.19-0.23,
 # and ~100 updates later it had won back half (2026-11-05)
 VALUE_SHARE_CAP = 3.0
+CRITIC_COLUMNS = (  # (progress.csv's critic columns: the loss and its raw cross-entropy side by side for a restart, e5 2026-11-18)
+	"critic_loss_own_mean", "critic_loss_raw_own_mean", "critic_loss_pool_mean", "critic_loss_raw_pool_mean", "critic_loss_pool_heldout",
+	"critic_unexplained_own", "critic_unexplained_pool_heldout",
+)
 COLUMNS = [
 	"version", "epoch", "games", "decisions", "dropped_old", "unsound", "credited", "days", "players", "phi_end", "heroes", "label_mean", "price_mean",
 	"trust", "credit_trust", "end_credit", "policy_loss", "value_loss", "value_loss_weighted", "value_loss_fresh", "entropy", "below_floor", "kl", "last_kl", "teacher_kl", "teacher_weight", "advised", "teacher_agree", "teacher_ce", "teacher_outside", "clip_fraction", "grad_norm", "steps", "learning_rate",
@@ -151,6 +155,7 @@ COLUMNS = [
 	# (config.end_week_share, deploy 75: the end credit's week share this update used, and the share of the update's rows
 	# with no end credit)
 	"end_week_share", "end_credit_none",
+	*CRITIC_COLUMNS,
 ]
 TYPE_PARTS = ("blend", "seven", "end")  # (config.type_evidence: the policy's credit as blended, its 7-day part, its end part)
 TYPE_SHOWN = ("ARMY", "UPGRADE", "HIRE", "BUILD", "END", "RECRUIT", "MOVE", "TRAVEL", "MULTI")  # (the log line's types, in this order)
@@ -197,25 +202,6 @@ def value_shared_now(config, version):
 	if shared >= 1.0 or version < start:
 		return 1.0
 	return max(shared, 1.25 ** -(version - start + 1))
-
-
-def profiled(call, top=14):
-	"""call() under cProfile; its costliest calls by cumulative seconds, one line: "<seconds> <file:line(function)>" each.
-	The call's exception, if any, goes on after the profile is read."""
-	import cProfile
-	import io
-	import pstats
-
-	profile = cProfile.Profile()
-	profile.enable()
-	try:
-		call()
-	finally:
-		profile.disable()
-	text = io.StringIO()
-	stats = pstats.Stats(profile, stream=text).sort_stats("cumulative")
-	rows = sorted(stats.stats.items(), key=lambda kv: -kv[1][3])[:top]
-	return " | ".join(f"{ct:.2f} {Path(f).name}:{line}({name})" for (f, line, name), (_, _, _, ct, _) in rows)
 
 
 def mirror_empire(critic_body, model):
@@ -467,7 +453,6 @@ class CampaignLearner:
 		# the checkpoint ("critic", "critic_optimizer"), never served; the policy's link_map trains toward its states
 		self.critic = self.critic_optimizer = None
 		self.critic_pool_files, self.critic_pool_heldout = [], []
-		self._log_profiled = False  # (the first update of this process profiles its log step: _step)
 		if getattr(config, "critic_net", False):
 			from .critic import Critic, critic_kwargs, critic_optimizer, load_critic
 
@@ -1110,11 +1095,7 @@ class CampaignLearner:
 			if getattr(self, "writer", None) is not None:
 				for name, value in values.items():
 					self.writer.add_scalar(f"campaign_corrections/{name}", value, self.version)
-		if getattr(self, "_log_profiled", True) is False:  # (once a process: the log step's costliest calls, 12-15 s an update on joint9)
-			self._log_profiled = True
-			print("campaign log step profile (cumulative s): " + profiled(lambda: self._log(epoch, games, decisions, row, metrics, time.time() - started)), flush=True)
-		else:
-			self._log(epoch, games, decisions, row, metrics, time.time() - started)
+		self._log(epoch, games, decisions, row, metrics, time.time() - started)
 		memory.append(("logged", rss_gb()))
 		marks.append(("logged", time.perf_counter()))
 		# The update's freed memory back to the system: glibc kept it, and the trainer climbed from ~4 GB after each
@@ -1139,12 +1120,14 @@ class CampaignLearner:
 			if heads:
 				print("campaign critic heads (unexplained, 1 none): " + "  ".join(f"{k[len('critic_heads/'):]} {float(metrics[k]):.3f}" for k in sorted(heads)), flush=True)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: TensorBoard's critic/ set)
-			for name, key in (("unexplained_own", "critic_unexplained_own"), ("unexplained_pool", "critic_unexplained_pool"), ("unexplained_free_own", "critic_unexplained_free_own"), ("unexplained_free_pool", "critic_unexplained_free_pool"), ("unexplained_pool_heldout", "critic_unexplained_pool_heldout"), ("unexplained_free_pool_heldout", "critic_unexplained_free_pool_heldout"), ("loss_free_own", "critic_loss_free_own_last"), ("loss_free_pool", "critic_loss_free_pool_last"), ("loss_own", "critic_loss_own_last"), ("loss_pool", "critic_loss_pool_last"), ("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool")):
+			for name, key in CRITIC_CHARTS:
 				if key in metrics and float(metrics[key]) == float(metrics[key]):
 					self.writer.add_scalar(f"critic/{name}", float(metrics[key]), self.version)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: the critic's and the link's readings)
-			keys = ("critic_unexplained_own", "critic_unexplained_pool", "critic_unexplained_pool_heldout", "critic_unexplained_free_own", "critic_unexplained_free_pool", "critic_unexplained_free_pool_heldout", "critic_rows_pool_heldout", "critic_loss_free_own_last", "critic_loss_free_pool_last", "critic_loss_own_first", "critic_loss_own_last", "critic_loss_pool_first", "critic_loss_pool_last", "critic_rows_own", "critic_rows_pool", "critic_steps_own", "critic_steps_pool", "critic_oom_retries", "link_loss", "policy", "last_kl", "kl_target")
+			keys = CRITIC_LINE
 			print("campaign critic: " + "  ".join(f"{k} {float(metrics[k]):.4g}" for k in keys if k in metrics), flush=True)
+			if "critic_pass_pool" in metrics or "critic_pass_own" in metrics:  # (each minibatch's loss in order, e5's question of 2026-11-18)
+				print(f"campaign critic pass (each minibatch's loss): own {metrics.get('critic_pass_own')}  pool {metrics.get('critic_pass_pool')}", flush=True)
 		if self.device.type == "cuda":  # (the allocator's live tensors and its reserve, and what the card has left)
 			free, total = torch.cuda.mem_get_info(self.device)
 			print(f"campaign gpu memory (GB): allocated {torch.cuda.memory_allocated(self.device) / 2**30:.1f}  reserved {torch.cuda.memory_reserved(self.device) / 2**30:.1f}  card free {free / 2**30:.1f} of {total / 2**30:.1f}", flush=True)
@@ -1283,6 +1266,7 @@ class CampaignLearner:
 		return self.config.end_credit_max * trust, share
 
 	def _log(self, epoch, games, decisions, sums, metrics, seconds):
+		parts = [("start", time.perf_counter())]  # (the log step's parts timed: "campaign log step (seconds)")
 		n = len(decisions)
 		turn = [d for d in decisions if d.action_type >= 0]
 		types = Counter(c.ActionType(d.action_type).name.lower() for d in turn)
@@ -1382,11 +1366,13 @@ class CampaignLearner:
 			**{f"failure_{k}": v for k, v in failure_modes(decisions, moves_limit=3000).items()},  # dumb decisions (failures.py; the meetings' over ~3k moves)
 			"kinds": " ".join(f"{k}:{n}" for k, n in sorted(Counter(c.DecisionKind(d.kind).name for d in decisions).items())),
 			"no_effect_types": " ".join(f"{t}:{n}" for t, n in sorted(Counter(c.ActionType(d.action_type).name for d in decisions if d.flags & NO_EFFECT).items())),
-			**{name: metrics.get(name, float("nan")) for name in (*FORESIGHT_COLUMNS, "grad_shared_main", "grad_shared_foresight", "grad_shared_cosine", "grad_dead_share", *GRADIENT_COLUMNS) if name != "teacher_set_agree"},
+			**{name: metrics.get(name, float("nan")) for name in (*CRITIC_COLUMNS, *FORESIGHT_COLUMNS, "grad_shared_main", "grad_shared_foresight", "grad_shared_cosine", "grad_dead_share", *GRADIENT_COLUMNS) if name != "teacher_set_agree"},
 			"teacher_set_agree": sums["set_agree"] / sums["set_advised"] if sums.get("set_advised") else float("nan"),  # (ours one of the teacher's entries: its advice's or a set's)
 		}
+		parts.append(("row", time.perf_counter()))
 		with self.progress.open("a", newline="") as f:
 			csv.writer(f).writerow([round(row[k], 6) if isinstance(row[k], float) else row[k] for k in COLUMNS])
+		parts.append(("csv", time.perf_counter()))
 		if row.get("decisions_per_player_day", float("nan")) == row.get("decisions_per_player_day", float("nan")):
 			self.writer.add_scalar("campaign/decisions_per_player_day", row["decisions_per_player_day"], self.version)
 		if row["value_loss_fresh"] == row["value_loss_fresh"]:  # the eval tab's (battle_model/train.py VALUE_LOSS_TAB)
@@ -1438,19 +1424,25 @@ class CampaignLearner:
 			print("campaign noise scale (decisions, the batch where a term's gradient noise equals its signal): " + "  ".join(f"{name} {scale:.0f}" for name, scale in noise.items()), flush=True)
 		if "end_check" in sums:  # (how far the end credit's step part is used: 1 all of it, 0 its week part alone)
 			self.writer.add_scalar("campaign/end_check", sums["end_check"], self.version)
+		parts.append(("readings", time.perf_counter()))
 		for skill, (picked, offered) in skill_picks(decisions).items():  # (how often each skill is taken when offered)
 			self.writer.add_scalar(f"campaign_skills/{skill}", picked / offered, self.version)
+		parts.append(("skills", time.perf_counter()))
 		turns = max(1, sum(1 for d in decisions if d.action_type >= 0))
 		for what, (count, rise) in cast_report(game for game, _ in games).items():  # (each spell's share of the turn decisions, V7's rise after it)
 			self.writer.add_scalar(f"campaign_casts/{what}", count / turns, self.version)
 			if rise == rise:
 				self.writer.add_scalar(f"campaign_casts/{what}_v7_rise", rise, self.version)
+		parts.append(("casts", time.perf_counter()))
 		for key in COLUMNS[2:]:
 			value = row[key]
 			if isinstance(value, (int, float)) and not isinstance(value, bool) and value == value:
 				group = "campaign_actions/" + key[6:] if key.startswith("share_") else "campaign_failures/" + key[8:] if key.startswith("failure_") else "campaign/" + key
 				self.writer.add_scalar(group, value, self.version)
+		parts.append(("columns", time.perf_counter()))
 		self.writer.flush()
+		parts.append(("flush", time.perf_counter()))
+		print("campaign log step (seconds): " + "  ".join(f"{b[0]} {b[1] - a[1]:.1f}" for a, b in zip(parts, parts[1:])), flush=True)
 		privileged_note = f", privileged {metrics['value_unexplained_privileged']:.2f}" if "value_unexplained_privileged" in metrics else ""
 		print(
 			f"campaign {self.version:4d}  games {row['games']}  decisions {n}  days {row['days']:.1f}  Φ at the end {row['phi_end']:.0f}  heroes {row['heroes']:.2f}"
@@ -1965,6 +1957,30 @@ def gpu_mode(path=None):
 		return 95
 
 
+# TensorBoard's critic/ charts (e5 for the user, 2026-11-18: names that explain themselves): (chart, metric). "visible":
+# the unprivileged head (critic.FreeHead), from what the policy can see; the privileged head's unprefixed. Losses: the
+# whole pass's mean, beside the floor the targets' own entropy sets (loss - floor: what the head can still gain). The
+# pool's unexplained on its held-out tenth only (its trained rows' reading is in the log line, not charted); _after: the
+# held-out tenth again after the pass's steps
+CRITIC_CHARTS = (
+	("unexplained_own", "critic_unexplained_own"), ("unexplained_pool_heldout", "critic_unexplained_pool_heldout"),
+	("unexplained_pool_heldout_after", "critic_unexplained_pool_heldout_after"),
+	("unexplained_visible_own", "critic_unexplained_visible_own"), ("unexplained_visible_pool_heldout", "critic_unexplained_visible_pool_heldout"),
+	# (the critic's loss: each head's cross-entropy less its targets' own entropy, 0 a perfect critic (train.critic_loss);
+	# ours: the pass's mean, the held-out tenth's before the steps)
+	("loss_own", "critic_loss_own_mean"), ("loss_pool_heldout", "critic_loss_pool_heldout"),
+	("loss_visible_own", "critic_loss_visible_own_mean"), ("loss_visible_pool_heldout", "critic_loss_visible_pool_heldout"),
+	("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool"),
+)
+CRITIC_LINE = (  # (the log's "campaign critic:" line; _raw: the cross-entropy before the floor came off, for one restart)
+	"critic_unexplained_own", "critic_unexplained_pool", "critic_unexplained_pool_heldout", "critic_unexplained_pool_heldout_after",
+	"critic_unexplained_visible_own", "critic_unexplained_visible_pool", "critic_unexplained_visible_pool_heldout",
+	"critic_loss_own_first", "critic_loss_own_last", "critic_loss_own_mean", "critic_loss_raw_own_mean",
+	"critic_loss_pool_first", "critic_loss_pool_last", "critic_loss_pool_mean", "critic_loss_raw_pool_mean", "critic_loss_pool_heldout",
+	"critic_loss_visible_own_mean", "critic_loss_visible_pool_mean", "critic_loss_visible_pool_heldout",
+	"critic_rows_own", "critic_rows_pool", "critic_rows_pool_heldout", "critic_steps_own", "critic_steps_pool", "critic_oom_retries",
+	"link_loss", "policy", "last_kl", "kl_target",
+)
 CRITIC_HELDOUT_ROWS = 1024  # the held-out tenth of the NK2 pool's rows read an update (no gradient): critic_unexplained_pool_heldout
 CRITIC_DAY_START_BATCH = 256  # (was 64: ~80 eager trunk calls an update under the model lock; 512 would ask the 6.5 GiB block that failed joint9 v13: 256 as the prepass, ~3.3 GiB)
 

@@ -14,7 +14,7 @@ from campaign_model.model import build_model
 from campaign_model.model_v2 import PRIVILEGED_RIVALS, CampaignModelV2
 from campaign_model.tests.test_model_v2 import rich_inputs
 from campaign_model.tests.test_train import decisions_for
-from campaign_model.train import critic_loss, model_kwargs, ppo_update
+from campaign_model.train import GROWTH_CAP, critic_loss, model_kwargs, ppo_update
 
 SMALL = dict(model_architecture="v2", model_dim=32, model_cell_dim=8, model_layers=1, share_target="change")
 
@@ -319,7 +319,7 @@ def test_an_update_trains_the_free_head_and_reports_its_fit():
 		critic.head.direct.weight.normal_(0.0, 0.01)
 	before = copy.deepcopy(critic.free.state_dict())
 	metrics = _run(cfg, policy, critic, decisions, targets, decode, none, None)
-	assert np.isfinite(metrics["critic_unexplained_free_own"]) and np.isfinite(metrics["critic_loss_free_own_last"])
+	assert np.isfinite(metrics["critic_unexplained_visible_own"]) and np.isfinite(metrics["critic_loss_visible_own_last"])
 	assert any(not torch.equal(before[k], v) for k, v in critic.free.state_dict().items())
 
 
@@ -384,21 +384,6 @@ def test_the_held_out_pool_is_read_and_never_trained_on():
 		assert torch.equal(a, b), name
 
 
-def test_profiled_names_the_slow_call():
-	import time
-
-	from campaign_model.learner import profiled
-
-	def slow():
-		time.sleep(0.05)
-
-	def outer():
-		slow()
-
-	line = profiled(outer)
-	assert "outer" in line and "slow" in line and float(line.split()[0]) >= 0.04
-
-
 def test_a_smaller_eval_plays_every_fourth_setup_of_the_48():
 	"""(the user via e5, 2026-11-18) eval_own_every 4 with eval_own_games 48: the setups 0, 4, ... 44, 4 games each of 2,
 	3 and 4 players, the same seeds as the 48's."""
@@ -428,13 +413,68 @@ def test_the_per_head_readings_cover_both_heads_on_our_rows_and_the_held_out_poo
 	crit = {"module": critic, "optimizer": critic_optimizer(critic, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None, "pool_heldout": pool}
 	metrics, _ = ppo_update(policy, torch.optim.Adam(policy.parameters(), lr=1e-3), decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, n).astype(np.float32), critic=crit)
 	for rows in ("own", "heldout"):
-		for which in ("privileged", "free"):
-			for head in ("V2", "V5", "V7"):
-				key = f"critic_heads/{head}_{rows}_{which}"
+		for which in ("", "visible_"):
+			for head in ("V2", "V5", "V7", "total"):
+				key = f"critic_heads/unexplained_{which}{head}_{rows}"
 				assert key in metrics and np.isfinite(metrics[key]), key
 				assert tracked(key) == key
+	assert np.isfinite(metrics["critic_loss_pool_heldout"]) and np.isfinite(metrics["critic_loss_own_mean"]) and np.isfinite(metrics["critic_loss_visible_pool_heldout"])
 	assert tracked("campaign_actions/dismiss") is None and tracked("campaign_actions/move") == "actions/move"
 	t = torch.from_numpy(targets)
 	exact = {"value_logit": torch.logit(t.clamp(1e-4, 1 - 1e-4))}
 	fits = critic_head_fit(exact, torch.arange(n), torch.ones(n), t, torch.ones_like(t))
-	assert set(fits) == set(CRITIC_HEADS[:3]) and all(abs(v) < 1e-3 for v in fits.values())
+	assert set(fits) == set(CRITIC_HEADS[:3]) | {"total"} and all(abs(v) < 1e-3 for v in fits.values())
+
+
+def test_the_critics_loss_is_its_excess_with_the_raw_gradient_zero_at_the_targets_and_never_below():
+	"""(the user via e5, 2026-11-18: "the current loss minus the 'perfect answer' ... inside the graph") critic_loss: each
+	head's cross-entropy less its targets' entropy. (a) Every critic parameter's gradient equals the raw cross-entropy's at
+	the same weights and batch; (b) 0 at the targets' own logits, never below -1e-6; the pass logged, raw beside it."""
+	torch.manual_seed(21)
+	n = 16
+	t = torch.rand(n, c.N_VALUE_OFFSETS) * 0.6 + 0.2
+	phi = torch.full((n,), 1000.0)
+	growth = phi.log().unsqueeze(-1) + torch.randn(n, c.N_VALUE_OFFSETS) * 0.05
+	end = torch.rand(n) * 0.5 + 0.1
+	ones = torch.ones_like(t)
+	share_now = torch.randn(n)
+	head_w = {"w:share": torch.tensor([2.4, 0.94, 0.69]), "w:growth": torch.tensor([1.48, 0.63, 0.48]), "w:end": torch.tensor([0.93])}
+	cfg = CampaignConfig(**SMALL, critic_net=True)
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	with torch.no_grad():
+		for q in list(critic.head.parameters()) + list(critic.free.parameters()):
+			q.normal_(0.0, 0.05)
+	x = tensors(rich_inputs(n, seed=21))
+	grads = []
+	for raw in (True, False):
+		critic.zero_grad(set_to_none=True)
+		_, h, p = critic.trunk(x)
+		sl = torch.zeros(n)
+		r = torch.zeros(n, PRIVILEGED_RIVALS, dtype=torch.long)
+		mask = torch.ones(n, PRIVILEGED_RIVALS)
+		out = critic.outputs(critic.head(h, h[r], mask, sl, rival_extra(p, p[r], mask)), sl)
+		g_now = p.detach().clamp(min=1.0).log().unsqueeze(-1) + torch.randn(n, c.N_VALUE_OFFSETS, generator=torch.Generator().manual_seed(3)) * 0.05
+		loss = critic_loss(out, p, t, ones, g_now, ones, end, torch.ones(n), head_w, 0.5, raw=raw)
+		loss = loss + critic_loss(critic.free(h, x["g_players"]), p, t, ones, g_now, ones, end, torch.ones(n), head_w, 0.5, share_now=share_now, raw=raw)
+		loss.backward()
+		grads.append({name: q.grad.clone() for name, q in critic.named_parameters() if q.grad is not None})
+	assert grads[0].keys() == grads[1].keys() and grads[0]
+	for name in grads[0]:
+		torch.testing.assert_close(grads[0][name], grads[1][name], rtol=1e-5, atol=1e-7, msg=name)
+	logit = lambda q: torch.logit(q.clamp(1e-6, 1 - 1e-6))  # noqa: E731
+	scaled = ((growth - phi.log().unsqueeze(-1)).clamp(-GROWTH_CAP, GROWTH_CAP) + GROWTH_CAP) / (2 * GROWTH_CAP)
+	exact = {"value_logit": logit(t), "growth_logit": logit(scaled), "end_logit": logit(end), "share_now_logit": share_now}
+	assert abs(float(critic_loss(exact, phi, t, ones, growth, ones, end, torch.ones(n), head_w, 0.5, share_now=share_now))) < 1e-6
+	for seed in range(20):
+		g = torch.Generator().manual_seed(seed)
+		other = {"value_logit": torch.randn(n, c.N_VALUE_OFFSETS, generator=g) * 3, "growth_logit": torch.randn(n, c.N_VALUE_OFFSETS, generator=g) * 3, "end_logit": torch.randn(n, generator=g) * 3, "share_now_logit": torch.randn(n, generator=g) * 3}
+		assert float(critic_loss(other, phi, t, ones, growth, ones, end, torch.ones(n), head_w, 0.5, share_now=share_now)) > -1e-6
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=22)
+	k = len(decisions)
+	pool = {"decisions": decisions, "decode": decode, **{kk: v.copy() for kk, v in none.items()}, "targets": targets, "growth": np.full((k, c.N_VALUE_OFFSETS), np.nan, np.float32), "end": np.full(k, 0.3, np.float32)}
+	crit = {"module": critic, "optimizer": critic_optimizer(critic, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": pool, "pool_heldout": pool}
+	metrics, _ = ppo_update(policy, torch.optim.Adam(policy.parameters(), lr=1e-3), decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, k).astype(np.float32), critic=crit)
+	assert len(metrics["critic_pass_pool"]) == metrics["critic_steps_pool"] and len(metrics["critic_pass_own"]) == metrics["critic_steps_own"]
+	for name in ("own", "pool"):
+		assert metrics[f"critic_loss_raw_{name}_mean"] > metrics[f"critic_loss_{name}_mean"] > -1e-6
+	assert np.isfinite(metrics["critic_unexplained_pool_heldout_after"]) and np.isfinite(metrics["critic_loss_pool_heldout"]) and np.isfinite(metrics["critic_loss_visible_pool_heldout"])

@@ -9,7 +9,10 @@ WHITELIST = {
 	"campaign_eval/eliminated_own": "eval/eliminated", "campaign_eval/won_own": "eval/won", "campaign_eval/short": "eval/short",
 	"campaign_eval/max_level_ours": "eval/max_level_ours", "campaign_eval/max_level_theirs": "eval/max_level_theirs", "campaign_eval/major_won": "eval/major_won",
 	# critic/ (the learner's own writes, already named)
-	**{f"critic/{name}": f"critic/{name}" for name in ("unexplained_own", "unexplained_pool", "loss_own", "loss_pool", "link_loss", "rows_own", "rows_pool", "unexplained_free_own", "unexplained_free_pool", "loss_free_own", "loss_free_pool", "unexplained_pool_heldout", "unexplained_free_pool_heldout")},
+	**{f"critic/{name}": f"critic/{name}" for name in (
+		"unexplained_own", "unexplained_pool_heldout", "unexplained_pool_heldout_after", "unexplained_visible_own", "unexplained_visible_pool_heldout",
+		"loss_own", "loss_pool_heldout", "loss_visible_own", "loss_visible_pool_heldout", "link_loss", "rows_own", "rows_pool",
+	)},
 	# policy/
 	"campaign/policy_loss": "policy/policy_loss", "campaign/last_kl": "policy/kl", "campaign/entropy": "policy/entropy",
 	"campaign/clip_fraction": "policy/clip_fraction", "campaign/grad_norm": "policy/grad_norm", "campaign/learning_rate": "policy/learning_rate",
