@@ -1,0 +1,65 @@
+"""TensorBoard's tracked set in critic mode (the user via e5, 2026-11-18: "only the long runs are relevant to keep in the
+TB and only the things we actually track"): the campaign writer passes only WHITELIST's tags, renamed, into
+<run>/tensorboard/main; progress.csv keeps every column. NullWriter: no TensorBoard at all (the frozen battle model's
+run writer)."""
+
+WHITELIST = {
+	# eval/ (evaluate.py's campaign_eval/*, our own policy's)
+	"campaign_eval/score_own": "eval/score", "campaign_eval/score_own_se": "eval/score_se", "campaign_eval/score_own_d28": "eval/score_d28",
+	"campaign_eval/eliminated_own": "eval/eliminated", "campaign_eval/won_own": "eval/won", "campaign_eval/short": "eval/short",
+	"campaign_eval/max_level_ours": "eval/max_level_ours", "campaign_eval/max_level_theirs": "eval/max_level_theirs", "campaign_eval/major_won": "eval/major_won",
+	# critic/ (the learner's own writes, already named)
+	**{f"critic/{name}": f"critic/{name}" for name in ("unexplained_own", "unexplained_pool", "loss_own", "loss_pool", "link_loss", "rows_own", "rows_pool")},
+	# policy/
+	"campaign/policy_loss": "policy/policy_loss", "campaign/last_kl": "policy/kl", "campaign/entropy": "policy/entropy",
+	"campaign/clip_fraction": "policy/clip_fraction", "campaign/grad_norm": "policy/grad_norm", "campaign/learning_rate": "policy/learning_rate",
+	# play/
+	"campaign/decisions_per_player_day": "play/decisions_per_player_day", "campaign/days": "play/days", "campaign/heroes": "play/heroes",
+	"campaign/phi_end": "play/phi_end", "campaign/eliminated": "play/eliminated", "campaign_failures/idle_movement": "play/idle_movement",
+	"campaign_failures/unmoved_heroes": "play/unmoved_heroes", "campaign_failures/own_hero_moves": "play/own_hero_moves",
+	"campaign_failures/repeat_meetings": "play/repeat_meetings", "campaign_failures/meeting_movement": "play/meeting_movement",
+	"campaign/army_on_heroes": "play/army_on_heroes", "campaign/attacked_hidden": "play/attacked", "campaign/recruits_hidden": "play/recruits",
+	"campaign/dwellings_d28_hidden": "play/dwellings_d28",
+	# speed/
+	"campaign/update_seconds": "speed/update_seconds", "campaign/games": "speed/games", "campaign/decisions": "speed/decisions",
+	"campaign/wait_seconds": "speed/wait_seconds", "campaign/game_seconds": "speed/game_seconds", "campaign/prepass_seconds": "speed/prepass_seconds",
+}
+PREFIXES = {"campaign_actions/": "actions/"}  # (the 14 action-type shares, their names kept)
+
+
+def tracked(tag):
+	"""The tag's name in the tracked set, or None."""
+	if tag in WHITELIST:
+		return WHITELIST[tag]
+	for old, new in PREFIXES.items():
+		if tag.startswith(old):
+			return new + tag[len(old) :]
+	return None
+
+
+class FilteredWriter:
+	"""A SummaryWriter passing only the tracked tags (renamed); every other add_* dropped."""
+
+	def __init__(self, writer):
+		self.writer = writer
+
+	def add_scalar(self, tag, value, step=None, *args, **kwargs):
+		name = tracked(tag)
+		if name is not None:
+			self.writer.add_scalar(name, value, step, *args, **kwargs)
+
+	def flush(self):
+		self.writer.flush()
+
+	def close(self):
+		self.writer.close()
+
+	def __getattr__(self, name):  # (add_histogram, add_text, ...: dropped)
+		return lambda *args, **kwargs: None
+
+
+class NullWriter:
+	"""No TensorBoard: every call does nothing."""
+
+	def __getattr__(self, name):
+		return lambda *args, **kwargs: None

@@ -504,7 +504,12 @@ class CampaignLearner:
 		self.key_prefix = ""  # (a worker's games: its name first, remote.Hub)
 		self.failed_runs = []
 		self.threads = []
-		self.writer = SummaryWriter(self.run / "tensorboard" / "campaign")
+		if getattr(config, "critic_net", False):  # (the tracked set alone, its own folder: tb_filter.WHITELIST)
+			from .tb_filter import FilteredWriter
+
+			self.writer = FilteredWriter(SummaryWriter(self.run / "tensorboard" / "main"))
+		else:
+			self.writer = SummaryWriter(self.run / "tensorboard" / "campaign")
 		self.progress = self.out / "progress.csv"
 		if not self.progress.exists() or not resume:
 			with self.progress.open("w", newline="") as f:
@@ -1034,6 +1039,10 @@ class CampaignLearner:
 		memory.append(("trimmed", rss_gb()))
 		if all(value == value for _, value in memory):
 			print("campaign memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
+		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: TensorBoard's critic/ set)
+			for name, key in (("unexplained_own", "critic_unexplained_own"), ("unexplained_pool", "critic_unexplained_pool"), ("loss_own", "critic_loss_own_last"), ("loss_pool", "critic_loss_pool_last"), ("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool")):
+				if key in metrics and float(metrics[key]) == float(metrics[key]):
+					self.writer.add_scalar(f"critic/{name}", float(metrics[key]), self.version)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: the critic's and the link's readings)
 			keys = ("critic_unexplained_own", "critic_unexplained_pool", "critic_loss_own_first", "critic_loss_own_last", "critic_loss_pool_first", "critic_loss_pool_last", "critic_rows_own", "critic_rows_pool", "critic_steps_own", "critic_steps_pool", "link_loss", "policy", "last_kl", "kl_target")
 			print("campaign critic: " + "  ".join(f"{k} {float(metrics[k]):.4g}" for k in keys if k in metrics), flush=True)
@@ -1260,6 +1269,7 @@ class CampaignLearner:
 			"probes_no_way": sum(s.get("probes_no_way", 0) for s in done) / max(len(games), 1),
 			# (e5, 2026-11-11: loops_cut is the sum over a game's players, a mean over the update's games; this one is per
 			# player-day, comparable across player counts and game lengths: the cuts over the players' days played)
+			"decisions_per_player_day": n / max(sum(len(game.ledgers[min(game.ledgers)]["players"]) * (max(game.ledgers) - 1) for game, _ in games if game.ledgers), 1),
 			"loops_per_player_day": sum(s.get("loops_cut", 0) for s in done) / max(sum(len(game.ledgers[min(game.ledgers)]["players"]) * (max(game.ledgers) - 1) for game, _ in games if game.ledgers), 1),
 			"game_failures": self.stats["game_failures"],
 			"game_maps": sum(1 for _, info in games if not info.map_name.startswith("Maps/alpha_random/")),
@@ -1278,6 +1288,8 @@ class CampaignLearner:
 		}
 		with self.progress.open("a", newline="") as f:
 			csv.writer(f).writerow([round(row[k], 6) if isinstance(row[k], float) else row[k] for k in COLUMNS])
+		if row.get("decisions_per_player_day", float("nan")) == row.get("decisions_per_player_day", float("nan")):
+			self.writer.add_scalar("campaign/decisions_per_player_day", row["decisions_per_player_day"], self.version)
 		if row["value_loss_fresh"] == row["value_loss_fresh"]:  # the eval tab's (battle_model/train.py VALUE_LOSS_TAB)
 			self.writer.add_scalar("eval/campaign_value_loss", row["value_loss_fresh"], self.version)
 		self._judge_value(row["value_loss_fresh"])

@@ -407,6 +407,11 @@ def log(row, path, writer=None):
 		# TensorBoard's eval tab: the top-level scores only, eval/battle beside this (battle_model/train.py EVAL_TAB);
 		# self-play training never shows there. Our own policy's score (eval_score: OWN's in a split evaluation)
 		writer.add_scalar("eval/campaign", eval_score(row), row["version"])
+		# (the tracked set's per-game means: the highest levels, ours and the rivals', and the major battle won)
+		for key in ("max_level_ours", "max_level_theirs", "major_won"):
+			values = [float(game[key]) for game in row.get("per_game", []) if isinstance(game.get(key), (int, float, bool)) and game.get(key) == game.get(key)]
+			if values:
+				writer.add_scalar(f"campaign_eval/{key}", sum(values) / len(values), row["version"])
 		if split:
 			writer.add_scalar("eval/campaign_follow", row["score_follow"], row["version"])
 		writer.flush()
