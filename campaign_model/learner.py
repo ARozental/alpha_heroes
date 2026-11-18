@@ -775,6 +775,27 @@ class CampaignLearner:
 				features.empire_unit_own.fill_(1.0)
 
 	def step(self, epoch):
+		"""One campaign update (_step), then the GPU mode (gpu_mode, the user 2026-11-18: runtime/gpu_mode "95" or "80",
+		read at each update's end, 95 when missing or unreadable): at 80 the trainer waits so its busy share is about 0.8
+		of the wall time and releases its cached GPU memory, for another job's compute and memory. Never the run's end."""
+		self._step_started = time.monotonic()
+		self.gpu_mode = gpu_mode()
+		done = CampaignLearner._step(self, epoch)  # (through the class: the tests drive step() with a SimpleNamespace for self)
+		if done:
+			now = time.monotonic()
+			self._last_update_end = now
+			if self.gpu_mode == 80:
+				try:
+					time.sleep(max(0.0, (now - self._step_started) * (1.0 / 0.8 - 1.0)))
+					if self.device.type == "cuda":
+						torch.cuda.empty_cache()
+						if hasattr(torch._C, "_host_emptyCache"):
+							torch._C._host_emptyCache()
+				except Exception as error:  # noqa: BLE001 (a diagnostic never ends the run)
+					print(f"campaign: the gpu mode's wait failed ({type(error).__name__}: {str(error)[:120]})", flush=True)
+		return done
+
+	def _step(self, epoch):
 		"""One update if its games are in (the battle learner calls this between its updates); True if it ran."""
 		games = self._take()
 		if games is None:
@@ -1355,6 +1376,7 @@ class CampaignLearner:
 		privileged_note = f", privileged {metrics['value_unexplained_privileged']:.2f}" if "value_unexplained_privileged" in metrics else ""
 		print(
 			f"campaign {self.version:4d}  games {row['games']}  decisions {n}  days {row['days']:.1f}  Φ at the end {row['phi_end']:.0f}  heroes {row['heroes']:.2f}"
+			f"  gpu mode {getattr(self, 'gpu_mode', 95)} busy {busy_share(self):.2f}"
 			# (pooled over ~10 updates like the growth and end heads': this update's alone swings with its few games' spread,
 			# -0.65 at a correlation of +0.22 and a spread as wide as the outcomes', 2026-10-30, while the pooled rose)
 			"  value ev " + "/".join(f"{row[f'head_ev_v{k}']:+.2f}" for k in c.VALUE_OFFSETS)
@@ -1837,6 +1859,24 @@ def day_starts(model, games, lock, batch=64):
 			d = games[g].decisions[i]
 			starts[g][(d.color, d.day)] = (i, shares[j], grown[j], float(log_value[j]), float(end[j]), float(prior[j]))
 	return starts
+
+
+GPU_MODE_FILE = Path(__file__).resolve().parents[1] / "runtime" / "gpu_mode"
+
+
+def busy_share(learner):
+	"""This update's share of the wall time since the last update ended (the trainer busy on it), nan at the first."""
+	last, started = getattr(learner, "_last_update_end", None), getattr(learner, "_step_started", None)
+	now = time.monotonic()
+	return (now - started) / max(now - last, 1e-6) if last is not None and started is not None else float("nan")
+
+
+def gpu_mode(path=None):
+	"""The GPU mode (the user, 2026-11-18): 80 when the file says "80", else 95 (missing, unreadable, anything else)."""
+	try:
+		return 80 if Path(path or GPU_MODE_FILE).read_text().strip() == "80" else 95
+	except Exception:  # noqa: BLE001
+		return 95
 
 
 def critic_day_starts(critic, games, lock, empire=EmpireConfig(), batch=64):

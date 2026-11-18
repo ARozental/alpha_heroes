@@ -32,3 +32,16 @@ def test_the_null_writer_does_nothing():
 	w.add_scalar("x", 1.0, 1)
 	w.flush()
 	w.close()
+
+
+def test_the_gpu_mode_file_reads_80_or_falls_back_to_95(tmp_path):
+	from campaign_model.learner import gpu_mode
+
+	f = tmp_path / "gpu_mode"
+	assert gpu_mode(f) == 95  # (missing)
+	f.write_text("80\n")
+	assert gpu_mode(f) == 80
+	f.write_text("95")
+	assert gpu_mode(f) == 95
+	f.write_text("garbage")
+	assert gpu_mode(f) == 95
