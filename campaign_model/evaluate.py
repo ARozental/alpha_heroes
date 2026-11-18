@@ -72,7 +72,8 @@ def plan(config):
 	while sum(map(len, by_players.values())) > follow:
 		longest = max(by_players, key=lambda n: (len(by_players[n]), n))
 		by_players[longest].pop()
-	return [(i, "own") for i in range(own)] + [(i, "shown") for i in sorted(i for chosen in by_players.values() for i in chosen)]
+	every = max(1, int(getattr(config, "eval_own_every", 1) or 1))  # (config.eval_own_every: a fixed part of the setups)
+	return [(i, "own") for i in range(own) if i % every == 0] + [(i, "shown") for i in sorted(i for chosen in by_players.values() for i in chosen)]
 
 
 def eval_score(row):

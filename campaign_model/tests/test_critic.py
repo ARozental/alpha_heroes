@@ -397,3 +397,18 @@ def test_profiled_names_the_slow_call():
 
 	line = profiled(outer)
 	assert "outer" in line and "slow" in line and float(line.split()[0]) >= 0.04
+
+
+def test_a_smaller_eval_plays_every_fourth_setup_of_the_48():
+	"""(the user via e5, 2026-11-18) eval_own_every 4 with eval_own_games 48: the setups 0, 4, ... 44, 4 games each of 2,
+	3 and 4 players, the same seeds as the 48's."""
+	from campaign_model.evaluate import plan, setups
+
+	cfg = CampaignConfig(eval_own_games=48, eval_follow_games=0, eval_own_every=4)
+	arms = plan(cfg)
+	assert [i for i, _ in arms] == list(range(0, 48, 4)) and {a for _, a in arms} == {"own"}
+	full, small = setups(48), setups(max(i for i, _ in arms) + 1)
+	assert all(small[i] == full[i] for i, _ in arms)
+	counts = {n: sum(1 for i, _ in arms if full[i][1] == n) for n in (2, 3, 4)}
+	assert counts == {2: 4, 3: 4, 4: 4}
+	assert [i for i, _ in plan(CampaignConfig(eval_own_games=48, eval_follow_games=0))] == list(range(48))

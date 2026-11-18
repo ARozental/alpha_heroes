@@ -589,6 +589,9 @@ class CampaignConfig:
 	# hidden (our own policy: score_own, what it is judged by), eval_follow_games of them with it shown (score_follow,
 	# paired with OWN on those). 0: every eval_games setup with it shown, as before. The run: 32 and 16 (48 games, as before)
 	eval_own_games: int = 0
+	# OWN's setups: every this-many-th of the first eval_own_games (the user via e5, 2026-11-18: "evals before that are
+	# mostly a waste of time, so they can be smaller": 48 and 4, the 12 setups 0, 4, ... 44, 4 games each of 2, 3, 4 players)
+	eval_own_every: int = 1
 	eval_follow_games: int = 0
 	eval_days: int = 56  # (the score at day 28 is logged too: score_d28)
 	# The campaign model samples, as in training (seeded per game and seat: AlphaMapAI's ALPHA_MAP_SEED_<COLOR>). Greedy
