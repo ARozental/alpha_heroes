@@ -382,3 +382,18 @@ def test_the_held_out_pool_is_read_and_never_trained_on():
 	assert "critic_unexplained_pool_heldout" not in without
 	for (name, a), (_, b) in zip(critic.named_parameters(), c0.named_parameters()):
 		assert torch.equal(a, b), name
+
+
+def test_profiled_names_the_slow_call():
+	import time
+
+	from campaign_model.learner import profiled
+
+	def slow():
+		time.sleep(0.05)
+
+	def outer():
+		slow()
+
+	line = profiled(outer)
+	assert "outer" in line and "slow" in line and float(line.split()[0]) >= 0.04

@@ -199,6 +199,25 @@ def value_shared_now(config, version):
 	return max(shared, 1.25 ** -(version - start + 1))
 
 
+def profiled(call, top=14):
+	"""call() under cProfile; its costliest calls by cumulative seconds, one line: "<seconds> <file:line(function)>" each.
+	The call's exception, if any, goes on after the profile is read."""
+	import cProfile
+	import io
+	import pstats
+
+	profile = cProfile.Profile()
+	profile.enable()
+	try:
+		call()
+	finally:
+		profile.disable()
+	text = io.StringIO()
+	stats = pstats.Stats(profile, stream=text).sort_stats("cumulative")
+	rows = sorted(stats.stats.items(), key=lambda kv: -kv[1][3])[:top]
+	return " | ".join(f"{ct:.2f} {Path(f).name}:{line}({name})" for (f, line, name), (_, _, _, ct, _) in rows)
+
+
 def mirror_empire(critic_body, model):
 	"""The separate critic's Φ as the policy's (the audit of 2026-11-18: set_advice_prior refilled the critic's from
 	EmpireConfig() every update while the run's ramps, _ramp_no_town / _ramp_phi / _unit_rule, set the policy's alone:
@@ -448,6 +467,7 @@ class CampaignLearner:
 		# the checkpoint ("critic", "critic_optimizer"), never served; the policy's link_map trains toward its states
 		self.critic = self.critic_optimizer = None
 		self.critic_pool_files, self.critic_pool_heldout = [], []
+		self._log_profiled = False  # (the first update of this process profiles its log step: _step)
 		if getattr(config, "critic_net", False):
 			from .critic import Critic, critic_kwargs, critic_optimizer, load_critic
 
@@ -1090,7 +1110,11 @@ class CampaignLearner:
 			if getattr(self, "writer", None) is not None:
 				for name, value in values.items():
 					self.writer.add_scalar(f"campaign_corrections/{name}", value, self.version)
-		self._log(epoch, games, decisions, row, metrics, time.time() - started)
+		if getattr(self, "_log_profiled", True) is False:  # (once a process: the log step's costliest calls, 12-15 s an update on joint9)
+			self._log_profiled = True
+			print("campaign log step profile (cumulative s): " + profiled(lambda: self._log(epoch, games, decisions, row, metrics, time.time() - started)), flush=True)
+		else:
+			self._log(epoch, games, decisions, row, metrics, time.time() - started)
 		memory.append(("logged", rss_gb()))
 		marks.append(("logged", time.perf_counter()))
 		# The update's freed memory back to the system: glibc kept it, and the trainer climbed from ~4 GB after each
