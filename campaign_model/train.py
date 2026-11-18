@@ -1036,17 +1036,32 @@ def micro_loss(out, batch, config, foresight_config=None, split=False, privilege
 NKP_PREPASS = 8  # nk_predict's fit (config.nk_predict_weight): read on the prepass's first this many chunks
 
 
+CRITIC_OOM_FLOOR = 64  # the critic's steps halve on running out of the GPU's memory down to this many rows
 CRITIC_PREPASS_CHUNKS = 4  # the prepass's chunks the critic's trunk takes at once (eager: its cost was its launches, 3x the policy's prepass at 128 rows a call, joint9's first updates)
 
 
-def critic_states(cm, pending, hidden_all, link_all, phi_all):
+def critic_states(cm, pending, hidden_all, link_all, phi_all, oom=None):
 	"""The critic's trunk on the prepass's pending chunks at once (their inputs joined row-wise), its states written to
-	their rows; pending emptied."""
-	index = torch.cat([i for i, _ in pending])
-	inputs = {name: torch.cat([x[name] for _, x in pending]) for name in pending[0][1]}
-	with torch.no_grad():
-		link, hidden, phi = cm.trunk(inputs)
-	hidden_all[index], link_all[index], phi_all[index] = hidden.float(), link.float(), phi.float()
+	their rows; pending emptied. Out of the GPU's memory (e5, 2026-11-18: a size constant degrades, never drops an
+	update): the cache emptied, the chunks in two halves, each again, down to one chunk (oom["retries"] counted)."""
+	try:
+		index = torch.cat([i for i, _ in pending])
+		inputs = {name: torch.cat([x[name] for _, x in pending]) for name in pending[0][1]}
+		with torch.no_grad():
+			link, hidden, phi = cm.trunk(inputs)
+		hidden_all[index], link_all[index], phi_all[index] = hidden.float(), link.float(), phi.float()
+	except torch.OutOfMemoryError:
+		inputs = link = hidden = phi = None
+		if torch.cuda.is_available():
+			torch.cuda.empty_cache()
+		if len(pending) <= 1:
+			raise
+		if oom is not None:
+			oom["retries"] = oom.get("retries", 0) + 1
+		half = len(pending) // 2
+		first, second = list(pending[:half]), list(pending[half:])
+		critic_states(cm, first, hidden_all, link_all, phi_all, oom)
+		critic_states(cm, second, hidden_all, link_all, phi_all, oom)
 	pending.clear()
 
 
@@ -1134,6 +1149,39 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		stats["critic_rows_pool"] = int(m)
 	cm.train()
 	losses = {"own": [], "pool": []}
+	oom = crit.get("oom") if isinstance(crit.get("oom"), dict) else {"retries": 0}
+
+	def step_rows(name, idx, x):
+		"""One critic step on these rows; out of the GPU's memory, the cache emptied and the rows in two halves, a step each,
+		down to 64 (e5, 2026-11-18: a size constant degrades, never drops an update)."""
+		try:
+			_, h, p = cm.trunk(x)
+			if name == "own":
+				r, mk, sl = rivals[idx], mask[idx], share[idx]
+				raw = cm.head(h, hidden_all[r], mk, sl, rival_extra(p.detach().float(), phi_all[r], mk))
+				t, sv = targets_t[idx], share_valid[idx]
+				g, gv = (growth_t[idx], growth_valid[idx]) if growth_t is not None else (None, None)
+				e, ev = (end_t[idx], end_valid[idx]) if end_t is not None else (None, None)
+			else:
+				r, mk, sl = pool_t["rivals"][idx], pool_t["mask"][idx], pool_t["share_logit"][idx].float()
+				raw = cm.head(h, p_hidden[r], mk, sl, rival_extra(p.detach().float(), p_phi[r], mk))
+				t, sv, g, gv, e, ev = pool_t["targets"][idx], pool_t["share_valid"][idx], pool_t["growth"][idx], pool_t["growth_valid"][idx], pool_t["end"][idx], pool_t["end_valid"][idx]
+			loss = critic_loss(cm.outputs(raw.float(), sl), p, t, sv, g, gv, e, ev, head_w, config.growth_weight)
+			opt.zero_grad(set_to_none=True)
+			loss.backward()
+			torch.nn.utils.clip_grad_norm_(cm.parameters(), max(float(config.grad_clip), 1e-6))
+			opt.step()
+			losses[name].append(float(loss.detach()))
+		except torch.OutOfMemoryError:
+			opt.zero_grad(set_to_none=True)
+			if torch.cuda.is_available():
+				torch.cuda.empty_cache()
+			if len(idx) <= CRITIC_OOM_FLOOR:
+				raise
+			oom["retries"] = oom.get("retries", 0) + 1
+			half = len(idx) // 2
+			step_rows(name, idx[:half], {k: v[:half] for k, v in x.items()})
+			step_rows(name, idx[half:], {k: v[half:] for k, v in x.items()})
 	own_iter = prefetch(own_chunks)
 	sources = [("own", own_iter, len(own_chunks)), ("pool", pool_iter, len(pool_chunks))]
 	left = {name: count for name, _, count in sources}
@@ -1144,28 +1192,12 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			left[name] -= 1
 			rows, inputs = next(it)
 			idx = torch.as_tensor(np.asarray(rows), device=device)
-			if name == "own":
-				_, h, p = cm.trunk(model_inputs(inputs))
-				r, mk, sl = rivals[idx], mask[idx], share[idx]
-				raw = cm.head(h, hidden_all[r], mk, sl, rival_extra(p.detach().float(), phi_all[r], mk))
-				t, sv = targets_t[idx], share_valid[idx]
-				g, gv = (growth_t[idx], growth_valid[idx]) if growth_t is not None else (None, None)
-				e, ev = (end_t[idx], end_valid[idx]) if end_t is not None else (None, None)
-			else:
-				_, h, p = cm.trunk(inputs)
-				r, mk, sl = pool_t["rivals"][idx], pool_t["mask"][idx], pool_t["share_logit"][idx].float()
-				raw = cm.head(h, p_hidden[r], mk, sl, rival_extra(p.detach().float(), p_phi[r], mk))
-				t, sv, g, gv, e, ev = pool_t["targets"][idx], pool_t["share_valid"][idx], pool_t["growth"][idx], pool_t["growth_valid"][idx], pool_t["end"][idx], pool_t["end_valid"][idx]
-			loss = critic_loss(cm.outputs(raw.float(), sl), p, t, sv, g, gv, e, ev, head_w, config.growth_weight)
-			opt.zero_grad(set_to_none=True)
-			loss.backward()
-			torch.nn.utils.clip_grad_norm_(cm.parameters(), max(float(config.grad_clip), 1e-6))
-			opt.step()
-			losses[name].append(float(loss.detach()))
+			step_rows(name, idx, model_inputs(inputs) if name == "own" else inputs)
 	cm.eval()
 	for it in (own_iter, pool_iter):  # (their decode threads ended)
 		if hasattr(it, "close"):
 			it.close()
+	stats["critic_oom_retries"] = int(oom.get("retries", 0))
 	for name, values in losses.items():
 		if values:
 			q = max(1, len(values) // 4)
@@ -1646,6 +1678,7 @@ def ppo_update(
 		model.link_outputs = True
 		c_hidden_all, c_link_all, c_phi_all = torch.zeros(n, cm.dim, device=device), torch.zeros(n, 3 * cm.dim, device=device), torch.zeros(n, device=device)
 		c_pending = []  # (the prepass's chunks waiting for the critic's trunk: critic_states)
+		c_oom = {"retries": 0}  # (critic_states' and train_critic's halvings on running out of the GPU's memory)
 	if segments:  # (config.credit_segments: every offset's heads, V2 V5 V7 and G2 G5 G7)
 		value_all, growth_all = torch.zeros(n, c.N_VALUE_OFFSETS, device=device), torch.zeros(n, c.N_VALUE_OFFSETS, device=device)
 	side = torch.full((n,), 36.0, device=device)  # (each decision's map side: the schedule credit's share weight)
@@ -1690,7 +1723,7 @@ def ppo_update(
 			if crit is not None:  # (the critic's trunk, eager, no gradient: its state at every row, CRITIC_PREPASS_CHUNKS chunks at once)
 				c_pending.append((index, model_inputs(raw)))
 				if len(c_pending) >= CRITIC_PREPASS_CHUNKS:
-					critic_states(cm, c_pending, c_hidden_all, c_link_all, c_phi_all)
+					critic_states(cm, c_pending, c_hidden_all, c_link_all, c_phi_all, c_oom)
 			if adv_before is not None:
 				predicted, named = advantage_of(out, choice["action"][index], choice["index"][index])
 				adv_before[index], adv_followed[index], adv_labelled[index] = predicted.float(), named, out["adv_label"][:, 0] >= 0
@@ -1727,7 +1760,7 @@ def ppo_update(
 				logits_all["share"][index], logits_all["end"][index] = out["value_logit"].float(), out["end_logit"].float()
 			gpu_anchor_mb = max(gpu_anchor_mb, gpu_held(device))
 		if crit is not None and c_pending:
-			critic_states(cm, c_pending, c_hidden_all, c_link_all, c_phi_all)
+			critic_states(cm, c_pending, c_hidden_all, c_link_all, c_phi_all, c_oom)
 		if device.type == "cuda":
 			torch.cuda.synchronize(device)
 		clock["prepass"] = time.perf_counter() - prepass_started
@@ -2128,6 +2161,7 @@ def ppo_update(
 	model.eval()
 	gpu_mb = max(gpu_mb, gpu_held(device, release=True))  # (CUDA: the peak logged, the cache released: the other GPU process keeps its headroom)
 	if crit is not None:  # (the critic's own steps: its rows of this update and the pool's)
+		crit["oom"] = c_oom
 		critic_stats.update(train_critic(cm, crit, config, own_rows, c_hidden_all, c_phi_all, c_rivals, c_mask, c_share, targets_t, share_valid,
 			growth_t if growth is not None else None, growth_valid if growth is not None else None, end_t if end is not None else None, end_valid if end is not None else None,
 			head_w, lambda chunks: _prefetched(chunks, decode, device, fed, config.decode_threads), model_inputs, device))

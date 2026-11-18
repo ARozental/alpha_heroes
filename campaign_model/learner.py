@@ -1065,7 +1065,7 @@ class CampaignLearner:
 				if key in metrics and float(metrics[key]) == float(metrics[key]):
 					self.writer.add_scalar(f"critic/{name}", float(metrics[key]), self.version)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: the critic's and the link's readings)
-			keys = ("critic_unexplained_own", "critic_unexplained_pool", "critic_loss_own_first", "critic_loss_own_last", "critic_loss_pool_first", "critic_loss_pool_last", "critic_rows_own", "critic_rows_pool", "critic_steps_own", "critic_steps_pool", "link_loss", "policy", "last_kl", "kl_target")
+			keys = ("critic_unexplained_own", "critic_unexplained_pool", "critic_loss_own_first", "critic_loss_own_last", "critic_loss_pool_first", "critic_loss_pool_last", "critic_rows_own", "critic_rows_pool", "critic_steps_own", "critic_steps_pool", "critic_oom_retries", "link_loss", "policy", "last_kl", "kl_target")
 			print("campaign critic: " + "  ".join(f"{k} {float(metrics[k]):.4g}" for k in keys if k in metrics), flush=True)
 		if self.device.type == "cuda":  # (the allocator's live tensors and its reserve, and what the card has left)
 			free, total = torch.cuda.mem_get_info(self.device)

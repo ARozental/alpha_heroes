@@ -156,3 +156,30 @@ def test_the_critics_loss_falls_on_its_rows():
 		opt.step()
 		losses.append(float(loss))
 	assert losses[-1] < losses[0] and all(np.isfinite(losses))
+
+
+def test_running_out_of_gpu_memory_halves_the_critics_work_and_keeps_the_update(monkeypatch):
+	"""(e5, 2026-11-18: 8 prepass chunks and a 512-row batch ran out of the GPU's memory on every update, each update's
+	games dropped) The critic's prepass and its steps, out of memory once each, halve and retry the same update."""
+	import campaign_model.train as T
+
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=7)
+	monkeypatch.setattr(T, "CRITIC_PREPASS_CHUNKS", 8)
+	monkeypatch.setattr(T, "CRITIC_OOM_FLOOR", 1)
+	trunk = critic.trunk
+	failed = {"prepass": False, "step": False}
+
+	def flaky(x):
+		rows = next(iter(x.values())).shape[0]
+		if torch.is_grad_enabled() and not failed["step"] and rows >= 2:
+			failed["step"] = True
+			raise torch.OutOfMemoryError("forced (a critic step)")
+		if not torch.is_grad_enabled() and not failed["prepass"] and rows >= 4:
+			failed["prepass"] = True
+			raise torch.OutOfMemoryError("forced (the prepass)")
+		return trunk(x)
+
+	monkeypatch.setattr(critic, "trunk", flaky)
+	metrics = _run(cfg, policy, critic, decisions, targets, decode, none, None)
+	assert failed["prepass"] and failed["step"]
+	assert metrics["critic_oom_retries"] >= 2 and np.isfinite(metrics["link_loss"]) and np.isfinite(metrics["critic_loss_own_last"])
