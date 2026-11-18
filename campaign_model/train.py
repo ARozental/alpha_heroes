@@ -1036,7 +1036,7 @@ def micro_loss(out, batch, config, foresight_config=None, split=False, privilege
 NKP_PREPASS = 8  # nk_predict's fit (config.nk_predict_weight): read on the prepass's first this many chunks
 
 
-CRITIC_PREPASS_CHUNKS = 4  # the prepass's chunks the critic's trunk takes at once (eager: its cost was its launches, 3x the policy's prepass at 128 rows a call, joint9's first updates)
+CRITIC_PREPASS_CHUNKS = 8  # the prepass's chunks the critic's trunk takes at once (eager: its cost was its launches, 3x the policy's prepass at 128 rows a call, joint9's first updates)
 
 
 def critic_states(cm, pending, hidden_all, link_all, phi_all):
