@@ -412,3 +412,29 @@ def test_a_smaller_eval_plays_every_fourth_setup_of_the_48():
 	counts = {n: sum(1 for i, _ in arms if full[i][1] == n) for n in (2, 3, 4)}
 	assert counts == {2: 4, 3: 4, 4: 4}
 	assert [i for i, _ in plan(CampaignConfig(eval_own_games=48, eval_follow_games=0))] == list(range(48))
+
+
+def test_the_per_head_readings_cover_both_heads_on_our_rows_and_the_held_out_pool():
+	"""(e5 for the user, 2026-11-18) critic_heads/<V2..Vend>_<own|heldout>_<privileged|free>, through the tracked set;
+	critic_head_fit reads 0 for a head that forecasts its targets exactly."""
+	from campaign_model.tb_filter import tracked
+	from campaign_model.train import CRITIC_HEADS, critic_head_fit
+
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=17)
+	n = len(decisions)
+	pool = {"decisions": decisions, "decode": decode, **{k: v.copy() for k, v in none.items()}, "targets": targets, "growth": np.full((n, c.N_VALUE_OFFSETS), np.nan, np.float32), "end": np.full(n, 0.3, np.float32)}
+	torch.manual_seed(9)
+	np.random.seed(9)
+	crit = {"module": critic, "optimizer": critic_optimizer(critic, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None, "pool_heldout": pool}
+	metrics, _ = ppo_update(policy, torch.optim.Adam(policy.parameters(), lr=1e-3), decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, n).astype(np.float32), critic=crit)
+	for rows in ("own", "heldout"):
+		for which in ("privileged", "free"):
+			for head in ("V2", "V5", "V7"):
+				key = f"critic_heads/{head}_{rows}_{which}"
+				assert key in metrics and np.isfinite(metrics[key]), key
+				assert tracked(key) == key
+	assert tracked("campaign_actions/dismiss") is None and tracked("campaign_actions/move") == "actions/move"
+	t = torch.from_numpy(targets)
+	exact = {"value_logit": torch.logit(t.clamp(1e-4, 1 - 1e-4))}
+	fits = critic_head_fit(exact, torch.arange(n), torch.ones(n), t, torch.ones_like(t))
+	assert set(fits) == set(CRITIC_HEADS[:3]) and all(abs(v) < 1e-3 for v in fits.values())

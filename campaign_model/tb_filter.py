@@ -24,11 +24,14 @@ WHITELIST = {
 	"campaign/update_seconds": "speed/update_seconds", "campaign/games": "speed/games", "campaign/decisions": "speed/decisions",
 	"campaign/wait_seconds": "speed/wait_seconds", "campaign/game_seconds": "speed/game_seconds", "campaign/prepass_seconds": "speed/prepass_seconds",
 }
-PREFIXES = {"campaign_actions/": "actions/"}  # (the 14 action-type shares, their names kept)
+PREFIXES = {"campaign_actions/": "actions/", "critic_heads/": "critic_heads/"}  # (the action-type shares, their names kept; the critic's per-head fits)
+DROPPED = {"campaign_actions/dismiss"}  # (constant 0 in joint9: the user via e5, 2026-11-18)
 
 
 def tracked(tag):
 	"""The tag's name in the tracked set, or None."""
+	if tag in DROPPED:
+		return None
 	if tag in WHITELIST:
 		return WHITELIST[tag]
 	for old, new in PREFIXES.items():

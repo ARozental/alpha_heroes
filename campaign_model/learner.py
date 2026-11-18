@@ -1131,6 +1131,13 @@ class CampaignLearner:
 		if all(value == value for _, value in memory):
 			print("campaign memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
 		print("campaign stages (seconds): " + "  ".join(f"{b[0]} {b[1] - a[1]:.1f}" for a, b in zip(marks, marks[1:])), flush=True)
+		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: the per-head charts, critic_heads/)
+			for key, value in metrics.items():
+				if key.startswith("critic_heads/") and isinstance(value, float) and value == value:
+					self.writer.add_scalar(key, value, self.version)
+			heads = [k for k in metrics if k.startswith("critic_heads/")]
+			if heads:
+				print("campaign critic heads (unexplained, 1 none): " + "  ".join(f"{k[len('critic_heads/'):]} {float(metrics[k]):.3f}" for k in sorted(heads)), flush=True)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: TensorBoard's critic/ set)
 			for name, key in (("unexplained_own", "critic_unexplained_own"), ("unexplained_pool", "critic_unexplained_pool"), ("unexplained_free_own", "critic_unexplained_free_own"), ("unexplained_free_pool", "critic_unexplained_free_pool"), ("unexplained_pool_heldout", "critic_unexplained_pool_heldout"), ("unexplained_free_pool_heldout", "critic_unexplained_free_pool_heldout"), ("loss_free_own", "critic_loss_free_own_last"), ("loss_free_pool", "critic_loss_free_pool_last"), ("loss_own", "critic_loss_own_last"), ("loss_pool", "critic_loss_pool_last"), ("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool")):
 				if key in metrics and float(metrics[key]) == float(metrics[key]):
