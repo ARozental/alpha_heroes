@@ -1040,6 +1040,26 @@ CRITIC_OOM_FLOOR = 64  # the critic's steps halve on running out of the GPU's me
 CRITIC_PREPASS_CHUNKS = 2  # (was 4: 512 rows a call asked one 6.3-6.5 GiB block, more than the card had free beside the step graph's pool from each process's second update, joint9 v13 x8, 2026-11-18; 256 rows ~3.3 GiB, halved on running out: critic_states) # the prepass's chunks the critic's trunk takes at once (eager: its cost was its launches, 3x the policy's prepass at 128 rows a call, joint9's first updates)
 
 
+def trunk_in_halves(critic, inputs, oom=None, floor=None):
+	"""critic.trunk(inputs) (no gradient: the caller's); out of the GPU's memory, the cache emptied and the rows in two
+	halves, each again, down to `floor` rows (CRITIC_OOM_FLOOR), their outputs joined (oom["retries"] counted)."""
+	floor = CRITIC_OOM_FLOOR if floor is None else floor
+	try:
+		return critic.trunk(inputs)
+	except torch.OutOfMemoryError:
+		if torch.cuda.is_available():
+			torch.cuda.empty_cache()
+		n = next(iter(inputs.values())).shape[0]
+		if n <= floor:
+			raise
+		if oom is not None:
+			oom["retries"] = oom.get("retries", 0) + 1
+		half = n // 2
+		first = trunk_in_halves(critic, {k: v[:half] for k, v in inputs.items()}, oom, floor)
+		second = trunk_in_halves(critic, {k: v[half:] for k, v in inputs.items()}, oom, floor)
+		return tuple(torch.cat([a, b]) for a, b in zip(first, second))
+
+
 def critic_states(cm, pending, hidden_all, link_all, phi_all, oom=None):
 	"""The critic's trunk on the prepass's pending chunks at once (their inputs joined row-wise), its states written to
 	their rows; pending emptied. Out of the GPU's memory (e5, 2026-11-18: a size constant degrades, never drops an

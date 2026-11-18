@@ -1895,13 +1895,20 @@ def gpu_mode(path=None):
 		return 95
 
 
-def critic_day_starts(critic, games, lock, empire=EmpireConfig(), batch=64):
+CRITIC_DAY_START_BATCH = 512  # (was 64: ~80 eager trunk calls an update under the model lock; e5's 95% target, 2026-11-18)
+
+
+def critic_day_starts(critic, games, lock, empire=EmpireConfig(), batch=None, oom=None):
 	"""day_starts' forecasts from the separate critic (config.critic_net): each player's first turn decision of each day,
 	its trunk then its head with the rivals' states at those rows (privileged_rivals over them: each rival's last
-	day-start row on a day before) and our true share's logit as the day began. The same structure as day_starts'."""
+	day-start row on a day before) and our true share's logit as the day began. The same structure as day_starts'. The
+	trunk on CRITIC_DAY_START_BATCH rows a call, halved on running out of the GPU's memory (train.trunk_in_halves)."""
 	import copy
 
 	from .critic import rival_extra
+	from .train import trunk_in_halves
+
+	batch = batch or CRITIC_DAY_START_BATCH
 
 	rows, parts, firsts = [], [], []
 	for g, game in enumerate(games):
@@ -1923,7 +1930,7 @@ def critic_day_starts(critic, games, lock, empire=EmpireConfig(), batch=64):
 	chunks = [np.arange(k, min(k + batch, n)) for k in range(0, n, batch)]
 	with lock, torch.no_grad():
 		for chunk, inputs in _prefetched(chunks, lambda part: decode_inputs([games[rows[j][0]].decisions[rows[j][1]] for j in part]), device):
-			_, h, p = critic.trunk(inputs)
+			_, h, p = trunk_in_halves(critic, inputs, oom)
 			index = torch.as_tensor(chunk, device=device)
 			hidden[index], phi[index], players[index] = h.float(), p.float(), inputs["g_players"].float()
 		rivals = torch.from_numpy(np.concatenate([part["rivals"] for part in parts])).to(device)

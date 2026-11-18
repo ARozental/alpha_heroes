@@ -183,3 +183,65 @@ def test_running_out_of_gpu_memory_halves_the_critics_work_and_keeps_the_update(
 	metrics = _run(cfg, policy, critic, decisions, targets, decode, none, None)
 	assert failed["prepass"] and failed["step"]
 	assert metrics["critic_oom_retries"] >= 2 and np.isfinite(metrics["link_loss"]) and np.isfinite(metrics["critic_loss_own_last"])
+
+
+def test_the_critics_day_starts_are_the_same_in_big_calls_and_after_running_out_of_gpu_memory():
+	"""critic_day_starts at 512 rows a call (was 64) and with the GPU's memory running out once: the same forecasts as
+	at 2 rows a call."""
+	import dataclasses
+	import threading
+
+	from campaign_model.empire import EmpireConfig
+	from campaign_model.learner import critic_day_starts
+	from campaign_model.records import Game
+	from campaign_model.tests.test_labels import snapshot
+	from campaign_model.tests.test_model import encoded
+
+	cfg = CampaignConfig(**SMALL, critic_net=True)
+	torch.manual_seed(11)
+	policy = build_model(model_kwargs(cfg)).eval()
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg))).eval()
+	with torch.no_grad():
+		critic.head.direct.weight.normal_(0.0, 0.05)
+	games = []
+	for g in range(2):
+		x = rich_inputs(12, seed=30 + g)
+		decisions = [dataclasses.replace(d, inputs=encoded(x, b), kind=int(c.DecisionKind.TURN), color=("RED", "BLUE")[b % 2], day=1 + b // 2) for b, d in enumerate(decisions_for(policy, x))]
+		games.append(Game(decisions=decisions, ledgers={d: snapshot(d, 1000 + 300 * d, 1000) for d in range(1, 10)}, days=6))
+	small = critic_day_starts(critic, games, threading.Lock(), EmpireConfig(), batch=2)
+	big = critic_day_starts(critic, games, threading.Lock(), EmpireConfig())
+	trunk, failed = critic.trunk, {"once": False}
+
+	def flaky(x):
+		if not failed["once"] and next(iter(x.values())).shape[0] >= 4:
+			failed["once"] = True
+			raise torch.OutOfMemoryError("forced (the day starts)")
+		return trunk(x)
+
+	critic.trunk = flaky
+	oom = {"retries": 0}
+	import campaign_model.train as T
+
+	floor, T.CRITIC_OOM_FLOOR = T.CRITIC_OOM_FLOOR, 1
+	try:
+		halved = critic_day_starts(critic, games, threading.Lock(), EmpireConfig(), oom=oom)
+	finally:
+		T.CRITIC_OOM_FLOOR = floor
+	assert failed["once"] and oom["retries"] >= 1
+	assert any(small)
+
+	def same(one, other, where):
+		if isinstance(one, dict):
+			assert one.keys() == other.keys(), where
+			for key in one:
+				same(one[key], other[key], f"{where}/{key}")
+		elif isinstance(one, tuple):  # ((row, shares [3], growth [3], log Phi, V_end, prior) a player-day)
+			assert len(one) == len(other), where
+			for k, (u, v) in enumerate(zip(one, other)):
+				same(u, v, f"{where}[{k}]")
+		else:
+			np.testing.assert_allclose(np.asarray(one, dtype=np.float64), np.asarray(other, dtype=np.float64), rtol=1e-4, atol=1e-5, err_msg=where)
+
+	for g, (a, b, h) in enumerate(zip(small, big, halved)):
+		same(a, b, f"game {g} big")
+		same(a, h, f"game {g} halved")
