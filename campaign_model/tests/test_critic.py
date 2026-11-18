@@ -478,3 +478,25 @@ def test_the_critics_loss_is_its_excess_with_the_raw_gradient_zero_at_the_target
 	for name in ("own", "pool"):
 		assert metrics[f"critic_loss_raw_{name}_mean"] > metrics[f"critic_loss_{name}_mean"] > -1e-6
 	assert np.isfinite(metrics["critic_unexplained_pool_heldout_after"]) and np.isfinite(metrics["critic_loss_pool_heldout"]) and np.isfinite(metrics["critic_loss_visible_pool_heldout"])
+
+
+def test_a_thin_card_reads_the_held_out_tenth_in_smaller_calls_and_skips_the_after_read(monkeypatch):
+	"""(e5, 2026-11-18) card_free_gb under CARD_FREE_THIN_GB: the held-out pass at 128 rows a call, no after-read; the
+	free memory on the critic's line."""
+	import campaign_model.train as T
+
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=23)
+	k = len(decisions)
+	pool = {"decisions": decisions, "decode": decode, **{kk: v.copy() for kk, v in none.items()}, "targets": targets, "growth": np.full((k, c.N_VALUE_OFFSETS), np.nan, np.float32), "end": np.full(k, 0.3, np.float32)}
+	monkeypatch.setattr(T, "card_free_gb", lambda device: 1.0)
+	chunks = []
+	real = T.pool_states
+
+	def watched(*args, **kwargs):
+		chunks.append(kwargs.get("chunk", 256))
+		return real(*args, **kwargs)
+
+	monkeypatch.setattr(T, "pool_states", watched)
+	crit = {"module": critic, "optimizer": critic_optimizer(critic, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None, "pool_heldout": pool}
+	metrics, _ = ppo_update(policy, torch.optim.Adam(policy.parameters(), lr=1e-3), decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, k).astype(np.float32), critic=crit)
+	assert metrics["card_free_gb"] == 1.0 and chunks == [128] and "critic_unexplained_pool_heldout_after" not in metrics

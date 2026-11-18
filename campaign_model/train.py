@@ -1196,7 +1196,20 @@ def critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_v
 	return total / heads
 
 
-def pool_states(cm, pool, device, config, oom=None, players=False):
+CARD_FREE_THIN_GB = 2.5  # (e5, 2026-11-18) below this much free on the card the held-out passes go 128 rows a call and the after-read is dropped
+
+
+def card_free_gb(device):
+	"""The card's free memory in GB (nan off CUDA): torch.cuda.mem_get_info's."""
+	if getattr(device, "type", None) != "cuda":
+		return float("nan")
+	try:
+		return torch.cuda.mem_get_info(device)[0] / 2**30
+	except Exception:  # noqa: BLE001 (a reading)
+		return float("nan")
+
+
+def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256):
 	"""An NK2 pool sample's tensors on the device (rivals, mask, share logit, targets with their valid masks), its rows'
 	states and Phi from the critic's trunk (no gradient, 256 rows a call, halved on running out of memory), its decoder
 	and its row count."""
@@ -1212,7 +1225,7 @@ def pool_states(cm, pool, device, config, oom=None, players=False):
 	decode_pool = pool.get("decode") or (lambda rows_: decode_inputs([pool["decisions"][i] for i in rows_]))  # noqa: E731 (a test's own inputs: pool["decode"])
 	p_hidden, p_phi, p_players = torch.zeros(m, cm.dim, device=device), torch.zeros(m, device=device), torch.zeros(m, device=device)
 	with torch.no_grad():  # (the pool's states for its rows' rivals, and its fit before the steps)
-		for rows, inputs in _prefetched([np.arange(i, min(i + 256, m)) for i in range(0, m, 256)], decode_pool, device, threads=config.decode_threads):
+		for rows, inputs in _prefetched([np.arange(i, min(i + chunk, m)) for i in range(0, m, chunk)], decode_pool, device, threads=config.decode_threads):
 			_, h, p = trunk_in_halves(cm, inputs, oom)
 			p_hidden[rows], p_phi[rows], p_players[rows] = h.float(), p.float(), inputs["g_players"].float()
 	if players:  # (each row's g_players: the free head's share prior)
@@ -1235,8 +1248,11 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 	pool_iter, pool_chunks, pool_t = iter(()), [], None
 	stats = {"critic_rows_own": int(len(order)), "critic_rows_pool": 0}
 	heldout = crit.get("pool_heldout")
+	free = card_free_gb(device)
+	stats["card_free_gb"] = free
+	thin = free == free and free < CARD_FREE_THIN_GB  # (the held-out passes 128 rows a call, no after-read)
 	if heldout is not None and len(heldout["decisions"]):  # (e5, 2026-11-18: the pool's fit on games the critic never trains on)
-		h_t, h_hidden, h_phi, _, h_m, h_players = pool_states(cm, heldout, device, config, oom=crit.get("oom"), players=True)
+		h_t, h_hidden, h_phi, _, h_m, h_players = pool_states(cm, heldout, device, config, oom=crit.get("oom"), players=True, chunk=128 if thin else 256)
 		h_out = critic_outputs(cm, h_hidden, h_phi, h_t["rivals"], h_t["mask"], h_t["share_logit"].float())
 		h_rows = torch.arange(h_m, device=device)
 		stats["critic_unexplained_pool_heldout"] = critic_unexplained(h_out, h_rows, h_t["targets"], h_t["share_valid"])
@@ -1332,7 +1348,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			if name in ("own", "pool"):
 				stats[f"critic_steps_{name}"] = len(values)
 				stats[f"critic_pass_{name}"] = [round(v, 4) for v in values]  # (each minibatch's loss in order: the log's pass line)
-	if heldout is not None and len(heldout["decisions"]):  # (the held-out tenth again after the steps: does the pass's gain reach games it never saw?)
+	if heldout is not None and len(heldout["decisions"]) and not thin:  # (the held-out tenth again after the steps: does the pass's gain reach games it never saw?)
 		h_t, h_hidden, h_phi, _, h_m = pool_states(cm, heldout, device, config, oom=crit.get("oom"))
 		h_out = critic_outputs(cm, h_hidden, h_phi, h_t["rivals"], h_t["mask"], h_t["share_logit"].float())
 		stats["critic_unexplained_pool_heldout_after"] = critic_unexplained(h_out, torch.arange(h_m, device=device), h_t["targets"], h_t["share_valid"])
