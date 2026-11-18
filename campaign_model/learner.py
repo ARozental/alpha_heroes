@@ -418,6 +418,29 @@ class CampaignLearner:
 			self.loss_scale, self.head_weights_frozen = controls_of(torch.load(config.controls_from, map_location="cpu", weights_only=False))
 			print(f"campaign: the training controls of {config.controls_from}: the loss weights {self.loss_scale and self.loss_scale['weight']}, the value heads' held weights {'taken' if self.head_weights_frozen is not None else 'none'}", flush=True)
 		set_advice_prior(self.model, config, self.version)
+		# The separate critic (config.critic_net, critic.py): its own network and optimizer, saved beside the policy's in
+		# the checkpoint ("critic", "critic_optimizer"), never served; the policy's link_map trains toward its states
+		self.critic = self.critic_optimizer = None
+		self.critic_pool_files = []
+		if getattr(config, "critic_net", False):
+			from .critic import Critic, critic_kwargs, critic_optimizer
+
+			self.critic_kwargs = critic_kwargs(config, self.kwargs)
+			self.critic = Critic(**self.critic_kwargs).to(device).eval()
+			mark_resets_done(self.critic.body)
+			set_advice_prior(self.critic.body, config, self.version)
+			self.critic_optimizer = critic_optimizer(self.critic, config)
+			if resume and latest.exists():
+				saved = torch.load(latest, map_location=device, weights_only=False)
+				if "critic" in saved:
+					self.critic.load_state_dict(saved["critic"])
+					self.critic_optimizer.load_state_dict(saved["critic_optimizer"])
+					print(f"campaign: the critic resumed ({sum(p.numel() for p in self.critic.parameters())} parameters)", flush=True)
+				del saved
+			self.model.link_outputs = True
+			if getattr(config, "critic_pool", ""):
+				self.critic_pool_files = sorted(Path(config.critic_pool).glob("slim_*.pkl"))
+			print(f"campaign: the critic network: {self.critic_kwargs}, {sum(p.numel() for p in self.critic.parameters())} parameters; the NK2 pool {len(self.critic_pool_files)} games ({getattr(config, 'critic_pool', '') or 'none'})", flush=True)
 		if getattr(config, "nk2_inputs", False) or config.nk2_prior or config.nk2_prior_fallback or config.nk2_label_prior or config.nk2_follow or not getattr(config, "nk2_teacher", True):
 			print(f"campaign: schema 19: Nullkiller2's view as inputs {'on' if getattr(config, 'nk2_inputs', False) else 'off'} (off in {getattr(config, 'nk2_input_dropout', 0.0):g} of the training games), its own choice followed at a chance of {config.nk2_follow:g}, the prior on it {config.nk2_label_prior:g}, on its best candidate {config.nk2_prior:g} (fallback {config.nk2_prior_fallback:g}), the teacher's loss {'on' if getattr(config, 'nk2_teacher', True) else 'OFF'}", flush=True)
 		if stale_clips(self.grad_clips, config.grad_clip_since):  # (a recalibration: config.grad_clip_since)
@@ -782,13 +805,17 @@ class CampaignLearner:
 		if not played:
 			unspool(game for game, _ in games)
 			return False
-		starts, trust, (weight, outcome) = day_starts(self.model, played, self.model_lock), self.grade_trust(), self.end_credit()
+		if self.critic is not None:
+			set_advice_prior(self.critic.body, self.config, self.version)
+		starts = critic_day_starts(self.critic, played, self.model_lock, self.empire) if self.critic is not None else day_starts(self.model, played, self.model_lock)
+		trust, (weight, outcome) = self.grade_trust(), self.end_credit()
 		memory.append(("starts", rss_gb()))
 		foresight = [] if self.kwargs.get("architecture") == "v2" else None  # (v2's foresight labels, each game's)
 		sets = [] if getattr(self.config, "nk2_advice", 0) > 0 else None  # (the teacher's entries beyond the advice's: advice.teacher_sets)
 		decisions, targets, labels, growth, returns, advantages, errors, players, forecasts, row = [], [], [], [], [], [], [], [], [], Counter()
 		growth_real, attributed = [], {"share_now": [], "taken": []}
-		privileged = [] if self.config.privileged_critic and getattr(self.model, "privileged", None) is not None else None  # (privileged_rivals, each game's)
+		privileged = [] if self.config.privileged_critic and getattr(self.model, "privileged", None) is not None and self.critic is None else None  # (privileged_rivals, each game's)
+		critic_parts, critic_rows = [], []  # (config.critic_net)
 		end = {"targets": [], "real": [], "step": [], "week": [], "price": []}
 		if self.config.schedule_action_price > 0:  # (each decision's actions through its 7-day window: labels.actions_ahead)
 			end["actions"] = []
@@ -832,6 +859,12 @@ class CampaignLearner:
 				end["loops"].append(loop_rows(game, stats=loop_seen)[fresh])
 			if privileged is not None:
 				privileged.append(privileged_rivals(game, fresh, len(decisions), self.empire))
+			if self.critic is not None:  # (the critic's rivals at every row; its rows: one decision drawn per player-day)
+				critic_parts.append(privileged_rivals(game, fresh, len(decisions), self.empire))
+				groups = {}
+				for j, d in enumerate([d for d, keep in zip(game.decisions, fresh) if keep]):
+					groups.setdefault((d.color, d.day), []).append(len(decisions) + j)
+				critic_rows.extend(int(np.random.choice(rows_)) for rows_ in groups.values())
 			decisions += [d for d, keep in zip(game.decisions, fresh) if keep]
 			hidden.append(np.full(int(fresh.sum()), choice_hidden(game), dtype=bool))
 			place, count = {}, Counter()  # (all_decisions: every record as sent, unusable ones too: a gap breaks a sequence)
@@ -921,7 +954,7 @@ class CampaignLearner:
 			out_of_memory = None
 			with self.model_lock:
 				try:
-					metrics, self.lr_scale = ppo_update(self.model, self.optimizer, decisions, targets, returns, replace(self.config, nk2_gather_weight=gather_weight, target_kl=self.config.target_kl * valve_k), device=self.device, lr_scale=self.lr_scale, weights=self.labels.weights, advantages=advantages, growth=growth, labels=labels, end=end, foresight=foresight, growth_real=np.concatenate(growth_real), attributed=attributed, teacher=self.teacher, teacher_weight=self.loss_weights()["teacher"], share_trust=self.trust(), growth_trust=self.grade_trust().get("G7", 0.0), teacher_sets=sets, loss_weights=self.loss_weights() if getattr(self.config, "loss_shares", False) else None, head_scale=self._head_scale() if getattr(self.config, "head_scale", False) else None, measure_noise=bool(self.config.noise_every) and self.version % self.config.noise_every == 0, streams=(np.concatenate(streams[0]), np.concatenate(streams[1])), clips=self.grad_clips if self.config.grad_clip_by_group else None, privileged={name: np.concatenate([part[name] for part in privileged]) for name in privileged[0]} if privileged else None, hidden=np.concatenate(hidden) if hidden else None, segment_k=self.segment_k if getattr(self.config, "credit_segments", False) else None)
+					metrics, self.lr_scale = ppo_update(self.model, self.optimizer, decisions, targets, returns, replace(self.config, nk2_gather_weight=gather_weight, target_kl=self.config.target_kl * valve_k, **({"value_weight": 0.0, "privileged_critic": False} if self.critic is not None else {})), critic=self._critic_batch(critic_parts, critic_rows) if self.critic is not None else None, device=self.device, lr_scale=self.lr_scale, weights=self.labels.weights, advantages=advantages, growth=growth, labels=labels, end=end, foresight=foresight, growth_real=np.concatenate(growth_real), attributed=attributed, teacher=self.teacher, teacher_weight=self.loss_weights()["teacher"], share_trust=self.trust(), growth_trust=self.grade_trust().get("G7", 0.0), teacher_sets=sets, loss_weights=self.loss_weights() if getattr(self.config, "loss_shares", False) else None, head_scale=self._head_scale() if getattr(self.config, "head_scale", False) else None, measure_noise=bool(self.config.noise_every) and self.version % self.config.noise_every == 0, streams=(np.concatenate(streams[0]), np.concatenate(streams[1])), clips=self.grad_clips if self.config.grad_clip_by_group else None, privileged={name: np.concatenate([part[name] for part in privileged]) for name in privileged[0]} if privileged else None, hidden=np.concatenate(hidden) if hidden else None, segment_k=self.segment_k if getattr(self.config, "credit_segments", False) else None)
 				except torch.OutOfMemoryError as error:  # (handled below, once the error's frames, and their tensors, are gone)
 					out_of_memory = str(error)[:200]
 			if out_of_memory is not None:
@@ -1001,6 +1034,9 @@ class CampaignLearner:
 		memory.append(("trimmed", rss_gb()))
 		if all(value == value for _, value in memory):
 			print("campaign memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
+		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: the critic's and the link's readings)
+			keys = ("critic_unexplained_own", "critic_unexplained_pool", "critic_loss_own_first", "critic_loss_own_last", "critic_loss_pool_first", "critic_loss_pool_last", "critic_rows_own", "critic_rows_pool", "critic_steps_own", "critic_steps_pool", "link_loss", "policy", "last_kl", "kl_target")
+			print("campaign critic: " + "  ".join(f"{k} {float(metrics[k]):.4g}" for k in keys if k in metrics), flush=True)
 		if self.device.type == "cuda":  # (the allocator's live tensors and its reserve, and what the card has left)
 			free, total = torch.cuda.mem_get_info(self.device)
 			print(f"campaign gpu memory (GB): allocated {torch.cuda.memory_allocated(self.device) / 2**30:.1f}  reserved {torch.cuda.memory_reserved(self.device) / 2**30:.1f}  card free {free / 2**30:.1f} of {total / 2**30:.1f}", flush=True)
@@ -1343,12 +1379,54 @@ class CampaignLearner:
 		with self.model_lock:
 			self._save(path)
 
+	def _critic_batch(self, parts, rows):
+		"""ppo_update's critic: the network, its optimizer, every row's rivals (privileged_rivals'), its rows (one decision
+		drawn per player-day of this update's games) and the NK2 pool's rows for it alone (_critic_pool)."""
+		batch = {"module": self.critic, "optimizer": self.critic_optimizer, "rows": np.asarray(rows, dtype=np.int64)}
+		batch.update({name: np.concatenate([part[name] for part in parts]) for name in ("rivals", "present", "share_logit")})
+		share = float(getattr(self.config, "critic_pool_share", 0.5))
+		want = int(round(len(rows) * share / max(1e-6, 1.0 - share))) if self.critic_pool_files and share > 0 else 0
+		batch["pool"] = self._critic_pool(want) if want > 0 else None
+		return batch
+
+	def _critic_pool(self, want):
+		"""About `want` rows of the NK2 pool (config.critic_pool: all-NK2 games, slim_*.pkl, their rows drawn within each
+		player-day), whole games drawn at random: their decisions, rivals (privileged_rivals' on the pool game's rows), and
+		targets from the real outcomes alone (no forecast of ours on them: ladder_targets' and end_targets' trust 0)."""
+		out = {"decisions": [], "rivals": [], "present": [], "share_logit": [], "targets": [], "growth": [], "end": []}
+		taken, tries = 0, 0
+		while taken < want and tries < 4 * len(self.critic_pool_files):
+			tries += 1
+			path = self.critic_pool_files[np.random.randint(len(self.critic_pool_files))]
+			try:
+				with open(path, "rb") as f:
+					game = pickle.load(f)
+				game = game[0] if isinstance(game, tuple) else game
+				if not game.decisions or not game.ledgers:
+					continue
+				t = share_change_labels(game, self.empire) if self.config.share_target == "change" else label(game, self.labels, self.empire)[0]
+				z, real = growth_labels(game, self.empire), end_labels(game, self.empire)
+				graded, grown = ladder_targets(game, t, z, {}, {}, self.config.outcome_share_min)
+				ends = end_targets(game, real, {}, 0.0, self.config.outcome_share_min)
+				every = np.ones(len(game.decisions), dtype=bool)
+				rivals = privileged_rivals(game, every, len(out["decisions"]), self.empire)
+			except Exception as error:  # noqa: BLE001 (a pool game that does not read: the next)
+				print(f"campaign: the NK2 pool's {path.name} skipped ({type(error).__name__}: {str(error)[:120]})", flush=True)
+				continue
+			out["decisions"] += list(game.decisions)
+			for name, value in (("rivals", rivals["rivals"]), ("present", rivals["present"]), ("share_logit", rivals["share_logit"]), ("targets", graded), ("growth", grown), ("end", ends)):
+				out[name].append(np.asarray(value))
+			taken += len(game.decisions)
+		if not out["decisions"]:
+			return None
+		return {"decisions": out["decisions"], **{name: np.concatenate(parts) for name, parts in out.items() if name != "decisions"}}
+
 	def _save(self, path):
 		from battle_model.train import save_atomically  # (whole or not at all: the run resumes from it)
 
 		state = {key: value.detach().cpu() for key, value in self.model.state_dict().items()}
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
-		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs}, path)
+		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs} if getattr(self, "critic", None) is not None else {})}, path)
 
 	# ---- the loss shares (config.loss_shares) ----
 
@@ -1746,6 +1824,54 @@ def day_starts(model, games, lock, batch=64):
 		for j, (g, i) in enumerate(chunk):
 			d = games[g].decisions[i]
 			starts[g][(d.color, d.day)] = (i, shares[j], grown[j], float(log_value[j]), float(end[j]), float(prior[j]))
+	return starts
+
+
+def critic_day_starts(critic, games, lock, empire=EmpireConfig(), batch=64):
+	"""day_starts' forecasts from the separate critic (config.critic_net): each player's first turn decision of each day,
+	its trunk then its head with the rivals' states at those rows (privileged_rivals over them: each rival's last
+	day-start row on a day before) and our true share's logit as the day began. The same structure as day_starts'."""
+	import copy
+
+	from .critic import rival_extra
+
+	rows, parts, firsts = [], [], []
+	for g, game in enumerate(games):
+		seen, chosen = set(), []
+		for i, d in enumerate(game.decisions):
+			if d.kind == c.DecisionKind.TURN and (d.color, d.day) not in seen:
+				seen.add((d.color, d.day))
+				chosen.append(i)
+		view = copy.copy(game)
+		view.decisions = [game.decisions[i] for i in chosen]
+		parts.append(privileged_rivals(view, np.ones(len(chosen), dtype=bool), len(rows), empire))
+		rows += [(g, i) for i in chosen]
+	starts = [{} for _ in games]
+	if not rows:
+		return starts
+	device = next(critic.parameters()).device
+	n = len(rows)
+	hidden, phi, players = torch.zeros(n, critic.dim, device=device), torch.zeros(n, device=device), torch.zeros(n, device=device)
+	chunks = [np.arange(k, min(k + batch, n)) for k in range(0, n, batch)]
+	with lock, torch.no_grad():
+		for chunk, inputs in _prefetched(chunks, lambda part: decode_inputs([games[rows[j][0]].decisions[rows[j][1]] for j in part]), device):
+			_, h, p = critic.trunk(inputs)
+			index = torch.as_tensor(chunk, device=device)
+			hidden[index], phi[index], players[index] = h.float(), p.float(), inputs["g_players"].float()
+		rivals = torch.from_numpy(np.concatenate([part["rivals"] for part in parts])).to(device)
+		mask = torch.from_numpy(np.concatenate([part["present"] for part in parts])).to(device).float() * (rivals >= 0).float()
+		rivals = rivals.clamp(min=0)
+		share = torch.from_numpy(np.concatenate([part["share_logit"] for part in parts]).astype(np.float32)).to(device)
+		raw = critic.head(hidden, hidden[rivals], mask, share, rival_extra(phi, phi[rivals], mask)).float()
+		out = critic.outputs(raw, share)
+	shares = out["value"].float().cpu().numpy()
+	grown = ((2 * torch.sigmoid(out["growth_logit"]) - 1) * GROWTH_CAP).float().cpu().numpy()
+	log_value = np.log(np.maximum(phi.cpu().numpy(), PHI_FLOOR))
+	end = torch.sigmoid(out["end_logit"]).float().cpu().numpy()
+	prior = 1.0 / np.maximum(players.cpu().numpy(), 2.0)
+	for j, (g, i) in enumerate(rows):
+		d = games[g].decisions[i]
+		starts[g][(d.color, d.day)] = (i, shares[j], grown[j], float(log_value[j]), float(end[j]), float(prior[j]))
 	return starts
 
 

@@ -323,6 +323,19 @@ class CampaignConfig:
 	# the same receiver, GIVE_ALL's starting preference at most TAKE_BEST's - 1 (model.CustomFeatures.multi_prior;
 	# take_leads_on in the weights); GIVE_ALL stays legal. False: as before, bit for bit
 	take_best_leads: bool = False
+	# The separate critic network (the user, 2026-11-18; campaign_model/critic.py): the policy loses the value heads'
+	# gradient; the credit's per-row baselines (V7, G7, V_end) are the critic's; it trains on one decision drawn per
+	# player-day (and critic_pool's rows, up to critic_pool_share of its positions); the link loss (link_weight) on those
+	# rows pulls the policy's state toward the critic's. False: as before, bit for bit
+	critic_net: bool = False
+	critic_dim: int = 0  # (0: the policy's model_dim)
+	critic_cell_dim: int = 0  # (0: the policy's model_cell_dim)
+	critic_layers: int = 0  # (0: the policy's model_layers)
+	critic_lr: float = 1e-4  # the critic's body; its head at learning_rate x value_lr_factor (the value group's)
+	critic_batch: int = 64  # the critic's rows a step (its gradient over them)
+	link_weight: float = 1.0  # the link loss's weight in the policy's loss (sized on a smoke: its gradient on the body ~ the policy loss's)
+	critic_pool: str = ""  # a directory of all-NK2 games' rows (slim_*.pkl) for the critic alone; never the policy's or the link loss's
+	critic_pool_share: float = 0.5  # the pool's share of the critic's positions an update, at most
 	# What the share heads V2, V5, V7 forecast (the model's "value" output; V_end is our share at the end either way):
 	#   "share"   our share of all empires' value VALUE_OFFSETS days on (from 1 / players)
 	#   "change"  how much the logit of that share changes by then (labels.share_change_labels; the user's design,

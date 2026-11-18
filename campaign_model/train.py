@@ -57,7 +57,7 @@ def model_kwargs(config):
 	kwargs = {"dim": config.model_dim, "cell_dim": config.model_cell_dim, "heads": config.model_heads, "layers": config.model_layers}
 	if config.model_architecture == "v1":
 		return kwargs
-	return {**kwargs, "architecture": config.model_architecture, **({"share_target": config.share_target} if config.share_target != "share" else {})}
+	return {**kwargs, "architecture": config.model_architecture, **({"share_target": config.share_target} if config.share_target != "share" else {}), **({"link_map": True} if getattr(config, "critic_net", False) else {})}
 
 
 @contextlib.contextmanager
@@ -749,7 +749,7 @@ def excess_loss(logits, targets):
 
 # A step's metrics, in ppo_update's order: value the heads' loss at their own weights (comparable whatever head_scale
 # does), value_weighted at head_scale's (what the update takes)
-STEP_PARTS = ("policy", "value", "entropy", "below_floor", "clip_fraction", "kl", "teacher_kl", "teacher_ce", "value_weighted", "teacher_outside", "value_privileged", "adv_loss", "nkp_loss")
+STEP_PARTS = ("policy", "value", "entropy", "below_floor", "clip_fraction", "kl", "teacher_kl", "teacher_ce", "value_weighted", "teacher_outside", "value_privileged", "adv_loss", "nkp_loss", "link_loss")
 # The teacher's outputs its KL reads (teacher_kl), put in each micro-batch as "t:<name>"
 TEACHER_OUTPUTS = ("type_logp", "option_logp") + tuple(output for output, _ in HEADS.values())
 
@@ -979,6 +979,13 @@ def micro_loss(out, batch, config, foresight_config=None, split=False, privilege
 
 		nkp_part, _ = nk_loss({k: v for k, v in out.items() if k.startswith("nkp_")}, {k[4:]: v for k, v in out.items() if k.startswith("nkt:")})
 		loss = loss + config.nk_predict_weight * batch["share"] * nkp_part
+	# The link loss (config.critic_net, critic.py): the policy's state mapped onto the separate critic's (its target
+	# detached: the critic's state as the update started), on the critic's rows of the minibatch alone
+	link_part = torch.zeros((), device=keep.device)
+	if "link_pred" in out and "link_target" in batch:
+		err = ((out["link_pred"].float() - batch["link_target"].float()) ** 2).mean(dim=-1)
+		link_part = (err * batch["link_valid"]).sum() / batch["count_link"]
+		loss = loss + config.link_weight * link_part
 	fs_parts = fs_share = None
 	labels = {name[3:]: value for name, value in batch.items() if name.startswith("fs:")}
 	if labels and "fs_turn" in out:
@@ -1006,6 +1013,7 @@ def micro_loss(out, batch, config, foresight_config=None, split=False, privilege
 		privileged_part.detach(),  # value_privileged: the privileged critic's loss, its heads' mean at their own weights
 		adv_part.detach(),  # adv_loss: the advantage head's squared error (0 with config.adv_weight 0)
 		nkp_part.detach(),  # nkp_loss: nk_predict's head's loss on its blind rows (0 with config.nk_predict_weight 0)
+		link_part.detach(),  # link_loss: the policy's state against the critic's on the critic's rows (0 without config.critic_net)
 	]).float()
 	if split:  # (each term at weight 1 against the learner's loss shares, the loss_weights it sets: the plan's apart too;
 		# the privileged critic's not among them: it reaches its own weights only)
@@ -1019,11 +1027,137 @@ def micro_loss(out, batch, config, foresight_config=None, split=False, privilege
 			terms["advantage"] = config.adv_weight * adv_part
 		if config.nk_predict_weight > 0 and "nkp_move" in out:
 			terms["nk_predict"] = config.nk_predict_weight * batch["share"] * nkp_part
+		if "link_pred" in out and "link_target" in batch:  # (grad_raw_link: its gradient's norm, at its weight, to size it)
+			terms["link"] = config.link_weight * link_part
 		return loss, metrics, fs_parts, fs_share, terms
 	return loss, metrics, fs_parts, fs_share
 
 
 NKP_PREPASS = 8  # nk_predict's fit (config.nk_predict_weight): read on the prepass's first this many chunks
+
+
+def critic_outputs(cm, hidden, phi, rivals, mask, share_logit, chunk=4096):
+	"""The separate critic's outputs (critic.Critic.outputs) for every row from its trunk's states (no gradient): each
+	row's rivals [N, R] (rows of the same states), mask [N, R], our true share's logit as the day began [N]."""
+	from .critic import CRITIC_OUT, rival_extra
+
+	n = hidden.shape[0]
+	raw = torch.zeros(n, CRITIC_OUT, device=hidden.device)
+	with torch.no_grad():
+		for first in range(0, n, chunk):
+			part = slice(first, first + chunk)
+			r = rivals[part]
+			raw[part] = cm.head(hidden[part], hidden[r], mask[part], share_logit[part], rival_extra(phi[part], phi[r], mask[part])).float()
+		return cm.outputs(raw, share_logit)
+
+
+def critic_unexplained(out, rows, targets, valid):
+	"""The share heads' fresh loss over a constant guess's (value_unexplained's form) on these rows: 1 no fit at all."""
+	if rows.numel() == 0:
+		return float("nan")
+	t, v = targets[rows], valid[rows]
+	mean = (t * v).sum(dim=0) / v.sum(dim=0).clamp(min=1)
+	guess = torch.logit(mean.clamp(1e-4, 1 - 1e-4)).expand_as(t)
+	masked = lambda x: ((x * v).sum(dim=0) / v.sum(dim=0).clamp(min=1)).sum()  # noqa: E731
+	base = float(masked(excess_loss(guess, t)))
+	return float(masked(excess_loss(out["value_logit"][rows].float(), t))) / base if base > 1e-6 else float("nan")
+
+
+def critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, head_w, growth_weight):
+	"""The critic's loss on its rows: the share heads, the growth heads (our value's log growth on their 0..1 scale) and
+	V_end, each at the update's head weight (head_w, config.head_scale) where it has one, their mean."""
+	share = head_loss(out["value_logit"], targets, share_valid)
+	total = (share * head_w["w:share"]).sum() if head_w is not None and "w:share" in head_w else share.sum()
+	heads = float(c.N_VALUE_OFFSETS)
+	if growth is not None:
+		now = phi.detach().clamp(min=PHI_FLOOR).log().unsqueeze(-1)
+		scaled = ((growth - now).clamp(-GROWTH_CAP, GROWTH_CAP) + GROWTH_CAP) / (2 * GROWTH_CAP)
+		grown = head_loss(out["growth_logit"], scaled, growth_valid)
+		total = total + ((grown * head_w["w:growth"]).sum() if head_w is not None and "w:growth" in head_w else growth_weight * grown.sum())
+		heads += growth_weight * c.N_VALUE_OFFSETS
+	if end is not None:
+		ended = head_loss(out["end_logit"].unsqueeze(-1), end.unsqueeze(-1), end_valid.unsqueeze(-1))
+		total = total + ((ended * head_w["w:end"]).sum() if head_w is not None and "w:end" in head_w else ended.sum())
+		heads += 1.0
+	return total / heads
+
+
+def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, share, targets_t, share_valid, growth_t, growth_valid, end_t, end_valid, head_w, prefetch, model_inputs, device):
+	"""The separate critic's steps an update (config.critic_net): one pass over its rows of this update (one decision drawn
+	per player-day) and the NK2 pool's (crit["pool"], at most config.critic_pool_share of its positions), in minibatches
+	of config.critic_batch, alternating; each row's rivals' states and Phi as the update started (no gradient through
+	them). Its own optimizer: nothing else moves. Its losses' means over the pass's first and last quarter, its fit on the
+	pool's rows before its steps (the own rows' is the prepass's)."""
+	from .critic import rival_extra
+
+	opt, size = crit["optimizer"], max(1, int(config.critic_batch))
+	order = own_rows[torch.randperm(own_rows.numel(), device=own_rows.device)].cpu().numpy()
+	own_chunks = [order[i : i + size] for i in range(0, len(order), size)]
+	pool = crit.get("pool")
+	pool_iter, pool_chunks, pool_t = iter(()), [], None
+	stats = {"critic_rows_own": int(len(order)), "critic_rows_pool": 0}
+	if pool is not None and len(pool["decisions"]):
+		from .records import decode_inputs
+
+		m = len(pool["decisions"])
+		pool_t = {name: torch.from_numpy(np.asarray(pool[name])).to(device) for name in ("rivals", "present", "share_logit", "targets", "growth", "end")}
+		pool_t["mask"] = pool_t["present"].float() * (pool_t["rivals"] >= 0).float()
+		pool_t["rivals"] = pool_t["rivals"].clamp(min=0)
+		pool_t["share_valid"], pool_t["growth_valid"], pool_t["end_valid"] = (torch.isfinite(pool_t[k]).float() for k in ("targets", "growth", "end"))
+		for k in ("targets", "growth", "end"):
+			pool_t[k] = pool_t[k].float().nan_to_num(0.0)
+		decode_pool = pool.get("decode") or (lambda rows_: decode_inputs([pool["decisions"][i] for i in rows_]))  # noqa: E731 (a test's own inputs: pool["decode"])
+		p_hidden, p_phi = torch.zeros(m, cm.dim, device=device), torch.zeros(m, device=device)
+		with torch.no_grad():  # (the pool's states for its rows' rivals, and its fit before the steps)
+			for rows, inputs in _prefetched([np.arange(i, min(i + 256, m)) for i in range(0, m, 256)], decode_pool, device):
+				_, h, p = cm.trunk(inputs)
+				p_hidden[rows], p_phi[rows] = h.float(), p.float()
+		p_out = critic_outputs(cm, p_hidden, p_phi, pool_t["rivals"], pool_t["mask"], pool_t["share_logit"].float())
+		stats["critic_unexplained_pool"] = critic_unexplained(p_out, torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
+		perm = np.random.permutation(m)
+		pool_chunks = [perm[i : i + size] for i in range(0, m, size)]
+		pool_iter = _prefetched(pool_chunks, decode_pool, device)
+		stats["critic_rows_pool"] = int(m)
+	cm.train()
+	losses = {"own": [], "pool": []}
+	own_iter = prefetch(own_chunks)
+	sources = [("own", own_iter, len(own_chunks)), ("pool", pool_iter, len(pool_chunks))]
+	left = {name: count for name, _, count in sources}
+	while any(left.values()):
+		for name, it, _ in sources:
+			if not left[name]:
+				continue
+			left[name] -= 1
+			rows, inputs = next(it)
+			idx = torch.as_tensor(np.asarray(rows), device=device)
+			if name == "own":
+				_, h, p = cm.trunk(model_inputs(inputs))
+				r, mk, sl = rivals[idx], mask[idx], share[idx]
+				raw = cm.head(h, hidden_all[r], mk, sl, rival_extra(p.detach().float(), phi_all[r], mk))
+				t, sv = targets_t[idx], share_valid[idx]
+				g, gv = (growth_t[idx], growth_valid[idx]) if growth_t is not None else (None, None)
+				e, ev = (end_t[idx], end_valid[idx]) if end_t is not None else (None, None)
+			else:
+				_, h, p = cm.trunk(inputs)
+				r, mk, sl = pool_t["rivals"][idx], pool_t["mask"][idx], pool_t["share_logit"][idx].float()
+				raw = cm.head(h, p_hidden[r], mk, sl, rival_extra(p.detach().float(), p_phi[r], mk))
+				t, sv, g, gv, e, ev = pool_t["targets"][idx], pool_t["share_valid"][idx], pool_t["growth"][idx], pool_t["growth_valid"][idx], pool_t["end"][idx], pool_t["end_valid"][idx]
+			loss = critic_loss(cm.outputs(raw.float(), sl), p, t, sv, g, gv, e, ev, head_w, config.growth_weight)
+			opt.zero_grad(set_to_none=True)
+			loss.backward()
+			torch.nn.utils.clip_grad_norm_(cm.parameters(), max(float(config.grad_clip), 1e-6))
+			opt.step()
+			losses[name].append(float(loss.detach()))
+	cm.eval()
+	for it in (own_iter, pool_iter):  # (their decode threads ended)
+		if hasattr(it, "close"):
+			it.close()
+	for name, values in losses.items():
+		if values:
+			q = max(1, len(values) // 4)
+			stats[f"critic_loss_{name}_first"], stats[f"critic_loss_{name}_last"] = float(np.mean(values[:q])), float(np.mean(values[-q:]))
+			stats[f"critic_steps_{name}"] = len(values)
+	return stats
 
 
 SHARED_PREFIXES = ("encode_", "blocks.", "unet.", "read_tiles.", "sides.", "tile_sides.", "join_", "stamp_")  # (foresight.gradient_check's shared layers)
@@ -1322,7 +1456,7 @@ def ppo_update(
 	model, optimizer, decisions, targets, returns, config=CampaignConfig(), decode=None, device=torch.device("cpu"), lr_scale=1.0, weights=LabelConfig().weights, advantages=None,
 	growth=None, labels=None, end=None, foresight=None, growth_real=None, measure_noise=False, attributed=None, teacher=None, teacher_weight=None,
 	share_trust=1.0, head_scale=None, teacher_sets=None, loss_weights=None, streams=None, clips=None, privileged=None,
-	growth_trust=1.0, hidden=None, segment_k=None,
+	growth_trust=1.0, hidden=None, segment_k=None, critic=None,
 ):
 	"""One update: config.passes over the decisions in minibatches of config.batch_size (each pass leaves out its
 	last partial one: fixed shapes for Apple's GPU), stopped by the KL control. targets [N, N_VALUE_OFFSETS]: the
@@ -1488,6 +1622,15 @@ def ppo_update(
 	anchor, end_now, prior = torch.empty(n, device=device), torch.empty(n, device=device), torch.empty(n, device=device)
 	growth_now, log_phi = torch.zeros(n, device=device), torch.zeros(n, device=device)  # (G7's logit, our log value: the attributed credit's)
 	segments = getattr(config, "credit_segments", False) and config.credit == "schedule" and growth is not None
+	# The separate critic (config.critic_net; critic.py): its trunk on every row in the prepass (no gradient), its head
+	# over them after it (the credit's per-row baselines V7, G7, V_end), its link state on its training rows (the policy's
+	# link loss), then its own steps on those rows and the pool's (train_critic)
+	crit = critic
+	if crit is not None:
+		cm = crit["module"]
+		cm.eval()
+		model.link_outputs = True
+		c_hidden_all, c_link_all, c_phi_all = torch.zeros(n, cm.dim, device=device), torch.zeros(n, 3 * cm.dim, device=device), torch.zeros(n, device=device)
 	if segments:  # (config.credit_segments: every offset's heads, V2 V5 V7 and G2 G5 G7)
 		value_all, growth_all = torch.zeros(n, c.N_VALUE_OFFSETS, device=device), torch.zeros(n, c.N_VALUE_OFFSETS, device=device)
 	side = torch.full((n,), 36.0, device=device)  # (each decision's map side: the schedule credit's share weight)
@@ -1529,6 +1672,10 @@ def ppo_update(
 			out = graphs.eval(raw, budget, prepare) if graphs else model(model_inputs(raw))
 			logp, _ = chosen_logp(out, {k: choice[k][index] for k in ("kind", "action", "index", "cell")})
 			anchor[index] = logp
+			if crit is not None:  # (the critic's trunk, eager, no gradient: its state at every row)
+				c_link, c_hidden, c_phi = cm.trunk(model_inputs(raw))
+				c_hidden_all[index], c_link_all[index], c_phi_all[index] = c_hidden.float(), c_link.float(), c_phi.float()
+				del c_link, c_hidden, c_phi
 			if adv_before is not None:
 				predicted, named = advantage_of(out, choice["action"][index], choice["index"][index])
 				adv_before[index], adv_followed[index], adv_labelled[index] = predicted.float(), named, out["adv_label"][:, 0] >= 0
@@ -1614,6 +1761,18 @@ def ppo_update(
 			value_now = value_now + corr_all[:, k - 1]
 			end_now = torch.sigmoid(logits_all["end"] + corr_all[:, k])
 		del logits_all, corr_all
+	critic_stats = {}
+	if crit is not None:  # (the critic's per-row baselines: V7, G7, V_end at every row, as the update starts)
+		c_rivals = torch.from_numpy(np.asarray(crit["rivals"])).to(device)
+		c_mask = torch.from_numpy(np.asarray(crit["present"], dtype=np.float32)).to(device) * (c_rivals >= 0).float()
+		c_rivals = c_rivals.clamp(min=0)
+		c_share = torch.from_numpy(np.asarray(crit["share_logit"], dtype=np.float32)).to(device)
+		c_out = critic_outputs(cm, c_hidden_all, c_phi_all, c_rivals, c_mask, c_share)
+		value_now, growth_now, end_now = c_out["value_logit"][:, -1].float(), c_out["growth_logit"][:, -1].float(), torch.sigmoid(c_out["end_logit"].float())
+		own_rows = torch.from_numpy(np.asarray(crit["rows"], dtype=np.int64)).to(device)
+		critic_stats["critic_unexplained_own"] = critic_unexplained(c_out, own_rows, targets_t, share_valid)
+		link_valid = torch.zeros(n, device=device)
+		link_valid[own_rows] = 1.0
 	# config.head_scale: the heads' target variances this update (the growth heads' on their 0..1 scale, over the value
 	# now), into the running ones (head_scale["var"]), and the heads' weights from them (head_weights)
 	head_w, head_var, head_residual, head_var_slow = None, None, None, None
@@ -1833,6 +1992,8 @@ def ppo_update(
 			# up to the whole minibatch's, at 1 / micro_batches of its peak memory (2026-10-28: the update's ~8 GB on
 			# Apple's GPU next to the battle learner's sent the machine into swap)
 			counts = {"credit": (whole * credited[index].float()).sum().clamp(min=1), "keep": whole.sum().clamp(min=1), "share": share_valid[index].sum(dim=0)}
+			if crit is not None:  # (the link loss: a mean over the minibatch's critic rows)
+				counts["link"] = link_valid[index].sum().clamp(min=1)
 			if advice_t is not None:
 				counts["advised"] = (whole * advice_t["advised"][index]).sum().clamp(min=1)
 			if growth is not None:
@@ -1869,6 +2030,8 @@ def ppo_update(
 					batch.update(head_w)
 				if priv_t is not None:  # (the privileged critic's rivals: their states as the update started)
 					batch.update(priv_rivals=state_all[priv_t["rivals"][sub]], priv_mask=priv_t["mask"][sub], priv_share=priv_t["share_logit"][sub])
+				if crit is not None:  # (the link loss's targets: the critic's state as the update started, its rows alone)
+					batch.update(link_target=c_link_all[sub], link_valid=link_valid[sub], count_link=counts["link"])
 				batch.update(weights_t)
 				if advice_t is not None:  # Nullkiller2's advice, at the teacher's weight
 					batch.update({name: value[sub] for name, value in advice_t.items()}, count_advised=counts["advised"], teacher_weight=teacher_weight_t)
@@ -1947,6 +2110,11 @@ def ppo_update(
 		decoded.close()  # (its thread ends, its decoded batches freed)
 	model.eval()
 	gpu_mb = max(gpu_mb, gpu_held(device, release=True))  # (CUDA: the peak logged, the cache released: the other GPU process keeps its headroom)
+	if crit is not None:  # (the critic's own steps: its rows of this update and the pool's)
+		critic_stats.update(train_critic(cm, crit, config, own_rows, c_hidden_all, c_phi_all, c_rivals, c_mask, c_share, targets_t, share_valid,
+			growth_t if growth is not None else None, growth_valid if growth is not None else None, end_t if end is not None else None, end_valid if end is not None else None,
+			head_w, lambda chunks: _prefetched(chunks, decode, device, fed, config.decode_threads), model_inputs, device))
+		del c_hidden_all, c_link_all, c_phi_all
 	if config.target_kl and steps:
 		if stopped:
 			lr_scale = max(0.1, lr_scale / 1.5)
@@ -1986,6 +2154,7 @@ def ppo_update(
 		kl_growth=float(np.polyfit(np.arange(len(kl_trace)), kl_trace, 1)[0]) if len(kl_trace) > 2 else float("nan"),
 		unsound=int(unsound.sum()),
 		decisions=n,
+		**critic_stats,
 		value_fresh=value_fresh,
 		value_unexplained=value_unexplained,
 		**privileged_stats,  # (config.privileged_critic: its fit, its corrections' size, the rivals a decision had)
