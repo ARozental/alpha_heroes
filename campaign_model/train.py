@@ -1036,6 +1036,20 @@ def micro_loss(out, batch, config, foresight_config=None, split=False, privilege
 NKP_PREPASS = 8  # nk_predict's fit (config.nk_predict_weight): read on the prepass's first this many chunks
 
 
+CRITIC_PREPASS_CHUNKS = 4  # the prepass's chunks the critic's trunk takes at once (eager: its cost was its launches, 3x the policy's prepass at 128 rows a call, joint9's first updates)
+
+
+def critic_states(cm, pending, hidden_all, link_all, phi_all):
+	"""The critic's trunk on the prepass's pending chunks at once (their inputs joined row-wise), its states written to
+	their rows; pending emptied."""
+	index = torch.cat([i for i, _ in pending])
+	inputs = {name: torch.cat([x[name] for _, x in pending]) for name in pending[0][1]}
+	with torch.no_grad():
+		link, hidden, phi = cm.trunk(inputs)
+	hidden_all[index], link_all[index], phi_all[index] = hidden.float(), link.float(), phi.float()
+	pending.clear()
+
+
 def critic_outputs(cm, hidden, phi, rivals, mask, share_logit, chunk=4096):
 	"""The separate critic's outputs (critic.Critic.outputs) for every row from its trunk's states (no gradient): each
 	row's rivals [N, R] (rows of the same states), mask [N, R], our true share's logit as the day began [N]."""
@@ -1109,14 +1123,14 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		decode_pool = pool.get("decode") or (lambda rows_: decode_inputs([pool["decisions"][i] for i in rows_]))  # noqa: E731 (a test's own inputs: pool["decode"])
 		p_hidden, p_phi = torch.zeros(m, cm.dim, device=device), torch.zeros(m, device=device)
 		with torch.no_grad():  # (the pool's states for its rows' rivals, and its fit before the steps)
-			for rows, inputs in _prefetched([np.arange(i, min(i + 256, m)) for i in range(0, m, 256)], decode_pool, device):
+			for rows, inputs in _prefetched([np.arange(i, min(i + 256, m)) for i in range(0, m, 256)], decode_pool, device, threads=config.decode_threads):
 				_, h, p = cm.trunk(inputs)
 				p_hidden[rows], p_phi[rows] = h.float(), p.float()
 		p_out = critic_outputs(cm, p_hidden, p_phi, pool_t["rivals"], pool_t["mask"], pool_t["share_logit"].float())
 		stats["critic_unexplained_pool"] = critic_unexplained(p_out, torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
 		perm = np.random.permutation(m)
 		pool_chunks = [perm[i : i + size] for i in range(0, m, size)]
-		pool_iter = _prefetched(pool_chunks, decode_pool, device)
+		pool_iter = _prefetched(pool_chunks, decode_pool, device, threads=config.decode_threads)
 		stats["critic_rows_pool"] = int(m)
 	cm.train()
 	losses = {"own": [], "pool": []}
@@ -1631,6 +1645,7 @@ def ppo_update(
 		cm.eval()
 		model.link_outputs = True
 		c_hidden_all, c_link_all, c_phi_all = torch.zeros(n, cm.dim, device=device), torch.zeros(n, 3 * cm.dim, device=device), torch.zeros(n, device=device)
+		c_pending = []  # (the prepass's chunks waiting for the critic's trunk: critic_states)
 	if segments:  # (config.credit_segments: every offset's heads, V2 V5 V7 and G2 G5 G7)
 		value_all, growth_all = torch.zeros(n, c.N_VALUE_OFFSETS, device=device), torch.zeros(n, c.N_VALUE_OFFSETS, device=device)
 	side = torch.full((n,), 36.0, device=device)  # (each decision's map side: the schedule credit's share weight)
@@ -1672,10 +1687,10 @@ def ppo_update(
 			out = graphs.eval(raw, budget, prepare) if graphs else model(model_inputs(raw))
 			logp, _ = chosen_logp(out, {k: choice[k][index] for k in ("kind", "action", "index", "cell")})
 			anchor[index] = logp
-			if crit is not None:  # (the critic's trunk, eager, no gradient: its state at every row)
-				c_link, c_hidden, c_phi = cm.trunk(model_inputs(raw))
-				c_hidden_all[index], c_link_all[index], c_phi_all[index] = c_hidden.float(), c_link.float(), c_phi.float()
-				del c_link, c_hidden, c_phi
+			if crit is not None:  # (the critic's trunk, eager, no gradient: its state at every row, CRITIC_PREPASS_CHUNKS chunks at once)
+				c_pending.append((index, model_inputs(raw)))
+				if len(c_pending) >= CRITIC_PREPASS_CHUNKS:
+					critic_states(cm, c_pending, c_hidden_all, c_link_all, c_phi_all)
 			if adv_before is not None:
 				predicted, named = advantage_of(out, choice["action"][index], choice["index"][index])
 				adv_before[index], adv_followed[index], adv_labelled[index] = predicted.float(), named, out["adv_label"][:, 0] >= 0
@@ -1711,6 +1726,8 @@ def ppo_update(
 				state_all[index] = out["value_hidden"].float()
 				logits_all["share"][index], logits_all["end"][index] = out["value_logit"].float(), out["end_logit"].float()
 			gpu_anchor_mb = max(gpu_anchor_mb, gpu_held(device))
+		if crit is not None and c_pending:
+			critic_states(cm, c_pending, c_hidden_all, c_link_all, c_phi_all)
 		if device.type == "cuda":
 			torch.cuda.synchronize(device)
 		clock["prepass"] = time.perf_counter() - prepass_started
