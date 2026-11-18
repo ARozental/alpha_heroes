@@ -1141,6 +1141,28 @@ def critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_v
 	return total / heads
 
 
+def pool_states(cm, pool, device, config, oom=None):
+	"""An NK2 pool sample's tensors on the device (rivals, mask, share logit, targets with their valid masks), its rows'
+	states and Phi from the critic's trunk (no gradient, 256 rows a call, halved on running out of memory), its decoder
+	and its row count."""
+	from .records import decode_inputs
+
+	m = len(pool["decisions"])
+	pool_t = {name: torch.from_numpy(np.asarray(pool[name])).to(device) for name in ("rivals", "present", "share_logit", "targets", "growth", "end")}
+	pool_t["mask"] = pool_t["present"].float() * (pool_t["rivals"] >= 0).float()
+	pool_t["rivals"] = pool_t["rivals"].clamp(min=0)
+	pool_t["share_valid"], pool_t["growth_valid"], pool_t["end_valid"] = (torch.isfinite(pool_t[k]).float() for k in ("targets", "growth", "end"))
+	for k in ("targets", "growth", "end"):
+		pool_t[k] = pool_t[k].float().nan_to_num(0.0)
+	decode_pool = pool.get("decode") or (lambda rows_: decode_inputs([pool["decisions"][i] for i in rows_]))  # noqa: E731 (a test's own inputs: pool["decode"])
+	p_hidden, p_phi = torch.zeros(m, cm.dim, device=device), torch.zeros(m, device=device)
+	with torch.no_grad():  # (the pool's states for its rows' rivals, and its fit before the steps)
+		for rows, inputs in _prefetched([np.arange(i, min(i + 256, m)) for i in range(0, m, 256)], decode_pool, device, threads=config.decode_threads):
+			_, h, p = trunk_in_halves(cm, inputs, oom)
+			p_hidden[rows], p_phi[rows] = h.float(), p.float()
+	return pool_t, p_hidden, p_phi, decode_pool, m
+
+
 def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, share, targets_t, share_valid, growth_t, growth_valid, end_t, end_valid, head_w, prefetch, model_inputs, device):
 	"""The separate critic's steps an update (config.critic_net): one pass over its rows of this update (one decision drawn
 	per player-day) and the NK2 pool's (crit["pool"], at most config.critic_pool_share of its positions), in minibatches
@@ -1155,22 +1177,18 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 	pool = crit.get("pool")
 	pool_iter, pool_chunks, pool_t = iter(()), [], None
 	stats = {"critic_rows_own": int(len(order)), "critic_rows_pool": 0}
+	heldout = crit.get("pool_heldout")
+	if heldout is not None and len(heldout["decisions"]):  # (e5, 2026-11-18: the pool's fit on games the critic never trains on)
+		h_t, h_hidden, h_phi, _, h_m = pool_states(cm, heldout, device, config, oom=crit.get("oom"))
+		h_out = critic_outputs(cm, h_hidden, h_phi, h_t["rivals"], h_t["mask"], h_t["share_logit"].float())
+		stats["critic_unexplained_pool_heldout"] = critic_unexplained(h_out, torch.arange(h_m, device=device), h_t["targets"], h_t["share_valid"])
+		if hasattr(cm, "free"):
+			with torch.no_grad():
+				stats["critic_unexplained_free_pool_heldout"] = critic_unexplained(cm.free(h_hidden), torch.arange(h_m, device=device), h_t["targets"], h_t["share_valid"])
+		stats["critic_rows_pool_heldout"] = int(h_m)
+		del h_t, h_hidden, h_phi, h_out
 	if pool is not None and len(pool["decisions"]):
-		from .records import decode_inputs
-
-		m = len(pool["decisions"])
-		pool_t = {name: torch.from_numpy(np.asarray(pool[name])).to(device) for name in ("rivals", "present", "share_logit", "targets", "growth", "end")}
-		pool_t["mask"] = pool_t["present"].float() * (pool_t["rivals"] >= 0).float()
-		pool_t["rivals"] = pool_t["rivals"].clamp(min=0)
-		pool_t["share_valid"], pool_t["growth_valid"], pool_t["end_valid"] = (torch.isfinite(pool_t[k]).float() for k in ("targets", "growth", "end"))
-		for k in ("targets", "growth", "end"):
-			pool_t[k] = pool_t[k].float().nan_to_num(0.0)
-		decode_pool = pool.get("decode") or (lambda rows_: decode_inputs([pool["decisions"][i] for i in rows_]))  # noqa: E731 (a test's own inputs: pool["decode"])
-		p_hidden, p_phi = torch.zeros(m, cm.dim, device=device), torch.zeros(m, device=device)
-		with torch.no_grad():  # (the pool's states for its rows' rivals, and its fit before the steps)
-			for rows, inputs in _prefetched([np.arange(i, min(i + 256, m)) for i in range(0, m, 256)], decode_pool, device, threads=config.decode_threads):
-				_, h, p = cm.trunk(inputs)
-				p_hidden[rows], p_phi[rows] = h.float(), p.float()
+		pool_t, p_hidden, p_phi, decode_pool, m = pool_states(cm, pool, device, config, oom=crit.get("oom"))
 		p_out = critic_outputs(cm, p_hidden, p_phi, pool_t["rivals"], pool_t["mask"], pool_t["share_logit"].float())
 		stats["critic_unexplained_pool"] = critic_unexplained(p_out, torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
 		if hasattr(cm, "free"):

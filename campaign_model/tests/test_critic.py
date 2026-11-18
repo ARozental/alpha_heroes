@@ -358,3 +358,27 @@ def test_with_the_critic_the_value_readings_are_the_critics(monkeypatch):
 	metrics = _run(cfg, policy, critic, decisions, targets, decode, none, None)
 	assert metrics["value_unexplained"] == pytest.approx(0.0, abs=1e-3)
 	assert all(metrics[f"value_ev_d{k}"] == pytest.approx(1.0, abs=1e-3) for k in c.VALUE_OFFSETS)
+
+
+def test_the_held_out_pool_is_read_and_never_trained_on():
+	"""(e5, 2026-11-18) crit["pool_heldout"]: its fit read before the steps (critic_unexplained_pool_heldout), its rows
+	never in a step: the critic moves the same with or without it."""
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=16)
+	n = len(decisions)
+	pool = {"decisions": decisions, "decode": decode, **{k: v.copy() for k, v in none.items()}, "targets": targets, "growth": np.full((n, c.N_VALUE_OFFSETS), np.nan, np.float32), "end": np.full(n, 0.3, np.float32)}
+	p0, c0 = copy.deepcopy(policy), copy.deepcopy(critic)
+
+	def run(policy_, critic_, heldout):
+		torch.manual_seed(9)
+		np.random.seed(9)
+		optimizer = torch.optim.Adam(policy_.parameters(), lr=1e-3)
+		crit = {"module": critic_, "optimizer": critic_optimizer(critic_, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None, "pool_heldout": heldout}
+		metrics, _ = ppo_update(policy_, optimizer, decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, n).astype(np.float32), critic=crit)
+		return metrics
+
+	with_heldout = run(policy, critic, pool)
+	without = run(p0, c0, None)
+	assert np.isfinite(with_heldout["critic_unexplained_pool_heldout"]) and with_heldout["critic_rows_pool_heldout"] == n
+	assert "critic_unexplained_pool_heldout" not in without
+	for (name, a), (_, b) in zip(critic.named_parameters(), c0.named_parameters()):
+		assert torch.equal(a, b), name

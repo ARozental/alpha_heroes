@@ -33,6 +33,7 @@ import shutil
 import threading
 import time
 import traceback
+import zlib
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -446,7 +447,7 @@ class CampaignLearner:
 		# The separate critic (config.critic_net, critic.py): its own network and optimizer, saved beside the policy's in
 		# the checkpoint ("critic", "critic_optimizer"), never served; the policy's link_map trains toward its states
 		self.critic = self.critic_optimizer = None
-		self.critic_pool_files = []
+		self.critic_pool_files, self.critic_pool_heldout = [], []
 		if getattr(config, "critic_net", False):
 			from .critic import Critic, critic_kwargs, critic_optimizer, load_critic
 
@@ -464,8 +465,12 @@ class CampaignLearner:
 				del saved
 			self.model.link_outputs = True
 			if getattr(config, "critic_pool", ""):
-				self.critic_pool_files = sorted(Path(config.critic_pool).glob("slim_*.pkl"))
-			print(f"campaign: the critic network: {self.critic_kwargs}, {sum(p.numel() for p in self.critic.parameters())} parameters; the NK2 pool {len(self.critic_pool_files)} games ({getattr(config, 'critic_pool', '') or 'none'})", flush=True)
+				files = sorted(Path(config.critic_pool).glob("slim_*.pkl"))
+				# (e5, 2026-11-18: a tenth of the pool's games held out, never trained on, by their names: the pool's
+				# fit measured on them, critic_unexplained_pool_heldout; the trained pool's reading is not held out)
+				self.critic_pool_heldout = [p for p in files if zlib.crc32(p.name.encode()) % 10 == 0]
+				self.critic_pool_files = [p for p in files if zlib.crc32(p.name.encode()) % 10 != 0]
+			print(f"campaign: the critic network: {self.critic_kwargs}, {sum(p.numel() for p in self.critic.parameters())} parameters; the NK2 pool {len(self.critic_pool_files)} games trained on, {len(self.critic_pool_heldout)} held out ({getattr(config, 'critic_pool', '') or 'none'})", flush=True)
 		if getattr(config, "nk2_inputs", False) or config.nk2_prior or config.nk2_prior_fallback or config.nk2_label_prior or config.nk2_follow or not getattr(config, "nk2_teacher", True):
 			print(f"campaign: schema 19: Nullkiller2's view as inputs {'on' if getattr(config, 'nk2_inputs', False) else 'off'} (off in {getattr(config, 'nk2_input_dropout', 0.0):g} of the training games), its own choice followed at a chance of {config.nk2_follow:g}, the prior on it {config.nk2_label_prior:g}, on its best candidate {config.nk2_prior:g} (fallback {config.nk2_prior_fallback:g}), the teacher's loss {'on' if getattr(config, 'nk2_teacher', True) else 'OFF'}", flush=True)
 		if stale_clips(self.grad_clips, config.grad_clip_since):  # (a recalibration: config.grad_clip_since)
@@ -1103,11 +1108,11 @@ class CampaignLearner:
 			print("campaign memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
 		print("campaign stages (seconds): " + "  ".join(f"{b[0]} {b[1] - a[1]:.1f}" for a, b in zip(marks, marks[1:])), flush=True)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: TensorBoard's critic/ set)
-			for name, key in (("unexplained_own", "critic_unexplained_own"), ("unexplained_pool", "critic_unexplained_pool"), ("unexplained_free_own", "critic_unexplained_free_own"), ("unexplained_free_pool", "critic_unexplained_free_pool"), ("loss_free_own", "critic_loss_free_own_last"), ("loss_free_pool", "critic_loss_free_pool_last"), ("loss_own", "critic_loss_own_last"), ("loss_pool", "critic_loss_pool_last"), ("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool")):
+			for name, key in (("unexplained_own", "critic_unexplained_own"), ("unexplained_pool", "critic_unexplained_pool"), ("unexplained_free_own", "critic_unexplained_free_own"), ("unexplained_free_pool", "critic_unexplained_free_pool"), ("unexplained_pool_heldout", "critic_unexplained_pool_heldout"), ("unexplained_free_pool_heldout", "critic_unexplained_free_pool_heldout"), ("loss_free_own", "critic_loss_free_own_last"), ("loss_free_pool", "critic_loss_free_pool_last"), ("loss_own", "critic_loss_own_last"), ("loss_pool", "critic_loss_pool_last"), ("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool")):
 				if key in metrics and float(metrics[key]) == float(metrics[key]):
 					self.writer.add_scalar(f"critic/{name}", float(metrics[key]), self.version)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: the critic's and the link's readings)
-			keys = ("critic_unexplained_own", "critic_unexplained_pool", "critic_unexplained_free_own", "critic_unexplained_free_pool", "critic_loss_free_own_last", "critic_loss_free_pool_last", "critic_loss_own_first", "critic_loss_own_last", "critic_loss_pool_first", "critic_loss_pool_last", "critic_rows_own", "critic_rows_pool", "critic_steps_own", "critic_steps_pool", "critic_oom_retries", "link_loss", "policy", "last_kl", "kl_target")
+			keys = ("critic_unexplained_own", "critic_unexplained_pool", "critic_unexplained_pool_heldout", "critic_unexplained_free_own", "critic_unexplained_free_pool", "critic_unexplained_free_pool_heldout", "critic_rows_pool_heldout", "critic_loss_free_own_last", "critic_loss_free_pool_last", "critic_loss_own_first", "critic_loss_own_last", "critic_loss_pool_first", "critic_loss_pool_last", "critic_rows_own", "critic_rows_pool", "critic_steps_own", "critic_steps_pool", "critic_oom_retries", "link_loss", "policy", "last_kl", "kl_target")
 			print("campaign critic: " + "  ".join(f"{k} {float(metrics[k]):.4g}" for k in keys if k in metrics), flush=True)
 		if self.device.type == "cuda":  # (the allocator's live tensors and its reserve, and what the card has left)
 			free, total = torch.cuda.mem_get_info(self.device)
@@ -1463,17 +1468,20 @@ class CampaignLearner:
 		share = float(getattr(self.config, "critic_pool_share", 0.5))
 		want = int(round(len(rows) * share / max(1e-6, 1.0 - share))) if self.critic_pool_files and share > 0 else 0
 		batch["pool"] = self._critic_pool(want) if want > 0 else None
+		held = getattr(self, "critic_pool_heldout", [])
+		batch["pool_heldout"] = self._critic_pool(CRITIC_HELDOUT_ROWS, held) if held else None
 		return batch
 
-	def _critic_pool(self, want):
+	def _critic_pool(self, want, files=None):
 		"""About `want` rows of the NK2 pool (config.critic_pool: all-NK2 games, slim_*.pkl, their rows drawn within each
 		player-day), whole games drawn at random: their decisions, rivals (privileged_rivals' on the pool game's rows), and
 		targets from the real outcomes alone (no forecast of ours on them: ladder_targets' and end_targets' trust 0)."""
 		out = {"decisions": [], "rivals": [], "present": [], "share_logit": [], "targets": [], "growth": [], "end": []}
+		files = self.critic_pool_files if files is None else files
 		taken, tries = 0, 0
-		while taken < want and tries < 4 * len(self.critic_pool_files):
+		while taken < want and tries < 4 * len(files):
 			tries += 1
-			path = self.critic_pool_files[np.random.randint(len(self.critic_pool_files))]
+			path = files[np.random.randint(len(files))]
 			try:
 				with open(path, "rb") as f:
 					game = pickle.load(f)
@@ -1926,7 +1934,8 @@ def gpu_mode(path=None):
 		return 95
 
 
-CRITIC_DAY_START_BATCH = 512  # (was 64: ~80 eager trunk calls an update under the model lock; e5's 95% target, 2026-11-18)
+CRITIC_HELDOUT_ROWS = 1024  # the held-out tenth of the NK2 pool's rows read an update (no gradient): critic_unexplained_pool_heldout
+CRITIC_DAY_START_BATCH = 256  # (was 64: ~80 eager trunk calls an update under the model lock; 512 would ask the 6.5 GiB block that failed joint9 v13: 256 as the prepass, ~3.3 GiB)
 
 
 def critic_day_starts(critic, games, lock, empire=EmpireConfig(), batch=None, oom=None):
