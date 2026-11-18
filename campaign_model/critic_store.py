@@ -1,0 +1,185 @@
+"""The critic's NK2 data as a store of game-day groups (e5 for the user, 2026-11-18). A pool sample of ~15 WHOLE games
+gave the critic 15 outcomes a pass, memorised inside it (its pool loss fell first -> last every pass and rose again at
+the next). Here each update's NK2 rows are game-days drawn over every game in the store.
+
+A group is one game-day: one row of every player who has a decision that day (one of the day's kept decisions, drawn),
+trained, with its labels from the real outcomes alone (trust 0, as _critic_pool's); and each of those rows' rivals'
+rows (privileged_rivals': a rival's last decision on a day BEFORE ours, so nothing after our decision is in it), carried
+as rival-only rows (their states feed the privileged head; no loss on them). Rival indices are local to the group.
+
+build_store: a LIST OF GAMES (the static pool's today; the on-demand NK2 games and our own replay later) into block
+files of groups scattered at random, so a block holds game-days of every game. CriticStore.take: whole groups in order
+until a number of trained rows; what is left of a block opens the next take; a pass of the store sees no row twice.
+heldout_block: one fixed block of the same shape from the held-out games (the live held-out reading). assemble: groups
+into train_critic's pool dict, "train" naming the trained rows."""
+import pickle
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+
+from .empire import EmpireConfig
+
+STORE_BLOCKS = 32  # block files of a store (the static pool: ~1,000 game-days, ~6,000 rows each)
+
+
+def game_groups(game, game_id, config, empire=EmpireConfig(), labels=None, rng=None):
+	"""A game's groups, one a game-day (see the module). config: share_target and outcome_share_min; labels:
+	labels.LabelConfig for share_target "share"."""
+	from .labels import LabelConfig, end_labels, end_targets, growth_labels, label, ladder_targets, share_change_labels
+	from .learner import privileged_rivals
+
+	rng = rng if rng is not None else np.random.default_rng()
+	n = len(game.decisions)
+	if not n or not game.ledgers:
+		return []
+	t = share_change_labels(game, empire) if config.share_target == "change" else label(game, labels or LabelConfig(), empire)[0]
+	z, real = growth_labels(game, empire), end_labels(game, empire)
+	graded, grown = ladder_targets(game, t, z, {}, {}, config.outcome_share_min)
+	ends = end_targets(game, real, {}, 0.0, config.outcome_share_min)
+	rivals = privileged_rivals(game, np.ones(n, dtype=bool), 0, empire)
+	by_day = defaultdict(lambda: defaultdict(list))
+	for i, d in enumerate(game.decisions):
+		by_day[d.day][d.color].append(i)
+	groups = []
+	for day in sorted(by_day):
+		trained = [int(rng.choice(rows)) for _, rows in sorted(by_day[day].items())]
+		rival_rows = sorted({int(r) for i in trained for r in rivals["rivals"][i] if r >= 0} - set(trained))
+		order = trained + rival_rows
+		local = {row: k for k, row in enumerate(order)}
+		r = rivals["rivals"][trained]
+		groups.append({
+			"game": game_id, "day": int(day), "rows": [game.decisions[i] for i in order], "trained": len(trained),
+			"targets": np.asarray(graded[trained], np.float32), "growth": np.asarray(grown[trained], np.float32), "end": np.asarray(ends[trained], np.float32),
+			"share_logit": np.asarray(rivals["share_logit"][trained], np.float32), "present": np.asarray(rivals["present"][trained], np.float32),
+			"rivals": np.where(r >= 0, np.vectorize(lambda x: local.get(int(x), -1))(np.maximum(r, 0)), -1).astype(np.int64),
+		})
+	return groups
+
+
+def _load_game(path):
+	with open(path, "rb") as f:
+		game = pickle.load(f)
+	return game[0] if isinstance(game, tuple) else game
+
+
+def build_store(games, folder, config, empire=EmpireConfig(), labels=None, blocks=STORE_BLOCKS, seed=0):
+	"""games: (game id, a Game or its pickle's path) pairs. Their groups scattered at random over `blocks` block files
+	in `folder` (block_00000.pkl ..., each a run of pickled groups). Returns the store's size."""
+	folder = Path(folder)
+	folder.mkdir(parents=True, exist_ok=True)
+	rng = np.random.default_rng(seed)
+	files = [open(folder / f"block_{b:05d}.pkl", "wb") for b in range(blocks)]
+	size = {"games": 0, "game_days": 0, "trained_rows": 0, "rival_rows": 0, "skipped": 0}
+	try:
+		for game_id, game in games:
+			try:
+				game = _load_game(game) if isinstance(game, (str, Path)) else game
+				groups = game_groups(game, game_id, config, empire, labels, rng)
+			except Exception as error:  # noqa: BLE001 (a game that does not read: the next)
+				print(f"critic store: {game_id} skipped ({type(error).__name__}: {str(error)[:120]})", flush=True)
+				size["skipped"] += 1
+				continue
+			size["games"] += 1
+			for group in groups:
+				pickle.dump(group, files[int(rng.integers(blocks))], protocol=pickle.HIGHEST_PROTOCOL)
+				size["game_days"] += 1
+				size["trained_rows"] += group["trained"]
+				size["rival_rows"] += len(group["rows"]) - group["trained"]
+	finally:
+		for f in files:
+			f.close()
+	size["blocks"] = blocks
+	return size
+
+
+def read_block(path):
+	"""A block file's groups."""
+	groups = []
+	with open(path, "rb") as f:
+		while True:
+			try:
+				groups.append(pickle.load(f))
+			except EOFError:
+				return groups
+
+
+def heldout_block(games, path, config, rows=5000, empire=EmpireConfig(), labels=None, seed=0):
+	"""ONE fixed block from the held-out games: groups drawn uniformly over all of them until `rows` trained rows."""
+	rng = np.random.default_rng(seed)
+	every = []
+	for game_id, game in games:
+		game = _load_game(game) if isinstance(game, (str, Path)) else game
+		every += game_groups(game, game_id, config, empire, labels, rng)
+	order = rng.permutation(len(every))
+	chosen, trained = [], 0
+	for i in order:
+		if trained >= rows:
+			break
+		chosen.append(every[i])
+		trained += every[i]["trained"]
+	with open(path, "wb") as f:
+		for group in chosen:
+			pickle.dump(group, f, protocol=pickle.HIGHEST_PROTOCOL)
+	return {"game_days": len(chosen), "trained_rows": trained, "games": len({g["game"] for g in chosen})}
+
+
+class CriticStore:
+	"""The store's blocks read in turn (each block's groups in a random order); take(want): whole groups until `want`
+	trained rows, the rest of the block opening the next take; a pass of the store sees no row twice."""
+
+	def __init__(self, folder, seed=None):
+		self.blocks = sorted(Path(folder).glob("block_*.pkl"))
+		assert self.blocks, f"no blocks in {folder}"
+		self.rng = np.random.default_rng(seed)
+		# (a random block first: a restart does not re-read the same blocks first)
+		self.block, self.groups, self.position, self.passes = int(self.rng.integers(len(self.blocks))) - 1, [], 0, 0
+
+	def take(self, want):
+		chosen, trained = [], 0
+		while trained < want:
+			if self.position >= len(self.groups):
+				self.block += 1
+				if self.block >= len(self.blocks):
+					self.block, self.passes = 0, self.passes + 1
+				self.groups = read_block(self.blocks[self.block])
+				self.groups = [self.groups[i] for i in self.rng.permutation(len(self.groups))]
+				self.position = 0
+				if not self.groups:
+					continue
+			group = self.groups[self.position]
+			self.position += 1
+			chosen.append(group)
+			trained += group["trained"]
+		return chosen
+
+
+def assemble(groups, rivals_width=None):
+	"""Groups into train_critic's pool dict: every row (trained, then rival-only, group by group), each row's rivals as
+	indices into it (-1 none), targets NaN on rival-only rows, and "train": the trained rows' indices."""
+	from .model_v2 import PRIVILEGED_RIVALS
+
+	width = rivals_width or PRIVILEGED_RIVALS
+	decisions, train = [], []
+	parts = {"rivals": [], "present": [], "share_logit": [], "targets": [], "growth": [], "end": []}
+	for g in groups:
+		base, k, m = len(decisions), g["trained"], len(g["rows"])
+		decisions += g["rows"]
+		train += range(base, base + k)
+		rivals = np.full((m, width), -1, np.int64)
+		rivals[:k] = np.where(g["rivals"] >= 0, g["rivals"] + base, -1)
+		present = np.zeros((m, width), np.float32)
+		present[:k] = g["present"]
+		share = np.zeros(m, np.float32)
+		share[:k] = g["share_logit"]
+		targets = np.full((m,) + g["targets"].shape[1:], np.nan, np.float32)
+		targets[:k] = g["targets"]
+		growth = np.full((m,) + g["growth"].shape[1:], np.nan, np.float32)
+		growth[:k] = g["growth"]
+		end = np.full(m, np.nan, np.float32)
+		end[:k] = g["end"]
+		for name, value in (("rivals", rivals), ("present", present), ("share_logit", share), ("targets", targets), ("growth", growth), ("end", end)):
+			parts[name].append(value)
+	if not decisions:
+		return None
+	return {"decisions": decisions, "train": np.asarray(train, np.int64), **{name: np.concatenate(values) for name, values in parts.items()}}

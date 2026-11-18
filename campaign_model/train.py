@@ -1276,10 +1276,12 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		if hasattr(cm, "free"):
 			with torch.no_grad():
 				stats["critic_unexplained_visible_pool"] = critic_unexplained(cm.free(p_hidden), torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
-		perm = np.random.permutation(m)
-		pool_chunks = [perm[i : i + size] for i in range(0, m, size)]
+		# (the store's samples, critic_store.assemble: its rival-only rows feed states only, never a step)
+		trained = np.asarray(pool["train"], dtype=np.int64) if pool.get("train") is not None else np.arange(m)
+		perm = np.random.permutation(trained)
+		pool_chunks = [perm[i : i + size] for i in range(0, len(perm), size)]
 		pool_iter = _prefetched(pool_chunks, decode_pool, device, threads=config.decode_threads)
-		stats["critic_rows_pool"] = int(m)
+		stats["critic_rows_pool"] = int(len(trained))
 	cm.train()
 	losses = {name: [] for name in ("own", "pool", "visible_own", "visible_pool", "raw_own", "raw_pool")}
 	oom = crit.get("oom") if isinstance(crit.get("oom"), dict) else {"retries": 0}

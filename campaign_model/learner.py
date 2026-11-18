@@ -204,6 +204,15 @@ def value_shared_now(config, version):
 	return max(shared, 1.25 ** -(version - start + 1))
 
 
+def store_empire_matches(meta, empire):
+	"""The critic store's labels (meta.json's empire, critic_store.py) were built at this empire."""
+	import dataclasses
+
+	if not meta or "empire" not in meta:
+		return False
+	return json.loads(json.dumps(dataclasses.asdict(empire), default=str)) == json.loads(json.dumps(meta["empire"], default=str))
+
+
 def mirror_empire(critic_body, model):
 	"""The separate critic's Φ as the policy's (the audit of 2026-11-18: set_advice_prior refilled the critic's from
 	EmpireConfig() every update while the run's ramps, _ramp_no_town / _ramp_phi / _unit_rule, set the policy's alone:
@@ -453,6 +462,16 @@ class CampaignLearner:
 		# the checkpoint ("critic", "critic_optimizer"), never served; the policy's link_map trains toward its states
 		self.critic = self.critic_optimizer = None
 		self.critic_pool_files, self.critic_pool_heldout = [], []
+		self.critic_store = self.critic_store_heldout = self.critic_store_meta = None
+		if getattr(config, "critic_net", False) and getattr(config, "critic_store", ""):  # (critic_store.py: game-days over every game)
+			from .critic_store import CriticStore, assemble, read_block
+
+			folder = Path(config.critic_store)
+			self.critic_store_meta = json.loads((folder / "meta.json").read_text())
+			self.critic_store = CriticStore(folder)
+			held = folder / "heldout.pkl"
+			self.critic_store_heldout = assemble(read_block(held)) if held.exists() else None
+			print(f"campaign: the critic store {folder}: {self.critic_store_meta.get('train')}; held out {self.critic_store_meta.get('heldout')}", flush=True)
 		if getattr(config, "critic_net", False):
 			from .critic import Critic, critic_kwargs, critic_optimizer, load_critic
 
@@ -1489,7 +1508,20 @@ class CampaignLearner:
 		batch = {"module": self.critic, "optimizer": self.critic_optimizer, "rows": np.asarray(rows, dtype=np.int64)}
 		batch.update({name: np.concatenate([part[name] for part in parts]) for name in ("rivals", "present", "share_logit")})
 		share = float(getattr(self.config, "critic_pool_share", 0.5))
-		want = int(round(len(rows) * share / max(1e-6, 1.0 - share))) if self.critic_pool_files and share > 0 else 0
+		store = getattr(self, "critic_store", None)
+		want = int(round(len(rows) * share / max(1e-6, 1.0 - share))) if (self.critic_pool_files or store is not None) and share > 0 else 0
+		if store is not None:  # (whole game-day groups up to the share; the rest of a block opens the next update)
+			from .critic_store import assemble
+
+			if not store_empire_matches(self.critic_store_meta, self.empire):
+				if not getattr(self, "_store_mismatch_said", False):
+					self._store_mismatch_said = True
+					print("campaign: FAILURE: the critic store's labels were built at another empire than this update's: the critic trains on our rows alone until the store is rebuilt", flush=True)
+				batch["pool"] = batch["pool_heldout"] = None
+				return batch
+			batch["pool"] = assemble(store.take(want)) if want > 0 else None
+			batch["pool_heldout"] = getattr(self, "critic_store_heldout", None)
+			return batch
 		batch["pool"] = self._critic_pool(want) if want > 0 else None
 		held = getattr(self, "critic_pool_heldout", [])
 		batch["pool_heldout"] = self._critic_pool(CRITIC_HELDOUT_ROWS, held) if held else None

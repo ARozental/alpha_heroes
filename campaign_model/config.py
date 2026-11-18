@@ -336,6 +336,9 @@ class CampaignConfig:
 	link_weight: float = 1.0  # the link loss's weight in the policy's loss (sized on a smoke: its gradient on the body ~ the policy loss's)
 	critic_pool: str = ""  # a directory of all-NK2 games' rows (slim_*.pkl) for the critic alone; never the policy's or the link loss's
 	critic_pool_share: float = 0.5  # the pool's share of the critic's positions an update, at most
+	# The critic's NK2 game-day store (critic_store.py; e5 for the user, 2026-11-18): a folder of block_*.pkl, heldout.pkl
+	# and meta.json; set, it replaces critic_pool's whole-game samples (game-days over every game an update)
+	critic_store: str = ""
 	# What the share heads V2, V5, V7 forecast (the model's "value" output; V_end is our share at the end either way):
 	#   "share"   our share of all empires' value VALUE_OFFSETS days on (from 1 / players)
 	#   "change"  how much the logit of that share changes by then (labels.share_change_labels; the user's design,
