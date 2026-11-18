@@ -80,6 +80,14 @@ GRADIENT_COLUMNS = GRADIENT_COLUMNS + PUSH_COLUMNS
 # LOSS_SCALE_STEP times an update. The teacher's share is how good we are (teacher_share_for), the rest policy : value :
 # foresight 4 : 3 : 1: policy and value never under 15% each
 LOSS_TERMS = ("policy", "value", "teacher", "foresight")
+# (config.critic_net: the link loss in the value's place, its share the value's; the user via e5, 2026-11-18: the
+# balancing unfrozen for joint9, "policy 0.50, link 0.38, foresight 0.12", campaign.link_weight following it)
+CRITIC_LOSS_TERMS = ("policy", "link", "teacher", "foresight")
+
+
+def loss_terms(learner):
+	"""The loss shares' terms: the link's in the value's place with the separate critic."""
+	return CRITIC_LOSS_TERMS if getattr(learner, "critic", None) is not None else LOSS_TERMS
 TEACHER_SHARE_MAX = 0.6
 LOSS_SCALE_STEP = 1.25
 LOSS_SCALE_MEMORY = 0.9  # (each term's log gradient norm, averaged over ~10 updates)
@@ -188,6 +196,23 @@ def value_shared_now(config, version):
 	if shared >= 1.0 or version < start:
 		return 1.0
 	return max(shared, 1.25 ** -(version - start + 1))
+
+
+def mirror_empire(critic_body, model):
+	"""The separate critic's Φ as the policy's (the audit of 2026-11-18: set_advice_prior refilled the critic's from
+	EmpireConfig() every update while the run's ramps, _ramp_no_town / _ramp_phi / _unit_rule, set the policy's alone:
+	the critic's no-town factor 1.0 against the policy's 0.1): every empire_* / phi_* buffer copied from the policy's."""
+	theirs = getattr(critic_body, "features", None)
+	ours = getattr(model, "features", None)
+	if theirs is None or ours is None:
+		return []
+	source = dict(ours.named_buffers())
+	copied = []
+	for name, buffer in theirs.named_buffers():
+		if name.startswith(("empire_", "phi_")) and name in source and source[name].shape == buffer.shape:
+			buffer.copy_(source[name].to(buffer.device, buffer.dtype))
+			copied.append(name)
+	return copied
 
 
 def set_advice_prior(model, config, version=None):
@@ -423,19 +448,19 @@ class CampaignLearner:
 		self.critic = self.critic_optimizer = None
 		self.critic_pool_files = []
 		if getattr(config, "critic_net", False):
-			from .critic import Critic, critic_kwargs, critic_optimizer
+			from .critic import Critic, critic_kwargs, critic_optimizer, load_critic
 
 			self.critic_kwargs = critic_kwargs(config, self.kwargs)
 			self.critic = Critic(**self.critic_kwargs).to(device).eval()
 			mark_resets_done(self.critic.body)
 			set_advice_prior(self.critic.body, config, self.version)
+			mirror_empire(self.critic.body, self.model)
 			self.critic_optimizer = critic_optimizer(self.critic, config)
 			if resume and latest.exists():
 				saved = torch.load(latest, map_location=device, weights_only=False)
 				if "critic" in saved:
-					self.critic.load_state_dict(saved["critic"])
-					self.critic_optimizer.load_state_dict(saved["critic_optimizer"])
-					print(f"campaign: the critic resumed ({sum(p.numel() for p in self.critic.parameters())} parameters)", flush=True)
+					self.critic, self.critic_optimizer, added = load_critic(self.critic, config, saved["critic"], saved["critic_optimizer"])
+					print(f"campaign: the critic resumed ({sum(p.numel() for p in self.critic.parameters())} parameters){f'; new, from 0: {len(added)} tensors ({added[0].split(chr(46))[0]}), its own optimizer group' if added else ''}", flush=True)
 				del saved
 			self.model.link_outputs = True
 			if getattr(config, "critic_pool", ""):
@@ -840,6 +865,7 @@ class CampaignLearner:
 			return False
 		if getattr(self, "critic", None) is not None:
 			set_advice_prior(self.critic.body, self.config, self.version)
+			mirror_empire(self.critic.body, self.model)  # (after the ramps of this update: the policy's Φ)
 		starts = critic_day_starts(self.critic, played, self.model_lock, self.empire) if getattr(self, "critic", None) is not None else day_starts(self.model, played, self.model_lock)
 		trust, (weight, outcome) = self.grade_trust(), self.end_credit()
 		memory.append(("starts", rss_gb()))
@@ -1077,11 +1103,11 @@ class CampaignLearner:
 			print("campaign memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
 		print("campaign stages (seconds): " + "  ".join(f"{b[0]} {b[1] - a[1]:.1f}" for a, b in zip(marks, marks[1:])), flush=True)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: TensorBoard's critic/ set)
-			for name, key in (("unexplained_own", "critic_unexplained_own"), ("unexplained_pool", "critic_unexplained_pool"), ("loss_own", "critic_loss_own_last"), ("loss_pool", "critic_loss_pool_last"), ("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool")):
+			for name, key in (("unexplained_own", "critic_unexplained_own"), ("unexplained_pool", "critic_unexplained_pool"), ("unexplained_free_own", "critic_unexplained_free_own"), ("unexplained_free_pool", "critic_unexplained_free_pool"), ("loss_free_own", "critic_loss_free_own_last"), ("loss_free_pool", "critic_loss_free_pool_last"), ("loss_own", "critic_loss_own_last"), ("loss_pool", "critic_loss_pool_last"), ("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool")):
 				if key in metrics and float(metrics[key]) == float(metrics[key]):
 					self.writer.add_scalar(f"critic/{name}", float(metrics[key]), self.version)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: the critic's and the link's readings)
-			keys = ("critic_unexplained_own", "critic_unexplained_pool", "critic_loss_own_first", "critic_loss_own_last", "critic_loss_pool_first", "critic_loss_pool_last", "critic_rows_own", "critic_rows_pool", "critic_steps_own", "critic_steps_pool", "critic_oom_retries", "link_loss", "policy", "last_kl", "kl_target")
+			keys = ("critic_unexplained_own", "critic_unexplained_pool", "critic_unexplained_free_own", "critic_unexplained_free_pool", "critic_loss_free_own_last", "critic_loss_free_pool_last", "critic_loss_own_first", "critic_loss_own_last", "critic_loss_pool_first", "critic_loss_pool_last", "critic_rows_own", "critic_rows_pool", "critic_steps_own", "critic_steps_pool", "critic_oom_retries", "link_loss", "policy", "last_kl", "kl_target")
 			print("campaign critic: " + "  ".join(f"{k} {float(metrics[k]):.4g}" for k in keys if k in metrics), flush=True)
 		if self.device.type == "cuda":  # (the allocator's live tensors and its reserve, and what the card has left)
 			free, total = torch.cuda.mem_get_info(self.device)
@@ -1487,6 +1513,8 @@ class CampaignLearner:
 		if not getattr(self.config, "nk2_teacher", True):
 			teacher = 0.0
 		rest = 1.0 - teacher
+		if getattr(self, "critic", None) is not None:  # (the value's terms are off: the link takes its share)
+			return {"policy": rest * 4 / 8, "link": rest * 3 / 8, "value": 0.0, "teacher": teacher, "foresight": rest / 8}
 		return {"policy": rest * 4 / 8, "value": rest * 3 / 8, "teacher": teacher, "foresight": rest / 8}
 
 	def loss_weights(self):
@@ -1498,6 +1526,8 @@ class CampaignLearner:
 			return {"value": 1.0, "foresight": 1.0, "teacher": self.teacher_weight if taught else 0.0}
 		if getattr(self, "loss_scale", None) is None:
 			self.loss_scale = {"log_norm": {}, "weight": {"value": 1.0, "teacher": self.teacher_weight, "foresight": 1.0}}
+		if getattr(self, "critic", None) is not None:  # (the link's weight over campaign.link_weight: 1 to start, as it ran)
+			self.loss_scale["weight"].setdefault("link", 1.0)
 		shares = self.loss_shares()
 		if not taught:  # (the others' weights as they stand: the frozen ones, or the balancer's with the teacher's share 0)
 			return {**self.loss_scale["weight"], "teacher": 0.0, "kl_teacher": 0.0}
@@ -1575,16 +1605,17 @@ class CampaignLearner:
 		mean and each weight a step toward the one that gives its term its share against the policy's (GradNorm's balance:
 		weight = share / share_policy x norm_policy / norm over the running means), at most LOSS_SCALE_STEP times."""
 		weights = self.loss_weights()
-		scale = {"policy": 1.0, "entropy": 1.0, "value": weights["value"], "teacher": weights["teacher"], "foresight": weights["foresight"], "plan": weights["foresight"]}
+		scale = {"policy": 1.0, "entropy": 1.0, "value": weights["value"], "teacher": weights["teacher"], "foresight": weights["foresight"], "plan": weights["foresight"], "link": weights.get("link", 1.0)}
 		for term, weight in scale.items():
 			metrics[f"grad_shared_{term}"] = metrics.get(f"grad_raw_{term}", float("nan")) * weight
 			for label in ("night_gain", "danger_gain"):
 				metrics[f"push_{label}_{term}"] = -metrics.get(f"grad_raw_{label}_{term}", float("nan")) * weight
-		metrics.update({f"loss_weight_{term}": weights[term] for term in ("value", "teacher", "foresight")}, teacher_share=self.loss_shares()["teacher"])
+		metrics.update({f"loss_weight_{term}": weights[term] for term in ("value", "teacher", "foresight", "link") if term in weights}, teacher_share=self.loss_shares()["teacher"])
 		if not getattr(self.config, "loss_shares", False):
 			return
 		state = self.loss_scale
-		for term in LOSS_TERMS:
+		terms = loss_terms(self)
+		for term in terms:
 			norm = metrics.get(f"grad_raw_{term}", float("nan"))
 			if np.isfinite(norm) and norm > 0:
 				old = state["log_norm"].get(term)
@@ -1592,16 +1623,16 @@ class CampaignLearner:
 		shares, norms = self.loss_shares(), state["log_norm"]
 		frozen = bool(self.config.loss_shares_freeze) and self.version >= self.config.loss_shares_freeze  # (step 3: measured, not moved)
 		if "policy" in norms and not frozen:
-			for term in ("value", "teacher", "foresight"):
-				if term in norms:
+			for term in terms[1:]:
+				if term in norms and term in state["weight"]:
 					target = shares[term] / shares["policy"] * math.exp(norms["policy"] - norms[term])
 					weight = state["weight"][term]
 					if term == "value":  # (a floor: between its share and VALUE_SHARE_CAP times it, the weight holds)
 						target = float(np.clip(weight, target, VALUE_SHARE_CAP * target))
 					state["weight"][term] = float(np.clip(np.clip(target, weight / LOSS_SCALE_STEP, weight * LOSS_SCALE_STEP), 1e-4, 1e6))
-		now = {term: metrics[f"grad_shared_{term}"] for term in LOSS_TERMS}
+		now = {term: metrics.get(f"grad_shared_{term}", float("nan")) for term in terms}
 		total = sum(v for v in now.values() if np.isfinite(v))
-		print("campaign loss shares (target / this update's): " + "  ".join(f"{term} {shares[term]:.2f}/{now[term] / total if total > 0 and np.isfinite(now[term]) else float('nan'):.2f}" for term in LOSS_TERMS) + "  weights next: " + "  ".join(f"{term} {state['weight'][term]:.3g}" for term in ("value", "teacher", "foresight")) + (f" (frozen since v{self.config.loss_shares_freeze})" if frozen else ""), flush=True)
+		print("campaign loss shares (target / this update's): " + "  ".join(f"{term} {shares[term]:.2f}/{now[term] / total if total > 0 and np.isfinite(now[term]) else float('nan'):.2f}" for term in terms) + "  weights next: " + "  ".join(f"{term} {state['weight'][term]:.3g}" for term in terms[1:] if term in state["weight"]) + (f" (frozen since v{self.config.loss_shares_freeze})" if frozen else ""), flush=True)
 
 	# ---- evaluation ----
 

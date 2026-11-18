@@ -4,6 +4,7 @@ critic weight in what is served, the NK2 pool's rows reaching the critic alone, 
 import copy
 
 import numpy as np
+import pytest
 import torch
 
 from campaign_model import constants as c
@@ -245,3 +246,115 @@ def test_the_critics_day_starts_are_the_same_in_big_calls_and_after_running_out_
 	for g, (a, b, h) in enumerate(zip(small, big, halved)):
 		same(a, b, f"game {g} big")
 		same(a, h, f"game {g} halved")
+
+
+def test_the_free_head_starts_at_the_prior_and_its_loss_reaches_the_body():
+	"""(the user, 2026-11-18: the other critics, unprivileged, on the critic's body) FreeHead: every output at 0 (V_end and
+	the true-share guess at the share prior); its loss, with the auxiliary, moves its own weights and the body's."""
+	from campaign_model.critic import share_prior
+
+	cfg = CampaignConfig(**SMALL, critic_net=True)
+	torch.manual_seed(12)
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	x = tensors(rich_inputs(6, seed=12))
+	_, hidden, phi = critic.trunk(x)
+	out = critic.free(hidden, x["g_players"])
+	prior = share_prior(x["g_players"])
+	assert torch.equal(out["value_logit"], torch.zeros(6, c.N_VALUE_OFFSETS)) and torch.equal(out["growth_logit"], torch.zeros(6, c.N_VALUE_OFFSETS))
+	assert torch.allclose(out["end_logit"], prior) and torch.allclose(out["share_now_logit"], prior)
+	targets = torch.full((6, c.N_VALUE_OFFSETS), 0.7)
+	share_now = torch.tensor([0.5, -1.0, float("nan"), 0.0, 2.0, -2.0])
+	growth = phi.detach().clamp(min=1.0).log().unsqueeze(-1) + torch.tensor([0.05, 0.1, 0.2])
+	loss = critic_loss(out, phi, targets, torch.ones_like(targets), growth, torch.ones_like(targets), torch.full((6,), 0.4), torch.ones(6), None, 1.0, share_now=share_now)
+	assert torch.isfinite(loss)
+	loss.backward()
+	assert all(p.grad is not None and bool(p.grad.abs().sum() > 0) for name, p in critic.free.named_parameters() if name.endswith("bias"))
+	assert all(p.grad is None for p in critic.head.parameters())  # (the privileged head: not in this loss)
+	critic.zero_grad(set_to_none=True)
+	with torch.no_grad():
+		critic.free.value_heads.weight.normal_(0.0, 0.05)
+	_, hidden, phi = critic.trunk(x)
+	critic_loss(critic.free(hidden, x["g_players"]), phi, targets, torch.ones_like(targets), None, None, None, None, None, 1.0).backward()
+	assert any(p.grad is not None and bool(p.grad.abs().sum() > 0) for p in critic.body.parameters())
+
+
+def test_a_checkpoint_from_before_the_free_head_resumes_with_its_moments_and_a_free_head_at_zero():
+	from campaign_model.critic import load_critic
+
+	cfg = CampaignConfig(**SMALL, critic_net=True)
+	torch.manual_seed(13)
+	old = Critic(**critic_kwargs(cfg, model_kwargs(cfg)), free_head=False)
+	opt = critic_optimizer(old, cfg)
+	assert len(opt.param_groups) == 2
+	x = tensors(rich_inputs(4, seed=13))
+	_, h, p = old.trunk(x)
+	(h.square().mean() + old.head(h, h[torch.zeros(4, PRIVILEGED_RIVALS, dtype=torch.long)], torch.ones(4, PRIVILEGED_RIVALS), torch.zeros(4), rival_extra(p, p[torch.zeros(4, PRIVILEGED_RIVALS, dtype=torch.long)], torch.ones(4, PRIVILEGED_RIVALS))).square().mean()).backward()
+	opt.step()
+	saved, saved_opt = copy.deepcopy(old.state_dict()), copy.deepcopy(opt.state_dict())
+	torch.manual_seed(99)
+	new = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	new, new_opt, added = load_critic(new, cfg, saved, saved_opt)
+	assert added and all(k.startswith("free.") for k in added)
+	for k, v in saved.items():
+		assert torch.equal(new.state_dict()[k], v), k
+	assert all(bool((q == 0).all()) for q in new.free.parameters())
+	assert [g["name"] for g in new_opt.param_groups] == ["critic_body", "critic_head", "critic_free"]
+	moved = [q for q in new.body.parameters() if q in new_opt.state and "exp_avg" in new_opt.state[q]]
+	assert moved and sum(len(g["params"]) for g in new_opt.param_groups[:2]) == len(saved_opt["param_groups"][0]["params"]) + len(saved_opt["param_groups"][1]["params"])
+	# (the next checkpoint, with three groups: loads as it is)
+	again, again_opt, none = load_critic(Critic(**critic_kwargs(cfg, model_kwargs(cfg))), cfg, copy.deepcopy(new.state_dict()), copy.deepcopy(new_opt.state_dict()))
+	assert none == [] and len(again_opt.param_groups) == 3
+	# (anything else missing: refused)
+	broken = {k: v for k, v in saved.items() if not k.startswith("head.")}
+	try:
+		load_critic(Critic(**critic_kwargs(cfg, model_kwargs(cfg))), cfg, broken, saved_opt)
+		raise AssertionError("a checkpoint without the privileged head loaded")
+	except RuntimeError:
+		pass
+
+
+def test_an_update_trains_the_free_head_and_reports_its_fit():
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=14)
+	with torch.no_grad():
+		critic.head.direct.weight.normal_(0.0, 0.01)
+	before = copy.deepcopy(critic.free.state_dict())
+	metrics = _run(cfg, policy, critic, decisions, targets, decode, none, None)
+	assert np.isfinite(metrics["critic_unexplained_free_own"]) and np.isfinite(metrics["critic_loss_free_own_last"])
+	assert any(not torch.equal(before[k], v) for k, v in critic.free.state_dict().items())
+
+
+def test_the_critics_phi_is_the_policys_after_the_runs_ramps():
+	"""(the audit of 2026-11-18) learner.mirror_empire: the critic's empire_* / phi_* buffers set to the policy's (its
+	no-town factor 1.0 against the policy's 0.1 before)."""
+	from campaign_model.learner import mirror_empire
+
+	cfg = CampaignConfig(**SMALL, critic_net=True)
+	policy = build_model(model_kwargs(cfg))
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	policy.features.empire_no_town.fill_(0.1)
+	policy.features.phi_hero_base.fill_(1234.0)
+	copied = mirror_empire(critic.body, policy)
+	assert "empire_no_town" in copied and "phi_hero_base" in copied
+	for name, buffer in critic.body.features.named_buffers():
+		if name.startswith(("empire_", "phi_")):
+			assert torch.equal(buffer, dict(policy.features.named_buffers())[name]), name
+
+
+def test_with_the_critic_the_value_readings_are_the_critics(monkeypatch):
+	"""(the audit of 2026-11-18: the trust and the update line read the policy's dead heads) value_ev and
+	value_unexplained from the critic's forecasts: a critic that forecasts the targets exactly explains them all, while
+	the policy's heads (at 0) know nothing."""
+	import campaign_model.train as T
+
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=15)
+	real = T.critic_outputs
+
+	def knowing(*args, **kwargs):
+		out = real(*args, **kwargs)
+		logit = torch.logit(torch.from_numpy(targets).to(out["value_logit"].device).clamp(1e-4, 1 - 1e-4))
+		return {**out, "value_logit": logit, "value": torch.sigmoid(logit)}
+
+	monkeypatch.setattr(T, "critic_outputs", knowing)
+	metrics = _run(cfg, policy, critic, decisions, targets, decode, none, None)
+	assert metrics["value_unexplained"] == pytest.approx(0.0, abs=1e-3)
+	assert all(metrics[f"value_ev_d{k}"] == pytest.approx(1.0, abs=1e-3) for k in c.VALUE_OFFSETS)

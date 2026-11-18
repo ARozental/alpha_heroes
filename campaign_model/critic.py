@@ -16,6 +16,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from battle_model.layers import zero_output
+
 from . import constants as c
 from .model_v2 import HO, PRIVILEGED_RIVALS, PRIVILEGED_WIDTH, TO, CampaignModelV2
 
@@ -70,11 +72,48 @@ def rival_extra(phi_own, phi_rivals, mask):
 	return torch.cat([top, count], dim=-1)
 
 
+FREE_SHARE_AUX_WEIGHT = 0.25  # the free head's guess of our true share as the day began: this x a share head's mean weight
+
+
+def share_prior(players):
+	"""The logit of 1 / players (0 with no players given): the policy's value heads' start (model_v2.value)."""
+	if players is None:
+		return 0.0
+	return -torch.log(players.clamp(min=2).float() - 1)
+
+
+class FreeHead(nn.Module):
+	"""The unprivileged head on the critic's body (the user, 2026-11-18: "add the other critics as well (for d=2,5,7)
+	... 3 of every kind including the % value change critics, and probably also the auxiliary losses"): from the body's
+	value_hidden alone, in the policy's old value heads' form (model_v2.value): V2 V5 V7 (share changes), G2 G5 G7 (our
+	value's growth), V_end from the share prior, and one auxiliary output, our true share's logit as the day began
+	(FREE_SHARE_AUX_WEIGHT); every output 0 to start. Trained on the privileged head's rows, targets and weights, its
+	gradient into the body; the baselines stay the privileged head's."""
+
+	def __init__(self, dim, share_target="share"):
+		super().__init__()
+		self.value_heads = zero_output(nn.Linear(dim, c.N_VALUE_OFFSETS))
+		self.growth_heads = zero_output(nn.Linear(dim, c.N_VALUE_OFFSETS))
+		self.end_head = zero_output(nn.Linear(dim, 1))
+		self.share_head = zero_output(nn.Linear(dim, 1))
+		self.share_target = share_target
+
+	def forward(self, hidden, players=None):
+		"""{"value_logit" [B, 3], "value", "growth_logit" [B, 3], "end_logit" [B], "share_now_logit" [B]}; players: the
+		rows' g_players (None: a prior of 0, enough for the change heads)."""
+		prior = share_prior(players)
+		value_logit = self.value_heads(hidden) + (prior.unsqueeze(-1) if self.share_target == "share" and torch.is_tensor(prior) else 0.0)
+		return {
+			"value_logit": value_logit, "value": torch.sigmoid(value_logit), "growth_logit": self.growth_heads(hidden),
+			"end_logit": self.end_head(hidden).squeeze(-1) + prior, "share_now_logit": self.share_head(hidden).squeeze(-1) + prior,
+		}
+
+
 class Critic(nn.Module):
 	"""The critic network: trunk(x) -> (S [B, 3d], value_hidden [B, d], Phi [B]); head(...) -> raw outputs; outputs(raw,
 	share_logit) -> the value heads' dict as the losses and the credit read it."""
 
-	def __init__(self, dim=64, cell_dim=16, heads=4, layers=2, share_target="share"):
+	def __init__(self, dim=64, cell_dim=16, heads=4, layers=2, share_target="share", free_head=True):
 		super().__init__()
 		self.body = CampaignModelV2(dim=dim, cell_dim=cell_dim, heads=heads, layers=layers, share_target=share_target)
 		for name in POLICY_ONLY:
@@ -82,6 +121,8 @@ class Critic(nn.Module):
 				delattr(self.body, name)
 		self.head = CriticHead(dim)
 		self.dim = dim
+		if free_head:  # (created last: the body's and the privileged head's draws as before)
+			self.free = FreeHead(dim, share_target)
 
 	def trunk(self, x):
 		"""Our state at a decision: S (the link state), value_hidden, and Phi as the policy's domain knowledge computes it."""
@@ -119,12 +160,39 @@ def critic_kwargs(config, policy_kwargs):
 	}
 
 
-def critic_optimizer(critic, config):
-	"""AdamW: the body at config.critic_lr (1e-4), the head as the value group today (learning_rate x value_lr_factor)."""
+def critic_optimizer(critic, config, free=True):
+	"""AdamW: the body at config.critic_lr (1e-4), the privileged head as the value group today (learning_rate x
+	value_lr_factor), then the free head (FreeHead) at the head's rate in a third group (free=False: without it, the
+	optimizer a checkpoint from before the free head saved: load_critic_optimizer)."""
 	head = list(critic.head.parameters())
-	ids = {id(p) for p in head}
+	free_params = list(critic.free.parameters()) if hasattr(critic, "free") else []
+	ids = {id(p) for p in head + free_params}
 	body = [p for p in critic.parameters() if id(p) not in ids]
-	return torch.optim.AdamW([
+	opt = torch.optim.AdamW([
 		{"params": body, "name": "critic_body", "lr": float(getattr(config, "critic_lr", 1e-4)), "weight_decay": 0.0},
 		{"params": head, "name": "critic_head", "lr": float(config.learning_rate * config.value_lr_factor), "weight_decay": 0.0},
 	])
+	if free and free_params:
+		opt.add_param_group({"params": free_params, "name": "critic_free", "lr": float(config.learning_rate * config.value_lr_factor), "weight_decay": 0.0})
+	return opt
+
+
+def load_critic(critic, config, saved_critic, saved_optimizer):
+	"""(critic, its optimizer, what was added) from a checkpoint's "critic" / "critic_optimizer": a checkpoint from before
+	the free head (FreeHead) loads its body and privileged head and their Adam moments; the free head starts at 0 with
+	fresh moments in its own group. Every other key must match (strict)."""
+	own = critic.state_dict()
+	missing = sorted(k for k in own if k not in saved_critic)
+	unexpected = sorted(k for k in saved_critic if k not in own)
+	if unexpected or any(not k.startswith("free.") for k in missing):
+		raise RuntimeError(f"the critic's checkpoint does not fit: missing {missing[:6]}, unexpected {unexpected[:6]}")
+	critic.load_state_dict({**own, **saved_critic})
+	groups = len(saved_optimizer["param_groups"])
+	if groups == 3 or not hasattr(critic, "free"):
+		opt = critic_optimizer(critic, config)
+		opt.load_state_dict(saved_optimizer)
+		return critic, opt, missing
+	opt = critic_optimizer(critic, config, free=False)
+	opt.load_state_dict(saved_optimizer)
+	opt.add_param_group({"params": list(critic.free.parameters()), "name": "critic_free", "lr": float(config.learning_rate * config.value_lr_factor), "weight_decay": 0.0})
+	return critic, opt, missing

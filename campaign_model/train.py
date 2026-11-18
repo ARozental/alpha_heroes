@@ -985,7 +985,7 @@ def micro_loss(out, batch, config, foresight_config=None, split=False, privilege
 	if "link_pred" in out and "link_target" in batch:
 		err = ((out["link_pred"].float() - batch["link_target"].float()) ** 2).mean(dim=-1)
 		link_part = (err * batch["link_valid"]).sum() / batch["count_link"]
-		loss = loss + config.link_weight * link_part
+		loss = loss + config.link_weight * link_part * batch.get("lw:link", 1.0)  # (the learner's loss shares: the link's in the value's place)
 	fs_parts = fs_share = None
 	labels = {name[3:]: value for name, value in batch.items() if name.startswith("fs:")}
 	if labels and "fs_turn" in out:
@@ -1112,12 +1112,22 @@ def critic_unexplained(out, rows, targets, valid):
 	return float(masked(excess_loss(out["value_logit"][rows].float(), t))) / base if base > 1e-6 else float("nan")
 
 
-def critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, head_w, growth_weight):
+def critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, head_w, growth_weight, share_now=None):
 	"""The critic's loss on its rows: the share heads, the growth heads (our value's log growth on their 0..1 scale) and
-	V_end, each at the update's head weight (head_w, config.head_scale) where it has one, their mean."""
+	V_end, each at the update's head weight (head_w, config.head_scale) where it has one, their mean. share_now (the free
+	head's, critic.FreeHead): our true share's logit as the day began [B], its guess out["share_now_logit"] graded as a
+	share head is (cross-entropy on the 0..1 share) at critic.FREE_SHARE_AUX_WEIGHT x the share heads' mean weight."""
+	from .critic import FREE_SHARE_AUX_WEIGHT
+
 	share = head_loss(out["value_logit"], targets, share_valid)
 	total = (share * head_w["w:share"]).sum() if head_w is not None and "w:share" in head_w else share.sum()
 	heads = float(c.N_VALUE_OFFSETS)
+	if share_now is not None and "share_now_logit" in out:
+		known = torch.isfinite(share_now).float().unsqueeze(-1)
+		truth = torch.sigmoid(share_now.float().nan_to_num(0.0).clamp(-10.0, 10.0)).unsqueeze(-1)
+		guessed = head_loss(out["share_now_logit"].float().unsqueeze(-1), truth, known)
+		weight = head_w["w:share"].float().mean() if head_w is not None and "w:share" in head_w else 1.0
+		total = total + FREE_SHARE_AUX_WEIGHT * weight * guessed.sum()
 	if growth is not None:
 		now = phi.detach().clamp(min=PHI_FLOOR).log().unsqueeze(-1)
 		scaled = ((growth - now).clamp(-GROWTH_CAP, GROWTH_CAP) + GROWTH_CAP) / (2 * GROWTH_CAP)
@@ -1163,12 +1173,15 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 				p_hidden[rows], p_phi[rows] = h.float(), p.float()
 		p_out = critic_outputs(cm, p_hidden, p_phi, pool_t["rivals"], pool_t["mask"], pool_t["share_logit"].float())
 		stats["critic_unexplained_pool"] = critic_unexplained(p_out, torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
+		if hasattr(cm, "free"):
+			with torch.no_grad():
+				stats["critic_unexplained_free_pool"] = critic_unexplained(cm.free(p_hidden), torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
 		perm = np.random.permutation(m)
 		pool_chunks = [perm[i : i + size] for i in range(0, m, size)]
 		pool_iter = _prefetched(pool_chunks, decode_pool, device, threads=config.decode_threads)
 		stats["critic_rows_pool"] = int(m)
 	cm.train()
-	losses = {"own": [], "pool": []}
+	losses = {"own": [], "pool": [], "free_own": [], "free_pool": []}
 	oom = crit.get("oom") if isinstance(crit.get("oom"), dict) else {"retries": 0}
 
 	def step_rows(name, idx, x):
@@ -1187,11 +1200,17 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 				raw = cm.head(h, p_hidden[r], mk, sl, rival_extra(p.detach().float(), p_phi[r], mk))
 				t, sv, g, gv, e, ev = pool_t["targets"][idx], pool_t["share_valid"][idx], pool_t["growth"][idx], pool_t["growth_valid"][idx], pool_t["end"][idx], pool_t["end_valid"][idx]
 			loss = critic_loss(cm.outputs(raw.float(), sl), p, t, sv, g, gv, e, ev, head_w, config.growth_weight)
+			if hasattr(cm, "free"):  # (the free head: the same rows, targets and weights, from the body's state alone)
+				free_loss = critic_loss(cm.free(h, x.get("g_players")), p, t, sv, g, gv, e, ev, head_w, config.growth_weight, share_now=sl)
+				losses[f"free_{name}"].append(float(free_loss.detach()))
+				losses[name].append(float(loss.detach()))  # (critic_loss_own / _pool: the privileged head's alone, as before)
+				loss = loss + free_loss
 			opt.zero_grad(set_to_none=True)
 			loss.backward()
 			torch.nn.utils.clip_grad_norm_(cm.parameters(), max(float(config.grad_clip), 1e-6))
 			opt.step()
-			losses[name].append(float(loss.detach()))
+			if not hasattr(cm, "free"):
+				losses[name].append(float(loss.detach()))
 		except torch.OutOfMemoryError:
 			opt.zero_grad(set_to_none=True)
 			if torch.cuda.is_available():
@@ -1222,7 +1241,8 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		if values:
 			q = max(1, len(values) // 4)
 			stats[f"critic_loss_{name}_first"], stats[f"critic_loss_{name}_last"] = float(np.mean(values[:q])), float(np.mean(values[-q:]))
-			stats[f"critic_steps_{name}"] = len(values)
+			if not name.startswith("free_"):
+				stats[f"critic_steps_{name}"] = len(values)
 	return stats
 
 
@@ -1652,7 +1672,7 @@ def ppo_update(
 	# (config.kl_teacher_inflation False since 2026-11-06, docs/optimizer_plan.md step 2: the target is target_kl, the
 	# actor on the slow timescale: inflated, the policy's budget was 0.015 x (1 + 0.6 / 0.2) = 0.06 an update)
 	kl_target = config.target_kl * (1.0 + kl_teacher) if config.kl_teacher_inflation and (advice_t is not None or teacher is not None) else config.target_kl
-	weights_t = {f"lw:{name}": torch.full((), float(loss_weights[name]), device=device) for name in ("value", "foresight")} if loss_weights is not None else {}
+	weights_t = {f"lw:{name}": torch.full((), float(loss_weights[name]), device=device) for name in ("value", "foresight", "link") if name in loss_weights} if loss_weights is not None else {}
 	steps_graph = None
 	privileged_module = getattr(model, "privileged", None)  # (its loss only where a batch has rivals: config.privileged_critic)
 	if graphs is not None and config.step_graphs:
@@ -1841,6 +1861,23 @@ def ppo_update(
 		value_now, growth_now, end_now = c_out["value_logit"][:, -1].float(), c_out["growth_logit"][:, -1].float(), torch.sigmoid(c_out["end_logit"].float())
 		own_rows = torch.from_numpy(np.asarray(crit["rows"], dtype=np.int64)).to(device)
 		critic_stats["critic_unexplained_own"] = critic_unexplained(c_out, own_rows, targets_t, share_valid)
+		if hasattr(cm, "free"):  # (the free head's change heads need no prior: share_target "change"'s)
+			with torch.no_grad():
+				critic_stats["critic_unexplained_free_own"] = critic_unexplained(cm.free(c_hidden_all), own_rows, targets_t, share_valid)
+		# The value readings from the critic, not the policy's dead heads (the audit of 2026-11-18): value_fresh and
+		# value_unexplained over every row of the update (the update line, the value-loss guard's input)
+		with torch.no_grad():
+			c_fresh = {"share": excess_loss(c_out["value_logit"].float(), targets_t)}
+			value_unexplained = float(masked(c_fresh["share"], share_valid)) / baseline if baseline > 1e-6 else float("nan")
+			value_fresh, heads = masked(c_fresh["share"], share_valid), float(c.N_VALUE_OFFSETS)
+			if growth is not None:
+				now = c_phi_all.float().clamp(min=PHI_FLOOR).log().unsqueeze(-1)
+				scaled = ((growth_t - now).clamp(-GROWTH_CAP, GROWTH_CAP) + GROWTH_CAP) / (2 * GROWTH_CAP)
+				value_fresh, heads = value_fresh + config.growth_weight * masked(excess_loss(c_out["growth_logit"].float(), scaled), growth_valid), heads + config.growth_weight * c.N_VALUE_OFFSETS
+			if end is not None:
+				value_fresh, heads = value_fresh + masked(excess_loss(c_out["end_logit"].float().unsqueeze(-1), end_t.unsqueeze(-1)), end_valid.unsqueeze(-1)), heads + 1.0
+			value_fresh = float(value_fresh) / heads
+			critic_value = c_out["value"].float().cpu().numpy()
 		link_valid = torch.zeros(n, device=device)
 		link_valid[own_rows] = 1.0
 	# config.head_scale: the heads' target variances this update (the growth heads' on their 0..1 scale, over the value
@@ -2193,7 +2230,10 @@ def ppo_update(
 			lr_scale = min(config.lr_scale_max, lr_scale * 1.5)
 	# The share heads' explained variance over the share prior's: the player count alone explains much of a share (1/2 in
 	# a 2-player game, 1/4 in a 4-player one), and the heads start there, so plain EV trusted them before they learned
-	predicted, actual = choice["old_value"].cpu().numpy(), np.asarray(targets if labels is None else labels, dtype=np.float32)
+	# (the heads' fit for the learner's trust: the critic's forecasts on these rows with config.critic_net, the policy's
+	# recorded ones, its dead heads', otherwise)
+	predicted = critic_value if crit is not None else choice["old_value"].cpu().numpy()
+	actual = np.asarray(targets if labels is None else labels, dtype=np.float32)
 	predicted, actual = predicted - prior.cpu().numpy()[:, None], actual - prior.cpu().numpy()[:, None]
 	metrics = {key: value / max(steps, 1) for key, value in totals.items()}
 	metrics.update(

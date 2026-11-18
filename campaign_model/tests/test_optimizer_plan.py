@@ -315,3 +315,22 @@ def test_moments_of_another_shape_start_fresh():
 	optimizer.step()  # (no shape error)
 	torch.testing.assert_close(optimizer.state[new.bias]["exp_avg"], kept * 0.9 + 0.1 * new.bias.grad)  # (the bias's kept)
 	assert optimizer.state[new.weight]["exp_avg"].shape == new.weight.shape
+
+
+def test_with_the_separate_critic_the_link_takes_the_values_share():
+	"""(the user via e5, 2026-11-18, joint9) config.critic_net: the balancing's terms policy, link, teacher, foresight at
+	shares 4 : 3 : - : 1 (the value's off); the link's weight starts at 1 (over campaign.link_weight) and moves toward
+	its share by the same step rule; the value's weight is left as it is."""
+	from campaign_model.learner import LOSS_SCALE_STEP
+
+	config = CampaignConfig(loss_shares=True, nk2_teacher=False)
+	one = learner(config, critic=object(), loss_scale={"log_norm": {}, "weight": {"value": 353.0, "teacher": 2.0, "foresight": 0.7}})
+	shares = one.loss_shares()
+	assert shares["link"] == pytest.approx(3 / 8) and shares["value"] == 0.0 and shares["policy"] == pytest.approx(0.5) and shares["foresight"] == pytest.approx(1 / 8)
+	assert one.loss_weights()["link"] == 1.0
+	metrics = {"grad_raw_policy": 1.0, "grad_raw_value": 0.0, "grad_raw_link": 0.01, "grad_raw_teacher": float("nan"), "grad_raw_foresight": 5.0}
+	one._note_gradients(dict(metrics))
+	w = one.loss_scale["weight"]
+	assert w["link"] == pytest.approx(LOSS_SCALE_STEP) and w["foresight"] == pytest.approx(0.7 / LOSS_SCALE_STEP) and w["value"] == 353.0
+	plain = learner(CampaignConfig(loss_shares=True, nk2_teacher=False), loss_scale={"log_norm": {}, "weight": {"value": 1.0, "teacher": 2.0, "foresight": 1.0}})
+	assert "link" not in plain.loss_shares() and "link" not in plain.loss_weights()
