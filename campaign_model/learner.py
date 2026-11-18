@@ -787,12 +787,17 @@ class CampaignLearner:
 			if self.gpu_mode == 80:
 				try:
 					time.sleep(max(0.0, (now - self._step_started) * (1.0 / 0.8 - 1.0)))
-					if self.device.type == "cuda":
-						torch.cuda.empty_cache()
-						if hasattr(torch._C, "_host_emptyCache"):
-							torch._C._host_emptyCache()
+					if getattr(getattr(self, "device", None), "type", None) == "cuda" and hasattr(torch._C, "_host_emptyCache"):
+						torch._C._host_emptyCache()
 				except Exception as error:  # noqa: BLE001 (a diagnostic never ends the run)
 					print(f"campaign: the gpu mode's wait failed ({type(error).__name__}: {str(error)[:120]})", flush=True)
+		# The GPU's cache emptied after every update, done or not, in both modes (e5, 2026-11-18: joint9's second update
+		# after each restart ran out of memory, eight times, with 23.4 GB reserved between updates)
+		if getattr(getattr(self, "device", None), "type", None) == "cuda":
+			try:
+				torch.cuda.empty_cache()
+			except Exception as error:  # noqa: BLE001
+				print(f"campaign: emptying the GPU's cache failed ({type(error).__name__}: {str(error)[:120]})", flush=True)
 		return done
 
 	def _step(self, epoch):
@@ -986,7 +991,10 @@ class CampaignLearner:
 				try:
 					metrics, self.lr_scale = ppo_update(self.model, self.optimizer, decisions, targets, returns, replace(self.config, nk2_gather_weight=gather_weight, target_kl=self.config.target_kl * valve_k, **({"value_weight": 0.0, "privileged_critic": False} if getattr(self, "critic", None) is not None else {})), critic=self._critic_batch(critic_parts, critic_rows) if getattr(self, "critic", None) is not None else None, device=self.device, lr_scale=self.lr_scale, weights=self.labels.weights, advantages=advantages, growth=growth, labels=labels, end=end, foresight=foresight, growth_real=np.concatenate(growth_real), attributed=attributed, teacher=self.teacher, teacher_weight=self.loss_weights()["teacher"], share_trust=self.trust(), growth_trust=self.grade_trust().get("G7", 0.0), teacher_sets=sets, loss_weights=self.loss_weights() if getattr(self.config, "loss_shares", False) else None, head_scale=self._head_scale() if getattr(self.config, "head_scale", False) else None, measure_noise=bool(self.config.noise_every) and self.version % self.config.noise_every == 0, streams=(np.concatenate(streams[0]), np.concatenate(streams[1])), clips=self.grad_clips if self.config.grad_clip_by_group else None, privileged={name: np.concatenate([part[name] for part in privileged]) for name in privileged[0]} if privileged else None, hidden=np.concatenate(hidden) if hidden else None, segment_k=self.segment_k if getattr(self.config, "credit_segments", False) else None)
 				except torch.OutOfMemoryError as error:  # (handled below, once the error's frames, and their tensors, are gone)
-					out_of_memory = str(error)[:200]
+					import traceback
+
+					where = " < ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(traceback.extract_tb(error.__traceback__)[-5:]))
+					out_of_memory = f"{str(error)[:700]} AT {where}"  # (the whole message: allocated against reserved; and where it asked)
 			if out_of_memory is not None:
 				# The run goes on (2026-11-01: two of joint7's updates ran out of the GPU's 27 GB and ended it, and their
 				# games with it): this update's games are dropped, as games with no decisions are; the weights keep the

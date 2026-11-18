@@ -1037,7 +1037,7 @@ NKP_PREPASS = 8  # nk_predict's fit (config.nk_predict_weight): read on the prep
 
 
 CRITIC_OOM_FLOOR = 64  # the critic's steps halve on running out of the GPU's memory down to this many rows
-CRITIC_PREPASS_CHUNKS = 4  # the prepass's chunks the critic's trunk takes at once (eager: its cost was its launches, 3x the policy's prepass at 128 rows a call, joint9's first updates)
+CRITIC_PREPASS_CHUNKS = 2  # (was 4: 512 rows a call asked one 6.3-6.5 GiB block, more than the card had free beside the step graph's pool from each process's second update, joint9 v13 x8, 2026-11-18; 256 rows ~3.3 GiB, halved on running out: critic_states) # the prepass's chunks the critic's trunk takes at once (eager: its cost was its launches, 3x the policy's prepass at 128 rows a call, joint9's first updates)
 
 
 def critic_states(cm, pending, hidden_all, link_all, phi_all, oom=None):
