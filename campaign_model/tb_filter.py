@@ -11,9 +11,10 @@ WHITELIST = {
 	# the critic's (the learner's critic/ writes; the user via e5, 2026-11-18: "the only things I want there are the losses
 	# that should go to 0 and are active"): critic/ its losses alone, critic_fit/ the unexplained readings, critic_info/
 	# the counts and the own weight (runtime/tb_relay.py's names: the relay a pass-through on them)
-	**{f"critic/{name}": f"critic/{name}" for name in ("loss_own", "loss_pool_heldout", "loss_visible_own", "loss_visible_pool_heldout", "link_loss")},
+	**{f"critic/{name}": f"critic/{name}" for name in ("loss_own", "loss_pool_heldout", "loss_visible_own", "loss_visible_pool_heldout", "link_loss", "loss_pool_heldout_fresh", "loss_visible_pool_heldout_fresh")},
 	**{f"critic/{name}": f"critic_fit/{name}" for name in (
 		"unexplained_own", "unexplained_own_med5", "unexplained_pool_heldout", "unexplained_pool_heldout_after", "unexplained_visible_own", "unexplained_visible_pool_heldout",
+		"unexplained_pool_heldout_fresh", "unexplained_visible_pool_heldout_fresh",
 	)},
 	**{f"critic/{name}": f"critic_info/{name}" for name in ("rows_own", "rows_pool", "own_weight")},
 	# policy/

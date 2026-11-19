@@ -171,7 +171,7 @@ def test_incoming_games_become_a_fresh_block_and_retire_the_oldest_never_the_hel
 	for i in range(12):
 		with open(incoming / f"slim_new{i}.pkl", "wb") as f:
 			pickle.dump(small_game(days=3), f)
-	done = ingest_incoming(incoming, store, CHANGE, rng=np.random.default_rng(11))
+	done = ingest_incoming(incoming, store, CHANGE, rng=np.random.default_rng(11), fresh_heldout=False)
 	after = sorted(p.name for p in store.glob("block_*.pkl"))
 	assert done["games"] == 12 and done["game_days"] == 36 and f"block_{done['block']:05d}.pkl" in after
 	assert done["retired"] and all(r in before for r in done["retired"]) and done["retired"][0] == before[0]
@@ -285,3 +285,54 @@ def test_the_replay_rings_length_is_a_setting(monkeypatch, tmp_path):
 	for config, want in ((CampaignConfig(critic_replay=str(tmp_path)), 10), (CampaignConfig(critic_replay=str(tmp_path), critic_replay_updates=40), 40)):
 		feed_critic_replay(SimpleNamespace(config=config, critic=object(), version=7, empire=None), [object()])
 		assert seen[-1] == want
+
+
+def test_every_tenth_arriving_game_is_set_aside_until_the_fresh_held_out_is_written_once(tmp_path, monkeypatch):
+	"""(e5 for the user, 2026-11-18) the fresh NK2 games' held-out: every 10th arriving game by an arrival count kept
+	across intakes (names repeat), never in a training block; at FRESH_HELDOUT_ROWS trained rows it is written ONCE as
+	heldout_fresh.pkl, and nothing is set aside after."""
+	import pickle
+
+	import campaign_model.critic_store as cs
+
+	per = sum(g["trained"] for g in cs.game_groups(small_game(days=3), "x", CHANGE, rng=np.random.default_rng(0)))
+	monkeypatch.setattr(cs, "FRESH_HELDOUT_ROWS", 2 * per + 1)  # (written at the 3rd game set aside)
+	store, incoming = tmp_path / "store", tmp_path / "incoming"
+	build_store([(f"g{i}", small_game(days=3)) for i in range(30)], store, CHANGE, blocks=3, seed=9)
+	incoming.mkdir()
+	trained_names, written_at = set(), None
+	for intake in range(4):  # (12 games an intake, the same names each time: 48 arrivals)
+		for i in range(12):
+			with open(incoming / f"slim_{i:03d}.pkl", "wb") as f:
+				pickle.dump(small_game(days=3), f)
+		done = cs.ingest_incoming(incoming, store, CHANGE, rng=np.random.default_rng(intake))
+		block = read_block(store / f"block_{done['block']:05d}.pkl")
+		trained_names |= {(intake, g["game"]) for g in block}
+		if done["heldout_fresh_written"]:
+			written_at = intake
+	# arrivals 10, 20, 30 set aside (intake 0: the 10th; 1: the 8th; 2: the 6th), written at the third
+	assert written_at == 2
+	assert (0, "slim_009") not in trained_names and (1, "slim_007") not in trained_names and (2, "slim_005") not in trained_names
+	assert (3, "slim_003") in trained_names and (3, "slim_009") in trained_names  # (after it is written: nothing set aside)
+	held = read_block(store / "heldout_fresh.pkl")
+	assert sum(g["trained"] for g in held) >= 2 * per + 1 and not (store / "heldout_fresh_pending.pkl").exists()
+	assert not list(store.glob("block_*fresh*"))  # (never a training block: CriticStore's glob does not see it)
+
+
+def test_the_learner_reads_the_fresh_held_out_once_the_intake_writes_it(tmp_path, monkeypatch):
+	"""(e5 for the user, 2026-11-18) feed_critic_store: the intake's heldout_fresh_written: the block read at once,
+	every update's batch carries it from then on (learner.critic_store_heldout_fresh)."""
+	from types import SimpleNamespace
+
+	import campaign_model.critic_store as cs
+	from campaign_model.config import CampaignConfig
+	from campaign_model.learner import feed_critic_store
+
+	store = tmp_path / "store"
+	store.mkdir()
+	groups = cs.game_groups(small_game(days=3), "slim_1", CHANGE, rng=np.random.default_rng(0))
+	cs.write_block(store / "heldout_fresh.pkl", groups)
+	monkeypatch.setattr(cs, "ingest_incoming", lambda *a, **k: {"games": 5, "game_days": 15, "block": 40, "retired": [], "heldout_fresh_set_aside": 1, "heldout_fresh_written": True})
+	one = SimpleNamespace(config=CampaignConfig(critic_incoming=str(tmp_path / "in"), critic_store=str(store)), critic_store=object(), empire=None)
+	feed_critic_store(one)
+	assert one.critic_store_heldout_fresh is not None and len(one.critic_store_heldout_fresh["decisions"]) >= len(groups)

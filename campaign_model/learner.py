@@ -368,7 +368,17 @@ def feed_critic_store(learner):
 	now = time.time()
 	if done.get("games"):
 		learner._store_fed = now
-		print(f"campaign critic store: {done['games']} NK2 games in, {done['game_days']} game-days as block {done['block']}; retired {done['retired']}", flush=True)
+		print(f"campaign critic store: {done['games']} NK2 games in, {done['game_days']} game-days as block {done['block']}; retired {done['retired']}"
+			+ (f"; {done['heldout_fresh_set_aside']} set aside for the fresh held-out" if done.get("heldout_fresh_set_aside") else ""), flush=True)
+	if done.get("heldout_fresh_written"):  # (the fresh held-out complete: read from the next update on, fixed)
+		try:
+			from .critic_store import assemble, read_block
+
+			block = read_block(Path(store) / "heldout_fresh.pkl")
+			learner.critic_store_heldout_fresh = assemble(block)
+			print(f"campaign critic store: the fresh held-out written: {len(block)} game-days, {sum(g['trained'] for g in block)} trained rows, {len({g['game'] for g in block})} games; read every update from now on", flush=True)
+		except Exception as error:  # noqa: BLE001
+			print(f"campaign: FAILURE: the fresh held-out did not read ({type(error).__name__}: {str(error)[:200]})", flush=True)
 	elif now - getattr(learner, "_store_fed", now) > 3600 and now - getattr(learner, "_store_quiet_said", 0) > 3600:
 		learner._store_quiet_said = now
 		print("campaign critic store: no NK2 games in for an hour: the store cycles what it has", flush=True)
@@ -646,6 +656,8 @@ class CampaignLearner:
 			self.critic_store = CriticStore(folder)
 			held = folder / "heldout.pkl"
 			self.critic_store_heldout = assemble(read_block(held)) if held.exists() else None
+			fresh = folder / "heldout_fresh.pkl"  # (the fresh NK2 games' held-out, once it is written: critic_store._set_aside)
+			self.critic_store_heldout_fresh = assemble(read_block(fresh)) if fresh.exists() else None
 			print(f"campaign: the critic store {folder}: {self.critic_store_meta.get('train')}; held out {self.critic_store_meta.get('heldout')}", flush=True)
 		if getattr(config, "critic_net", False):
 			from .critic import Critic, critic_kwargs, critic_optimizer, load_critic
@@ -1706,10 +1718,11 @@ class CampaignLearner:
 				if not getattr(self, "_store_mismatch_said", False):
 					self._store_mismatch_said = True
 					print("campaign: FAILURE: the critic store's labels were built at another empire than this update's: the critic trains on our rows alone until the store is rebuilt", flush=True)
-				batch["pool"] = batch["pool_heldout"] = None
+				batch["pool"] = batch["pool_heldout"] = batch["pool_heldout_fresh"] = None
 				return batch
 			batch["pool"] = assemble(store.take(want)) if want > 0 else None
 			batch["pool_heldout"] = getattr(self, "critic_store_heldout", None)
+			batch["pool_heldout_fresh"] = getattr(self, "critic_store_heldout_fresh", None)
 			return batch
 		batch["pool"] = self._critic_pool(want) if want > 0 else None
 		held = getattr(self, "critic_pool_heldout", [])
@@ -2202,6 +2215,9 @@ CRITIC_CHARTS = (
 	("unexplained_own", "critic_unexplained_own"), ("unexplained_own_med5", "critic_unexplained_own_med5"), ("unexplained_pool_heldout", "critic_unexplained_pool_heldout"),
 	("unexplained_pool_heldout_after", "critic_unexplained_pool_heldout_after"),
 	("unexplained_visible_own", "critic_unexplained_visible_own"), ("unexplained_visible_pool_heldout", "critic_unexplained_visible_pool_heldout"),
+	# (the fresh NK2 games' held-out, apart from the pool's: never joined)
+	("unexplained_pool_heldout_fresh", "critic_unexplained_pool_heldout_fresh"), ("unexplained_visible_pool_heldout_fresh", "critic_unexplained_visible_pool_heldout_fresh"),
+	("loss_pool_heldout_fresh", "critic_loss_pool_heldout_fresh"), ("loss_visible_pool_heldout_fresh", "critic_loss_visible_pool_heldout_fresh"),
 	# (the critic's loss: each head's cross-entropy less its targets' own entropy, 0 a perfect critic (train.critic_loss);
 	# ours: the pass's mean, the held-out tenth's before the steps)
 	("loss_own", "critic_loss_own_mean"), ("loss_pool_heldout", "critic_loss_pool_heldout"),
@@ -2214,6 +2230,7 @@ CRITIC_LINE = (  # (the log's "campaign critic:" line; _raw: the cross-entropy b
 	"critic_loss_own_first", "critic_loss_own_last", "critic_loss_own_mean", "critic_loss_raw_own_mean",
 	"critic_loss_pool_first", "critic_loss_pool_last", "critic_loss_pool_mean", "critic_loss_raw_pool_mean", "critic_loss_pool_heldout",
 	"critic_loss_visible_own_mean", "critic_loss_visible_pool_mean", "critic_loss_visible_pool_heldout",
+	"critic_unexplained_pool_heldout_fresh", "critic_unexplained_visible_pool_heldout_fresh", "critic_loss_pool_heldout_fresh", "critic_loss_visible_pool_heldout_fresh", "critic_rows_pool_heldout_fresh",
 	"critic_rows_own", "critic_rows_own_replay", "critic_rows_pool", "critic_rows_pool_heldout", "critic_steps_own", "critic_steps_pool", "critic_oom_retries",
 	"critic_grad_own", "critic_grad_pool", "critic_clipped_own", "critic_clipped_pool", "critic_own_weight", "card_free_gb", "host_available_gb",
 	"link_loss", "policy", "last_kl", "kl_target",

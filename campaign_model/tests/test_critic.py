@@ -686,3 +686,32 @@ def test_the_representative_twelve_are_balanced_and_charted_on_one_basis(tmp_pat
 	assert [(step, value) for tag, value, step in rec.points if tag == "campaign_eval_rep12/score_own"] == [(60, 0.4)]
 	assert tracked("campaign_eval_rep12/score_own") == "eval_rep12/score" and tracked("campaign_eval_rep12/eliminated_own") == "eval_rep12/eliminated"
 	assert tracked("campaign_eval_rep12/phi_own") is None
+
+
+def test_the_fresh_held_out_is_read_apart_from_the_pools_and_never_trained_on():
+	"""(e5 for the user, 2026-11-18) crit["pool_heldout_fresh"]: the same readings as the pool's held-out under
+	*_pool_heldout_fresh (unexplained, the loss, each head's, the visible head's), never joined to the pool's, its rows
+	never in a step."""
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=17)
+	n = len(decisions)
+	held = {"decisions": decisions, "decode": decode, **{k: v.copy() for k, v in none.items()}, "targets": targets, "growth": np.full((n, c.N_VALUE_OFFSETS), np.nan, np.float32), "end": np.full(n, 0.3, np.float32)}
+	p0, c0 = copy.deepcopy(policy), copy.deepcopy(critic)
+
+	def run(policy_, critic_, fresh):
+		torch.manual_seed(9)
+		np.random.seed(9)
+		optimizer = torch.optim.Adam(policy_.parameters(), lr=1e-3)
+		crit = {"module": critic_, "optimizer": critic_optimizer(critic_, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None, "pool_heldout": None, "pool_heldout_fresh": fresh}
+		metrics, _ = ppo_update(policy_, optimizer, decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, n).astype(np.float32), critic=crit)
+		return metrics
+
+	m = run(policy, critic, held)
+	for key in ("critic_unexplained_pool_heldout_fresh", "critic_loss_pool_heldout_fresh", "critic_unexplained_visible_pool_heldout_fresh", "critic_loss_visible_pool_heldout_fresh"):
+		assert np.isfinite(m[key]), key
+	assert m["critic_rows_pool_heldout_fresh"] == n and "critic_unexplained_pool_heldout" not in m  # (not the pool's)
+	assert any(k.startswith("critic_heads/unexplained_") and k.endswith("_heldout_fresh") for k in m)
+	assert any(k.startswith("critic_heads/unexplained_visible_") and k.endswith("_heldout_fresh") for k in m)
+	without = run(p0, c0, None)
+	assert "critic_unexplained_pool_heldout_fresh" not in without
+	for (name, a), (_, b) in zip(critic.named_parameters(), c0.named_parameters()):
+		assert torch.equal(a, b), name

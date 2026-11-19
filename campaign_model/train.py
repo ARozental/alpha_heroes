@@ -1252,24 +1252,31 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 	free = card_free_gb(device)
 	stats["card_free_gb"] = free
 	thin = free == free and free < CARD_FREE_THIN_GB  # (the held-out passes 128 rows a call, no after-read)
-	if heldout is not None and len(heldout["decisions"]):  # (e5, 2026-11-18: the pool's fit on games the critic never trains on)
-		h_t, h_hidden, h_phi, _, h_m, h_players = pool_states(cm, heldout, device, config, oom=crit.get("oom"), players=True, chunk=128 if thin else 256)
+	def read_heldout(held, suffix, heads_name):
+		"""A held-out block's readings before the steps (the critic never trains on it): unexplained, each head's, the loss;
+		the visible head's the same; under critic_*_pool_heldout<suffix> (the pool's "", the fresh NK2 games' "_fresh")."""
+		h_t, h_hidden, h_phi, _, h_m, h_players = pool_states(cm, held, device, config, oom=crit.get("oom"), players=True, chunk=128 if thin else 256)
 		h_out = critic_outputs(cm, h_hidden, h_phi, h_t["rivals"], h_t["mask"], h_t["share_logit"].float())
 		h_rows = torch.arange(h_m, device=device)
-		stats["critic_unexplained_pool_heldout"] = critic_unexplained(h_out, h_rows, h_t["targets"], h_t["share_valid"])
+		stats[f"critic_unexplained_pool_heldout{suffix}"] = critic_unexplained(h_out, h_rows, h_t["targets"], h_t["share_valid"])
 		h_args = (h_t["growth"], h_t["growth_valid"], h_t["end"], h_t["end_valid"])
-		stats.update(head_stats("heldout", critic_head_fit(h_out, h_rows, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w=head_w)))
+		stats.update(head_stats(heads_name, critic_head_fit(h_out, h_rows, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w=head_w)))
 		with torch.no_grad():  # (the loss on the held-out rows before the steps: 0 a perfect critic)
 			h_sl = h_t["share_logit"].float()
-			stats["critic_loss_pool_heldout"] = float(critic_loss(h_out, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight))
+			stats[f"critic_loss_pool_heldout{suffix}"] = float(critic_loss(h_out, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight))
 		if hasattr(cm, "free"):
 			with torch.no_grad():
 				h_free = cm.free(h_hidden, h_players)
-				stats["critic_unexplained_visible_pool_heldout"] = critic_unexplained(h_free, h_rows, h_t["targets"], h_t["share_valid"])
-				stats.update(head_stats("heldout", critic_head_fit(h_free, h_rows, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w=head_w), visible=True))
-				stats["critic_loss_visible_pool_heldout"] = float(critic_loss(h_free, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight, share_now=h_sl))
-		stats["critic_rows_pool_heldout"] = int(h_m)
-		del h_t, h_hidden, h_phi, h_out
+				stats[f"critic_unexplained_visible_pool_heldout{suffix}"] = critic_unexplained(h_free, h_rows, h_t["targets"], h_t["share_valid"])
+				stats.update(head_stats(heads_name, critic_head_fit(h_free, h_rows, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w=head_w), visible=True))
+				stats[f"critic_loss_visible_pool_heldout{suffix}"] = float(critic_loss(h_free, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight, share_now=h_sl))
+		stats[f"critic_rows_pool_heldout{suffix}"] = int(h_m)
+
+	if heldout is not None and len(heldout["decisions"]):  # (e5, 2026-11-18: the pool's fit on games the critic never trains on)
+		read_heldout(heldout, "", "heldout")
+	fresh_held = crit.get("pool_heldout_fresh")  # (the fresh NK2 games' own held-out, e5 for the user 2026-11-18: never joined to the pool's)
+	if fresh_held is not None and len(fresh_held["decisions"]):
+		read_heldout(fresh_held, "_fresh", "heldout_fresh")
 	if pool is not None and len(pool["decisions"]):
 		pool_t, p_hidden, p_phi, decode_pool, m = pool_states(cm, pool, device, config, oom=crit.get("oom"))
 		p_out = critic_outputs(cm, p_hidden, p_phi, pool_t["rivals"], pool_t["mask"], pool_t["share_logit"].float())

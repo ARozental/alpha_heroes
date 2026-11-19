@@ -12,6 +12,7 @@ files of groups scattered at random, so a block holds game-days of every game. C
 until a number of trained rows; what is left of a block opens the next take; a pass of the store sees no row twice.
 heldout_block: one fixed block of the same shape from the held-out games (the live held-out reading). assemble: groups
 into train_critic's pool dict, "train" naming the trained rows."""
+import json
 import pickle
 from collections import defaultdict
 from pathlib import Path
@@ -248,7 +249,49 @@ def write_block(path, groups):
 	part.rename(path)
 
 
-def ingest_incoming(incoming, store, config, empire=EmpireConfig(), labels=None, rng=None, min_games=1):
+FRESH_HELDOUT_EVERY = 10  # (every 10th arriving NK2 game set aside for the fresh held-out, by arrival: the names repeat)
+FRESH_HELDOUT_ROWS = 5000  # (its trained rows, as the old pool's held-out)
+
+
+def _set_aside(store, groups_by_game, rng):
+	"""The fresh held-out (e5 for the user, 2026-11-18: the pool's held-out becomes a pool-against-fresh reading as the
+	pool turns over): each arriving game counted (heldout_fresh_count.json); every FRESH_HELDOUT_EVERY-th one's groups
+	kept in heldout_fresh_pending.pkl, never trained on, until FRESH_HELDOUT_ROWS trained rows; then heldout_fresh.pkl
+	written ONCE (groups drawn uniformly, as heldout_block) and nothing set aside after. Returns (the groups to
+	train on, {"set_aside": games, "written": bool})."""
+	final, pending, count_path = store / "heldout_fresh.pkl", store / "heldout_fresh_pending.pkl", store / "heldout_fresh_count.json"
+	if final.exists():
+		return [g for groups in groups_by_game for g in groups], {"set_aside": 0, "written": False}
+	arrived = json.loads(count_path.read_text())["arrived"] if count_path.exists() else 0
+	train, aside, games_aside = [], [], 0
+	for groups in groups_by_game:
+		arrived += 1
+		if arrived % FRESH_HELDOUT_EVERY == 0:
+			aside.extend(groups)
+			games_aside += 1
+		else:
+			train.extend(groups)
+	held = (read_block(pending) if pending.exists() else []) + aside
+	written = False
+	if sum(g["trained"] for g in held) >= FRESH_HELDOUT_ROWS:
+		chosen, trained = [], 0
+		for i in rng.permutation(len(held)):
+			if trained >= FRESH_HELDOUT_ROWS:
+				break
+			chosen.append(held[int(i)])
+			trained += held[int(i)]["trained"]
+		write_block(final, chosen)
+		pending.unlink(missing_ok=True)
+		written = True
+	elif aside:
+		write_block(pending, held)
+	tmp = count_path.with_suffix(".part")
+	tmp.write_text(json.dumps({"arrived": arrived}))
+	tmp.rename(count_path)
+	return train, {"set_aside": games_aside, "written": written}
+
+
+def ingest_incoming(incoming, store, config, empire=EmpireConfig(), labels=None, rng=None, min_games=1, fresh_heldout=True):
 	"""The NK2 games arrived in `incoming` (slim_*.pkl, on demand; e5 for the user, 2026-11-18) as ONE fresh block of
 	the store, at this empire; the store's oldest training blocks retired to keep its game-days about as they were
 	(the held-out block never); the games' files removed once their block is written. Returns what was done."""
@@ -257,12 +300,16 @@ def ingest_incoming(incoming, store, config, empire=EmpireConfig(), labels=None,
 	if len(files) < min_games:
 		return {"games": 0}
 	rng = rng if rng is not None else np.random.default_rng()
-	groups = []
+	by_game = []
 	for path in files:
 		try:
-			groups += game_groups(_load_game(path), path.stem, config, empire, labels, rng)
+			by_game.append(game_groups(_load_game(path), path.stem, config, empire, labels, rng))
 		except Exception as error:  # noqa: BLE001 (a game that does not read: dropped)
 			print(f"critic store: {path.name} skipped ({type(error).__name__}: {str(error)[:120]})", flush=True)
+	if fresh_heldout:
+		groups, aside = _set_aside(store, by_game, rng)
+	else:
+		groups, aside = [g for gs in by_game for g in gs], {"set_aside": 0, "written": False}
 	if not groups:
 		for path in files:
 			path.unlink(missing_ok=True)
@@ -279,7 +326,7 @@ def ingest_incoming(incoming, store, config, empire=EmpireConfig(), labels=None,
 		retired.append(old.name)
 	for path in files:
 		path.unlink(missing_ok=True)
-	return {"games": len(files), "game_days": len(groups), "block": number, "retired": retired}
+	return {"games": len(files), "game_days": len(groups), "block": number, "retired": retired, "heldout_fresh_set_aside": aside["set_aside"], "heldout_fresh_written": aside["written"]}
 
 
 def add_own_block(folder, games, version, config, empire=EmpireConfig(), labels=None, rng=None, keep_updates=10):
