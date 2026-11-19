@@ -2282,11 +2282,15 @@ def ppo_update(
 					out = graphs.train(inputs) if graphs and not eager and unroll == 1 else forward(inputs)
 					clock["forward"] += time.perf_counter() - mark
 					mark = time.perf_counter()
-					loss, metrics, fs_parts, _ = micro_loss(out, batch, config, foresight_config, privileged=privileged_module)
+					loss, metrics, fs_parts, fs_kept = micro_loss(out, batch, config, foresight_config, privileged=privileged_module)
 					clock["losses"] += time.perf_counter() - mark
 					mark = time.perf_counter()
 					loss.backward()
 					clock["backward"] += time.perf_counter() - mark
+					# (its forward's graph let go now, not when the next micro-batch rebinds them: alive, the next step graph's
+					# capture met its parameters' AccumulateGrad nodes on the default stream and was refused, joint9
+					# 2026-11-18, whenever an update's first micro-batch was over the window budget and stepped eagerly)
+					del out, loss, fs_kept, inputs
 				if foresight_t is not None and not checked:
 					# The gradient check, once an update, on an eager forward of its own, through torch.autograd.grad, AFTER the
 					# micro-batch's step (joint9 2026-11-18: before it, one update's data kept its autograd graph alive into the

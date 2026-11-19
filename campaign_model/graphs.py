@@ -254,9 +254,9 @@ class StepGraph:
 				side.wait_stream(torch.cuda.current_stream())
 				with torch.cuda.stream(side):
 					for _ in range(2):  # (the allocator and the libraries' choices settle before the recording)
-						loss, *_ = self.fn(self.forward(prepare(static_inputs) if prepare is not None else static_inputs), static_batch)
+						loss, *rest = self.fn(self.forward(prepare(static_inputs) if prepare is not None else static_inputs), static_batch)
 						loss.backward()
-						del loss
+						del loss, rest  # (every output of the warm-up let go: none of its autograd graph alive at the capture)
 				torch.cuda.current_stream().wait_stream(side)
 				for p, g in zip(params, before):
 					p.grad.copy_(g)
