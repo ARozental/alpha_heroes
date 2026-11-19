@@ -346,3 +346,46 @@ def test_an_nk2_game_over_its_memory_cap_is_ended_and_counted_with_its_run_kept(
 	stream = NK2Stream(heldout_games=0)
 	CampaignLearner.nk2_failed(NS(nk2_stream=stream), items[0])
 	assert stream.reading()["nk2_over_memory"] == 1
+
+
+def test_our_own_game_over_its_memory_cap_is_ended_its_records_used_and_its_run_kept(tmp_path, monkeypatch):
+	"""(e5, 2026-11-19: the same guard for the campaign kind, stages B-D) campaign.campaign_game_gb (3 GB: joint9's
+	clients 0.23 GB on average): over it the game is ended, a failed item says so (its run directory kept, memory_trip.txt
+	in it) and its records up to then still come as the game, as any failed game's."""
+	from types import SimpleNamespace
+
+	from battle_model import supply
+	from battle_model.train import TrainConfig
+	from campaign_model import play as campaign_play
+
+	run = tmp_path / "run"
+	(run / "logs").mkdir(parents=True)
+
+	class Runaway:
+		def __init__(self, *args, **kwargs):
+			self.process, self.started = SimpleNamespace(pid=4343), 0.0
+			self.server = SimpleNamespace(records={})
+
+		def poll(self, stop=None):
+			return False
+
+		def result(self):
+			return SimpleNamespace(done={}, decisions=[]), SimpleNamespace(status="stopped: the worker is stopping", run_dir=str(run))
+
+		def terminate(self):
+			pass
+
+	monkeypatch.setattr(campaign_play, "GameRun", Runaway)
+	monkeypatch.setattr(campaign_play, "make_map", lambda seed, players, size, levels, water: ("Maps/alpha_random/own-test", None))
+	monkeypatch.setattr(campaign_play, "run_dir_of", lambda pid: run)
+	monkeypatch.setattr(supply, "NK2_MEMORY_EVERY", 0.0)
+	monkeypatch.setattr(supply, "tree_rss_gb", lambda pid: 3.4 if pid == 4343 else None)
+	runner = supply.Runner(TrainConfig(), tmp_path, None, "unused.sock", None, "w0")
+	runner.records = SimpleNamespace()
+	monkeypatch.setattr(runner, "campaign_settings", lambda key, seed: ())
+	monkeypatch.setattr(runner, "_battles", lambda key: iter(()))
+	spec = {"kind": "campaign", "key": "w0_c0_1", "players": 2, "size": 36, "seed": 7, "days": 28, "map": None}
+	items = list(runner.campaign(spec))
+	assert [i["kind"] for i in items] == ["failed", "campaign"]
+	assert "killed: over 3 GB of memory (3.4 GB)" in items[0]["message"] and items[0]["run_dir"] == str(run)
+	assert "over 3 GB (3.40 GB)" in (run / "memory_trip.txt").read_text()

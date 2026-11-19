@@ -131,7 +131,7 @@ def tail_text(path, lines=200, limit=400_000):
 		return f"({error})"
 
 
-def nk2_trip_report(game, spec, map_name, held, cap, seconds):
+def nk2_trip_report(game, spec, map_name, held, cap, seconds, name="nk2_trip.txt"):
 	"""An NK2 game over its memory cap (Runner.nk2), before it is ended: into its run directory, nk2_trip.txt (its
 	spec and map, so it can be replayed alone; its process tree's memory per process; the records received so far, their
 	bytes, the newest day and keys; the last 200 lines of VCMI's client and server logs) and the map itself (map.vmap).
@@ -145,7 +145,7 @@ def nk2_trip_report(game, spec, map_name, held, cap, seconds):
 	run = run_dir_of(game.process.pid)
 	if run is None:
 		return None
-	out = [f"NK2 game {spec.get('key')}: over {cap:g} GB ({held:.2f} GB) at {seconds:.0f} s", f"map {map_name} seed {spec.get('seed')} players {spec.get('players')} size {spec.get('size')} days {spec.get('days')}", ""]
+	out = [f"game {spec.get('key')}: over {cap:g} GB ({held:.2f} GB) at {seconds:.0f} s", f"map {map_name} seed {spec.get('seed')} players {spec.get('players')} size {spec.get('size')} days {spec.get('days')}", ""]
 	try:
 		table = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,rss=,comm="], capture_output=True, text=True, timeout=10).stdout
 		rows = [line.split(None, 3) for line in table.splitlines() if len(line.split(None, 3)) == 4]
@@ -164,9 +164,9 @@ def nk2_trip_report(game, spec, map_name, held, cap, seconds):
 		out.append(f"(ps failed: {error})")
 	records = dict(getattr(game.server, "records", {}) or {})
 	out += ["", f"records received: {len(records)} messages, {sum(len(v) for v in records.values()) / 2**20:.1f} MB, newest day {latest_day(records)}", "the newest keys: " + ", ".join(list(records)[-12:]), ""]
-	for name in ("VCMI_Client_log.txt", "VCMI_Server_log.txt"):
-		out += [f"== the last 200 lines of logs/{name}", tail_text(Path(run) / "logs" / name), ""]
-	(Path(run) / "nk2_trip.txt").write_text("\n".join(out))
+	for log in ("VCMI_Client_log.txt", "VCMI_Server_log.txt"):  # (not "name": the report's own file name)
+		out += [f"== the last 200 lines of logs/{log}", tail_text(Path(run) / "logs" / log), ""]
+	(Path(run) / name).write_text("\n".join(out))
 	source = battle_play.USER_DIR / (map_name + ".vmap")
 	if source.exists():
 		shutil.copy(source, Path(run) / "map.vmap")
@@ -877,11 +877,25 @@ class Runner:
 				self.campaign_socket, map_name, spec["days"], seed, max_seconds=config.game_seconds * time_scale(spec["size"]), battle_ai="AlphaBattleAI", game_key=key,
 				settings=self.campaign_settings(key, seed), niceness=config.niceness, temperature=config.temperature,
 			)
+			cap, over, checked = float(getattr(config, "campaign_game_gb", 3.0)), None, time.monotonic()
 			try:
 				while not self.game.poll(stop):
 					yield from self._battles(key)
 					time.sleep(0.25)
+					if cap > 0 and time.monotonic() - checked >= NK2_MEMORY_EVERY:  # (the game's own memory, as the NK2 games')
+						checked = time.monotonic()
+						held = tree_rss_gb(self.game.process.pid)
+						if held is not None and held > cap:
+							over = held
+							try:
+								nk2_trip_report(self.game, spec, map_name, held, cap, time.time() - self.game.started, name="memory_trip.txt")
+							except Exception as error:  # noqa: BLE001
+								print(f"supply: the memory trip report failed ({type(error).__name__}: {str(error)[:160]})", flush=True)
+							self.game.terminate()
+							break
 				game, info = self.game.result()
+				if over is not None:  # (a failed game: its records up to then used, as the others', its run directory kept)
+					info.status = f"killed: over {cap:g} GB of memory ({over:.1f} GB)"
 			finally:
 				# Ended first if still running: an exception here (the worker's SIGTERM in the sleep, a remote slot's
 				# send failing) left the game unreferenced, so close() could not end its VCMI (2026-10-31 review)
