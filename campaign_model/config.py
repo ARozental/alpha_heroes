@@ -339,6 +339,9 @@ class CampaignConfig:
 	# The critic's NK2 game-day store (critic_store.py; e5 for the user, 2026-11-18): a folder of block_*.pkl, heldout.pkl
 	# and meta.json; set, it replaces critic_pool's whole-game samples (game-days over every game an update)
 	critic_store: str = ""
+	# Our rows' weight in the critic's loss balanced toward parity per step with the NK2 store's (e5, 2026-11-18: their
+	# pre-clip gradient norms 0.05-0.08 against 1.2-1.3, our rows ~1.3% of the critic's movement): learner.balance_critic_own
+	critic_own_balance: bool = False
 	# What the share heads V2, V5, V7 forecast (the model's "value" output; V_end is our share at the end either way):
 	#   "share"   our share of all empires' value VALUE_OFFSETS days on (from 1 / players)
 	#   "change"  how much the logit of that share changes by then (labels.share_change_labels; the user's design,

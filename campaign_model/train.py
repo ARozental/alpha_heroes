@@ -1286,6 +1286,8 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 	cm.train()
 	losses = {name: [] for name in ("own", "pool", "visible_own", "visible_pool", "raw_own", "raw_pool")}
 	grads = {"own": [], "pool": []}  # (each step's gradient norm before the clip, by source: e5's own-rows weight question)
+	own_weight = float(crit.get("own_weight", 1.0) or 1.0)  # (learner.balance_critic_own's)
+	stats["critic_own_weight"] = own_weight
 	oom = crit.get("oom") if isinstance(crit.get("oom"), dict) else {"retries": 0}
 
 	def step_rows(name, idx, x):
@@ -1312,6 +1314,8 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 				losses[f"visible_{name}"].append(float(free_loss.detach()))
 				losses[name].append(float(loss.detach()))  # (critic_loss_own / _pool: the privileged head's alone, as before)
 				loss = loss + free_loss
+			if name == "own" and own_weight != 1.0:  # (config.critic_own_balance: our rows' share of the critic's movement)
+				loss = loss * own_weight
 			opt.zero_grad(set_to_none=True)
 			loss.backward()
 			norm = torch.nn.utils.clip_grad_norm_(cm.parameters(), max(float(config.grad_clip), 1e-6))  # (its return: the norm before the clip)

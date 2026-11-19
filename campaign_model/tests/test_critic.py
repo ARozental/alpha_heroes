@@ -544,3 +544,31 @@ def test_a_failed_step_graph_recording_is_tried_again_after_eager_steps(monkeypa
 	for _ in range((G.RETRY_MAX + 2) * (G.RETRY_EVERY + 1)):
 		assert never.run(x, b) is None
 	assert never.retries == G.RETRY_MAX  # (bounded: it stops trying)
+
+
+def test_the_own_rows_weight_moves_toward_parity_by_the_step_rule_and_reaches_the_loss():
+	"""(e5, 2026-11-18) learner.balance_critic_own: toward pool / own x the weight, at most 1.25x an update, 1..32; the
+	weight scales our rows' critic loss (their pre-clip gradient norm with it)."""
+	from types import SimpleNamespace
+
+	from campaign_model.learner import CRITIC_OWN_CAP, CRITIC_OWN_STEP, balance_critic_own
+
+	one = SimpleNamespace(config=CampaignConfig(critic_own_balance=True), critic_own_weight=1.0)
+	balance_critic_own(one, {"critic_grad_own": 0.05, "critic_grad_pool": 1.2})
+	assert one.critic_own_weight == pytest.approx(CRITIC_OWN_STEP)
+	for _ in range(40):
+		balance_critic_own(one, {"critic_grad_own": 0.05, "critic_grad_pool": 1.2})
+	assert one.critic_own_weight == pytest.approx(CRITIC_OWN_CAP)
+	balance_critic_own(one, {"critic_grad_own": 5.0, "critic_grad_pool": 1.0})
+	assert one.critic_own_weight == pytest.approx(CRITIC_OWN_CAP / CRITIC_OWN_STEP)
+	off = SimpleNamespace(config=CampaignConfig(), critic_own_weight=1.0)
+	balance_critic_own(off, {"critic_grad_own": 0.05, "critic_grad_pool": 1.2})
+	assert off.critic_own_weight == 1.0
+	norms = []
+	for weight in (1.0, 4.0):
+		cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=34)
+		crit = {"module": critic, "optimizer": critic_optimizer(critic, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None, "own_weight": weight}
+		metrics, _ = ppo_update(policy, torch.optim.Adam(policy.parameters(), lr=1e-3), decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, len(decisions)).astype(np.float32), critic=crit)
+		norms.append(metrics["critic_grad_own"])
+		assert metrics["critic_own_weight"] == weight
+	assert norms[1] == pytest.approx(4.0 * norms[0], rel=1e-3)

@@ -204,6 +204,24 @@ def value_shared_now(config, version):
 	return max(shared, 1.25 ** -(version - start + 1))
 
 
+CRITIC_OWN_STEP = 1.25  # the own rows' weight moves at most this factor an update (the loss shares' step)
+CRITIC_OWN_CAP = 32.0
+
+
+def balance_critic_own(learner, metrics):
+	"""config.critic_own_balance: our rows' weight in the critic's loss a step toward parity per step with the store's
+	rows (the mean pre-clip gradient norms of the two sources' steps, critic_grad_own / _pool, at the weight used), at
+	most CRITIC_OWN_STEP an update, between 1 and CRITIC_OWN_CAP; the weight used this update on the critic's line."""
+	if not getattr(learner.config, "critic_own_balance", False) or not isinstance(metrics, dict):
+		return
+	weight = float(getattr(learner, "critic_own_weight", 1.0))
+	own, pool = metrics.get("critic_grad_own", float("nan")), metrics.get("critic_grad_pool", float("nan"))
+	if own == own and pool == pool and own > 0 and pool > 0:
+		target = weight * pool / own
+		weight = float(np.clip(np.clip(target, weight / CRITIC_OWN_STEP, weight * CRITIC_OWN_STEP), 1.0, CRITIC_OWN_CAP))
+	learner.critic_own_weight = weight
+
+
 def host_available_gb():
 	"""The host's available memory in GB (/proc/meminfo's MemAvailable; nan elsewhere)."""
 	try:
@@ -497,6 +515,7 @@ class CampaignLearner:
 				saved = torch.load(latest, map_location=device, weights_only=False)
 				if "critic" in saved:
 					self.critic, self.critic_optimizer, added = load_critic(self.critic, config, saved["critic"], saved["critic_optimizer"])
+					self.critic_own_weight = float(saved.get("critic_own_weight", 1.0))
 					print(f"campaign: the critic resumed ({sum(p.numel() for p in self.critic.parameters())} parameters){f'; new, from 0: {len(added)} tensors ({added[0].split(chr(46))[0]}), its own optimizer group' if added else ''}", flush=True)
 				del saved
 			self.model.link_outputs = True
@@ -1080,6 +1099,7 @@ class CampaignLearner:
 				self._note_value_ev(metrics)
 				self.teacher_weight = adapted_teacher_weight(self.teacher_weight, metrics.get("teacher_kl"), self.config.teacher_kl_target)
 				self._note_gradients(metrics)
+				balance_critic_own(self, metrics)
 				self._calibrate_clips(metrics)
 				if metrics.get("head_residual") is not None:  # (config.head_scale_by "residual": for the next update; its ramp goes on)
 					self.head_residual, self.head_var_slow, self.head_residual_updates = metrics["head_residual"], metrics["head_var_slow"], self.head_residual_updates + 1
@@ -1519,6 +1539,7 @@ class CampaignLearner:
 		"""ppo_update's critic: the network, its optimizer, every row's rivals (privileged_rivals'), its rows (one decision
 		drawn per player-day of this update's games) and the NK2 pool's rows for it alone (_critic_pool)."""
 		batch = {"module": self.critic, "optimizer": self.critic_optimizer, "rows": np.asarray(rows, dtype=np.int64)}
+		batch["own_weight"] = float(getattr(self, "critic_own_weight", 1.0)) if getattr(self.config, "critic_own_balance", False) else 1.0
 		batch.update({name: np.concatenate([part[name] for part in parts]) for name in ("rivals", "present", "share_logit")})
 		share = float(getattr(self.config, "critic_pool_share", 0.5))
 		store = getattr(self, "critic_store", None)
@@ -1578,7 +1599,7 @@ class CampaignLearner:
 
 		state = {key: value.detach().cpu() for key, value in self.model.state_dict().items()}
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
-		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs} if getattr(self, "critic", None) is not None else {})}, path)
+		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0))} if getattr(self, "critic", None) is not None else {})}, path)
 
 	# ---- the loss shares (config.loss_shares) ----
 
@@ -2015,7 +2036,7 @@ CRITIC_CHARTS = (
 	# ours: the pass's mean, the held-out tenth's before the steps)
 	("loss_own", "critic_loss_own_mean"), ("loss_pool_heldout", "critic_loss_pool_heldout"),
 	("loss_visible_own", "critic_loss_visible_own_mean"), ("loss_visible_pool_heldout", "critic_loss_visible_pool_heldout"),
-	("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool"),
+	("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool"), ("own_weight", "critic_own_weight"),
 )
 CRITIC_LINE = (  # (the log's "campaign critic:" line; _raw: the cross-entropy before the floor came off, for one restart)
 	"critic_unexplained_own", "critic_unexplained_pool", "critic_unexplained_pool_heldout", "critic_unexplained_pool_heldout_after",
@@ -2024,7 +2045,7 @@ CRITIC_LINE = (  # (the log's "campaign critic:" line; _raw: the cross-entropy b
 	"critic_loss_pool_first", "critic_loss_pool_last", "critic_loss_pool_mean", "critic_loss_raw_pool_mean", "critic_loss_pool_heldout",
 	"critic_loss_visible_own_mean", "critic_loss_visible_pool_mean", "critic_loss_visible_pool_heldout",
 	"critic_rows_own", "critic_rows_pool", "critic_rows_pool_heldout", "critic_steps_own", "critic_steps_pool", "critic_oom_retries",
-	"critic_grad_own", "critic_grad_pool", "critic_clipped_own", "critic_clipped_pool", "card_free_gb", "host_available_gb",
+	"critic_grad_own", "critic_grad_pool", "critic_clipped_own", "critic_clipped_pool", "critic_own_weight", "card_free_gb", "host_available_gb",
 	"link_loss", "policy", "last_kl", "kl_target",
 )
 CRITIC_HELDOUT_ROWS = 1024  # the held-out tenth of the NK2 pool's rows read an update (no gradient): critic_unexplained_pool_heldout
