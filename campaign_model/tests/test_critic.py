@@ -512,3 +512,35 @@ def test_the_critics_gradient_norms_by_source_are_on_its_line():
 	metrics, _ = ppo_update(policy, torch.optim.Adam(policy.parameters(), lr=1e-3), decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, k).astype(np.float32), critic=crit)
 	for name in ("own", "pool"):
 		assert metrics[f"critic_grad_{name}"] >= 0 and 0 <= metrics[f"critic_clipped_{name}"] <= 1
+
+
+def test_a_failed_step_graph_recording_is_tried_again_after_eager_steps(monkeypatch):
+	"""(joint9 2026-11-18: one update's data made the first capture fail, every later step of the process eager)
+	graphs.StepGraph: a recording that failed is tried again every RETRY_EVERY eager steps, at most RETRY_MAX times."""
+	import campaign_model.graphs as G
+
+	class Replay:
+		def replay(self):
+			pass
+
+	graph = G.StepGraph(torch.nn.Linear(2, 2), lambda out, batch: (out.sum(),))
+	tries = []
+
+	def record(inputs, batch, budget=None, prepare=None):
+		tries.append(len(tries))
+		if len(tries) < 3:
+			return None
+		return {"inputs": {k: v.clone() for k, v in inputs.items()}, "batch": {k: v.clone() for k, v in batch.items()}, "outputs": (), "graph": Replay(), "checked": True}
+
+	monkeypatch.setattr(graph, "_record", record)
+	x, b = {"x": torch.zeros(1, 2)}, {"w": torch.zeros(1)}
+	eager = 0
+	while graph.run(x, b) is None:
+		eager += 1
+		assert eager < 3 * (G.RETRY_EVERY + 1), "never recorded"
+	assert len(tries) == 3 and graph.retries == 2 and eager == 2 * G.RETRY_EVERY
+	never = G.StepGraph(torch.nn.Linear(2, 2), lambda out, batch: (out.sum(),))
+	monkeypatch.setattr(never, "_record", lambda *a, **k: None)
+	for _ in range((G.RETRY_MAX + 2) * (G.RETRY_EVERY + 1)):
+		assert never.run(x, b) is None
+	assert never.retries == G.RETRY_MAX  # (bounded: it stops trying)

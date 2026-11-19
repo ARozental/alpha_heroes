@@ -22,6 +22,7 @@ timescale), the trunk's at trunk_beta1, each group's gradient clipped apart (cli
 import argparse
 import collections
 import contextlib
+import gc
 import itertools
 import json
 import queue
@@ -2271,15 +2272,6 @@ def ppo_update(
 					with torch.no_grad():
 						t_out = teacher_graphs.eval(raw, prepare=prepare) if teacher_graphs is not None else teacher(model_inputs(raw))
 					batch.update({"t:" + name: t_out[name] for name in TEACHER_OUTPUTS}, teacher_weight=teacher_weight_t)
-				if foresight_t is not None and not checked:
-					# The gradient check, once an update, on an eager forward of its own, through torch.autograd.grad; every tensor
-					# of that forward is dropped before the graphed step: its autograd graph alive (one tensor of it kept) made
-					# the parameters' AccumulateGrad nodes reference the default stream, and the capture refused them ("a stale
-					# reference to the default stream (stream 0) from warmup", 2026-10-30)
-					check = micro_loss(forward(model_inputs(raw)), batch, config, foresight_config, split=True, privileged=privileged_module)
-					if check[3] is not None:
-						checked = gradient_check(model, check[0] - check[3], check[3], check[4], prefix="grad_raw_", watch=WATCHED)
-					del check
 				mark = time.perf_counter()
 				recorded = steps_graph.run(raw, batch, budget, prepare) if steps_graph is not None and not eager else None
 				if recorded is not None:  # forward, loss and backward in one replay, its gradient added to .grad
@@ -2295,6 +2287,16 @@ def ppo_update(
 					mark = time.perf_counter()
 					loss.backward()
 					clock["backward"] += time.perf_counter() - mark
+				if foresight_t is not None and not checked:
+					# The gradient check, once an update, on an eager forward of its own, through torch.autograd.grad, AFTER the
+					# micro-batch's step (joint9 2026-11-18: before it, one update's data kept its autograd graph alive into the
+					# step graph's first capture: "a stale reference to the default stream (stream 0) from warmup", as on
+					# 2026-10-30); every tensor of it dropped, the garbage collector run
+					check = micro_loss(forward(model_inputs(raw)), batch, config, foresight_config, split=True, privileged=privileged_module)
+					if check[3] is not None:
+						checked = gradient_check(model, check[0] - check[3], check[3], check[4], prefix="grad_raw_", watch=WATCHED)
+					del check
+					gc.collect()
 				if fs_parts is not None:  # (summed on the device: a float() here waited for the GPU every micro-batch)
 					fs_scale = 1.0 if fs_rows is not None else share  # (with the minibatch's counts a micro-batch's parts are already its share of the mean)
 					foresight_sum = fs_parts * fs_scale if foresight_sum is None else foresight_sum + fs_parts * fs_scale
