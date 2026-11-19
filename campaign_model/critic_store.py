@@ -149,39 +149,54 @@ def heldout_block(games, path, config, rows=5000, empire=EmpireConfig(), labels=
 	return {"game_days": len(chosen), "trained_rows": trained, "games": len({g["game"] for g in chosen})}
 
 
-class CriticStore:
-	"""The store's blocks read in turn (each block's groups in a random order); take(want): whole groups until `want`
-	trained rows, the rest of the block opening the next take; a pass of the store sees no row twice."""
+STORE_MIX_BLOCKS = 4  # the blocks a take draws from at once (a fresh block, 61 games, must not be an update's whole sample)
 
-	def __init__(self, folder, seed=None):
+
+class CriticStore:
+	"""The store's blocks read in turn into a buffer of about STORE_MIX_BLOCKS blocks' groups shuffled together (e5's
+	store, 2026-11-18: a fresh block of the NK2 intake holds ~60 games; read alone it was an update's whole sample);
+	take(want): whole groups until `want` trained rows; each block is read once a pass, so a pass sees no row twice;
+	the folder read again at each block (fresh blocks join, retired ones are gone)."""
+
+	def __init__(self, folder, seed=None, mix=None):
 		self.folder = Path(folder)
 		self.blocks = sorted(self.folder.glob("block_*.pkl"))
 		assert self.blocks, f"no blocks in {folder}"
 		self.rng = np.random.default_rng(seed)
+		self.mix = mix or STORE_MIX_BLOCKS
 		# (a random block first: a restart does not re-read the same blocks first)
 		self.block, self.groups, self.position, self.passes = int(self.rng.integers(len(self.blocks))) - 1, [], 0, 0
+		self.block_groups = []  # (the groups of each block read: the buffer's target size)
+
+	def _load_next(self):
+		"""The next block by name (wrapping: a pass) merged into the buffer's rest, the whole shuffled."""
+		current = self.blocks[self.block] if 0 <= self.block < len(self.blocks) else None
+		self.blocks = sorted(self.folder.glob("block_*.pkl")) or self.blocks
+		later = [i for i, b in enumerate(self.blocks) if current is None or b.name > current.name]
+		if later:
+			self.block = later[0]
+		else:
+			self.block, self.passes = 0, self.passes + 1
+		try:
+			fresh = read_block(self.blocks[self.block])
+		except FileNotFoundError:  # (retired between the glob and the read)
+			fresh = []
+		self.block_groups = (self.block_groups + [len(fresh)])[-8:]
+		rest = self.groups[self.position :] + fresh
+		self.groups = [rest[i] for i in self.rng.permutation(len(rest))]
+		self.position = 0
 
 	def take(self, want):
-		chosen, trained = [], 0
-		while trained < want:
+		chosen, trained, loads = [], 0, 0
+		mix = min(self.mix, max(1, len(self.blocks) - 1))  # (never more blocks than the store less one: a block is not read twice into the buffer)
+		while trained < want:  # (refilled once under mix - 1 blocks' groups are left: the buffer holds mix - 1 to mix blocks)
+			target = (mix - 1) * (float(np.mean(self.block_groups)) if self.block_groups else 0.0)
+			while (len(self.groups) - self.position < max(target, 1.0)) and loads <= mix + len(self.blocks):
+				self._load_next()
+				loads += 1
+				target = (mix - 1) * float(np.mean(self.block_groups))
 			if self.position >= len(self.groups):
-				# (the folder read again at each block: fresh blocks join, retired ones are gone; the next block by name)
-				current = self.blocks[self.block] if 0 <= self.block < len(self.blocks) else None
-				self.blocks = sorted(self.folder.glob("block_*.pkl")) or self.blocks
-				later = [i for i, b in enumerate(self.blocks) if current is None or b.name > current.name]
-				if later:
-					self.block = later[0]
-				else:
-					self.block, self.passes = 0, self.passes + 1
-				try:
-					self.groups = read_block(self.blocks[self.block])
-				except FileNotFoundError:  # (retired between the glob and the read)
-					self.groups = []
-					continue
-				self.groups = [self.groups[i] for i in self.rng.permutation(len(self.groups))]
-				self.position = 0
-				if not self.groups:
-					continue
+				break  # (an empty store: what was taken)
 			group = self.groups[self.position]
 			self.position += 1
 			chosen.append(group)

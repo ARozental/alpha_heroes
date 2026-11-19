@@ -248,3 +248,24 @@ def test_the_learner_writes_replay_blocks_uses_them_from_the_second_and_takes_in
 	done = feed_critic_store(learner)
 	assert done["games"] == 3 and not list(incoming.glob("*.pkl"))
 	assert feed_critic_store(learner) == {"games": 0}
+
+
+def test_a_fresh_block_of_few_games_is_mixed_with_the_others_in_every_take(tmp_path):
+	"""(9i, 2026-11-18: a fresh NK2 block held 61 games' 3,117 game-days; read alone it was an update's sample)"""
+	from campaign_model.critic_store import STORE_MIX_BLOCKS, write_block
+
+	build_store([(f"g{i}", small_game(days=3)) for i in range(240)], tmp_path, CHANGE, blocks=6, seed=12)
+	fresh = []
+	for i in range(4):  # (4 long games: one block's worth of game-days from 4 games)
+		fresh += game_groups(small_game(days=30), f"fresh{i}", CHANGE, rng=np.random.default_rng(i))
+	write_block(tmp_path / "block_00099.pkl", fresh)
+	store = CriticStore(tmp_path, seed=13)
+	for _ in range(40):
+		groups = store.take(60)
+		share = sum(g["game"].startswith("fresh") for g in groups) / len(groups)
+		assert share < 2.0 / STORE_MIX_BLOCKS + 0.2, share  # (never one block's games alone)
+	taken = []
+	store = CriticStore(tmp_path, seed=14)
+	while store.passes == 0:
+		taken += [(g["game"], g["day"]) for g in store.take(30)]
+	assert len(set(taken)) == len(taken)  # (a pass: no game-day twice)
