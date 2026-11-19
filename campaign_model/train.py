@@ -2587,8 +2587,19 @@ def ppo_update(
 			critic_stats.update(head_stats("own", critic_head_fit(c_out, own_rows, c_phi_all, targets_t, share_valid, *g_args, *e_args, head_w=head_w)))
 			if hasattr(cm, "free"):
 				critic_stats.update(head_stats("own", critic_head_fit(cm.free(c_hidden_all, c_players_all), own_rows, c_phi_all, targets_t, share_valid, *g_args, *e_args, head_w=head_w), visible=True))
-		if crit.get("frozen"):  # (campaign.stage "policy": the critic frozen, no step; its readings on our rows above only)
+		if crit.get("frozen"):  # (campaign.stage "policy": the critic frozen, no step; its readings on our rows only)
 			critic_stats["critic_frozen"] = 1.0
+			with torch.no_grad():  # (the frozen critic's fit to our policy's games: the losses at the update's weights and fixed, both heads)
+				rows = own_rows
+				pick = lambda out: {k: v[rows] for k, v in out.items() if torch.is_tensor(v) and v.shape[:1] == c_phi_all.shape[:1]}  # noqa: E731
+				args = (targets_t[rows], share_valid[rows], growth_t[rows] if growth is not None else None, growth_valid[rows] if growth is not None else None, end_t[rows] if end is not None else None, end_valid[rows] if end is not None else None)
+				heads = [("", pick(c_out))]
+				if hasattr(cm, "free"):
+					heads.append(("visible_", pick(cm.free(c_hidden_all, c_players_all))))
+				for tag, out_rows in heads:
+					critic_stats[f"critic_loss_{tag}own_mean"] = float(critic_loss(out_rows, c_phi_all[rows], *args, head_w, config.growth_weight))
+					critic_stats[f"critic_fixed_six_{tag}own_mean"], critic_stats[f"critic_fixed_end_{tag}own_mean"] = fixed_losses(out_rows, c_phi_all[rows], *args, config.growth_weight)
+				critic_stats["critic_rows_own"] = int(rows.numel())
 		else:
 			critic_stats.update(train_critic(cm, crit, config, own_rows, c_hidden_all, c_phi_all, c_rivals, c_mask, c_share, targets_t, share_valid,
 				growth_t if growth is not None else None, growth_valid if growth is not None else None, end_t if end is not None else None, end_valid if end is not None else None,

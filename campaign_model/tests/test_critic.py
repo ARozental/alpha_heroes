@@ -788,6 +788,8 @@ def test_stage_b_a_frozen_critic_takes_no_step_and_the_policy_still_moves():
 	crit = {"module": critic, "optimizer": critic_optimizer(critic, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None, "frozen": True}
 	metrics, _ = ppo_update(policy, optimizer, decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, len(decisions)).astype(np.float32), critic=crit)
 	assert metrics.get("critic_frozen") == 1.0 and "critic_loss_own_first" not in metrics
+	for key in ("critic_loss_own_mean", "critic_loss_visible_own_mean", "critic_fixed_six_own_mean", "critic_fixed_end_own_mean", "critic_fixed_six_visible_own_mean"):
+		assert np.isfinite(metrics[key]), key  # (the frozen critic's fit to our games, read without a step)
 	assert all(torch.equal(a, b) for (_, a), (_, b) in zip(critic.named_parameters(), c0.named_parameters()))
 	assert any(not torch.equal(a, b) for (_, a), (_, b) in zip(policy.named_parameters(), p0.named_parameters()))
 
