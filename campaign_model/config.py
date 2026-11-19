@@ -370,6 +370,7 @@ class CampaignConfig:
 	# The baselines fitted each update (train.calibrated_baseline): b = alpha + beta x the forecast, beta in [0, 1], per
 	# term and horizon, in place of the trust (share) and the whole forecast (growth). Off: today's forms at each horizon
 	credit_calibrated: bool = False
+	credit_gate_ratio: float = 1.2  # (the policy's first update: an uncalibrated baseline's variance ratio above this stops the run)
 	# One init (the user, 2026-11-19): a new run's critic body set to the policy's own tensors at construction
 	critic_body_from_policy: bool = False
 	# Our rows' weight in the critic's loss balanced toward parity per step with the NK2 store's (e5, 2026-11-18: their

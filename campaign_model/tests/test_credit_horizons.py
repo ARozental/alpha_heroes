@@ -117,3 +117,28 @@ def test_off_changes_nothing_and_on_reports_each_points_gradient_share(setup):
 	assert any(not torch.equal(a, b) for (_, a), (_, b) in zip(plain.named_parameters(), moved.named_parameters()))
 	_, calibrated = update(model, decisions, x, replace(CONFIG, credit_horizons=True, credit_calibrated=True))
 	assert all(0.0 <= calibrated[f"credit_share{h}_beta"] <= 1.0 for h in (2, 5, 7))
+
+
+def test_the_credit_gate_prints_every_term_and_stops_an_uncalibrated_baseline_that_adds_variance(setup, capsys):
+	"""(e5, 2026-11-19) the policy's first update, before any step: rho, s and the variance ratio of the six terms;
+	uncalibrated, a ratio over credit_gate_ratio stops the run; calibrated, it cannot (its ratio is at most 1)."""
+	from campaign_model.train import CreditGateError, credit_gate_check
+
+	stats = {f"credit_{t}{h}_{w}": 0.5 for t in ("share", "growth") for h in (2, 5, 7) for w in ("rho", "s", "var_ratio", "beta")}
+	credit_gate_check(stats, calibrated=False)
+	assert capsys.readouterr().out.count(" rho ") == 6
+	stats["credit_growth5_var_ratio"] = 11.6
+	with pytest.raises(CreditGateError, match="growth5"):
+		credit_gate_check(stats, calibrated=False)
+	credit_gate_check(stats, calibrated=True)  # (printed, not stopped)
+	model, x, decisions = setup
+	torch.manual_seed(7)
+	m = copy.deepcopy(model)
+	n = len(decisions)
+	targets, growth = labels(n)
+	before = [p.detach().clone() for p in m.parameters()]
+	config = replace(CONFIG, credit_horizons=True, credit_gate_ratio=0.0)  # (any ratio over 0: the gate stops it)
+	with pytest.raises(CreditGateError):
+		ppo_update(m, make_optimizer(m, config), decisions, targets, None, config, decode=lambda rows: {k: v[rows] for k, v in x.items()}, advantages=np.zeros(n, np.float32),
+			growth=growth, growth_real=growth, labels=targets, credit_gate=True)
+	assert all(torch.equal(a, b) for a, b in zip(before, m.parameters()))  # (before any step)

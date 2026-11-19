@@ -1552,6 +1552,26 @@ def horizon_terms(targets, growth_real, value_k, growth_k, log_phi, share_trust,
 	return share, growth, stats
 
 
+class CreditGateError(RuntimeError):
+	"""The credit's baselines would add variance (credit_gate_check): the run stops before the policy's first step."""
+
+
+def credit_gate_check(stats, calibrated, ratio_max=1.2):
+	"""(e5 for the user, 2026-11-19) the policy's first update, before any step: prints each of the six terms' rho (the
+	forecast against the real), s (the forecast's spread over the real's) and the variance ratio its baseline gives;
+	uncalibrated, any ratio above ratio_max stops the run (CreditGateError): the credit would be noisier than with no
+	baseline at all."""
+	rows = []
+	for name in ("share", "growth"):
+		for h in HORIZONS:
+			tag = f"credit_{name}{h}"
+			rows.append((f"{name}{h}", stats.get(f"{tag}_rho", float("nan")), stats.get(f"{tag}_s", float("nan")), stats.get(f"{tag}_var_ratio", float("nan")), stats.get(f"{tag}_beta", float("nan"))))
+	print("campaign credit gate (the policy's first update, before any step; " + ("calibrated" if calibrated else "uncalibrated") + "): " + "  ".join(f"{n} rho {r:+.3f} s {sp:.2f} ratio {v:.2f} beta {b:.2f}" for n, r, sp, v, b in rows), flush=True)
+	bad = [(n, v) for n, _, _, v, _ in rows if v == v and v > ratio_max]
+	if bad and not calibrated:
+		raise CreditGateError(f"THE CREDIT GATE: the baselines add variance on {', '.join(f'{n} (ratio {v:.2f})' for n, v in bad)} (over {ratio_max}): stopped before the policy's first step; campaign.credit_calibrated or the user's word")
+
+
 def four_point(parts, end_part, weights):
 	"""The credit of the four points (e5 for the user, 2026-11-19: "ensuring equal effects is the minimum"): each point's
 	credit standardized over the rows where it is known (z_k), then A = the sum over the row's known points of
@@ -1791,7 +1811,7 @@ def ppo_update(
 	model, optimizer, decisions, targets, returns, config=CampaignConfig(), decode=None, device=torch.device("cpu"), lr_scale=1.0, weights=LabelConfig().weights, advantages=None,
 	growth=None, labels=None, end=None, foresight=None, growth_real=None, measure_noise=False, attributed=None, teacher=None, teacher_weight=None,
 	share_trust=1.0, head_scale=None, teacher_sets=None, loss_weights=None, streams=None, clips=None, privileged=None,
-	growth_trust=1.0, hidden=None, segment_k=None, critic=None,
+	growth_trust=1.0, hidden=None, segment_k=None, critic=None, credit_gate=False,
 ):
 	"""One update: config.passes over the decisions in minibatches of config.batch_size (each pass leaves out its
 	last partial one: fixed shapes for Apple's GPU), stopped by the KL control. targets [N, N_VALUE_OFFSETS]: the
@@ -2206,6 +2226,8 @@ def ppo_update(
 			h_value, h_growth = (c_out["value_logit"].float(), c_out["growth_logit"].float()) if crit is not None else (value_all, growth_all)
 			h_share, h_grow, horizon_stats = horizon_terms(targets, growth_real, h_value, h_growth, log_phi, share_trust, calibrated=getattr(config, "credit_calibrated", False))
 			horizon_parts = w.unsqueeze(1) * h_share + (1 - w.unsqueeze(1)) * h_grow  # [n, 3]
+			if credit_gate:  # (e5, 2026-11-19: the policy's first update, before any step: each term's fit and what its baseline does)
+				credit_gate_check(horizon_stats, getattr(config, "credit_calibrated", False), float(getattr(config, "credit_gate_ratio", 1.2)))
 		if segments:  # (config.credit_segments: the 7-day credit by segments, the long ones at the learner's measured k)
 			full = advantage
 			pieces = segment_surprises(targets, growth_real, value_all, growth_all, log_phi, share_trust, w, device)  # [n, 3]
