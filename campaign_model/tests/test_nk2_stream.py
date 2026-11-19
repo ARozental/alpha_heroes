@@ -270,3 +270,56 @@ def test_the_stream_never_parks_while_a_critic_update_waits_and_a_partly_taken_g
 	assert len(taken) == 10 and stream.buffer_size() == 3.0 and stream.buffer_games() == 4  # (partly taken games: their part)
 	joint = SimpleNamespace(config=CampaignConfig(critic_net=True, nk2_stream=True, nk2_buffer_cap_games=3, nk2_heldout_games=0), nk2_stream=stream)
 	assert not CampaignLearner.nk2_room(joint)  # (the joint stage takes what is there: parked at the cap)
+
+
+def test_a_process_trees_memory_is_read_the_same_on_linux_and_macos():
+	import os
+	import subprocess
+	import sys
+
+	from battle_model.supply import tree_rss_gb
+
+	child = subprocess.Popen([sys.executable, "-c", "import time; x = bytearray(80 * 2**20); time.sleep(30)"])
+	try:
+		import time
+
+		time.sleep(1.5)
+		alone, tree = tree_rss_gb(child.pid), tree_rss_gb(os.getpid())
+		assert alone is not None and alone > 0.07  # (its 80 MB)
+		assert tree >= alone  # (this process and everything under it, the child among them)
+	finally:
+		child.kill()
+	assert tree_rss_gb(10**7) is None  # (no such process)
+
+
+def test_an_nk2_game_over_its_memory_cap_is_ended_and_counted_with_its_run_kept(tmp_path, monkeypatch):
+	"""(joint10, 2026-11-19 14:52: a few NK2 games grew ~4-5 GB each in 90 s and the memory guard stopped the run)"""
+	from types import SimpleNamespace
+
+	from battle_model import supply
+	from battle_model.train import TrainConfig
+	from campaign_model import play as campaign_play
+
+	ended = []
+
+	class Runaway:
+		def __init__(self, *args, **kwargs):
+			self.process = SimpleNamespace(pid=4242)
+
+		def poll(self, stop=None):
+			return False  # (never ends by itself)
+
+		def result(self):
+			return history_game(), SimpleNamespace(status="stopped: the worker is stopping", run_dir=str(tmp_path / "run"))
+
+		def terminate(self):
+			ended.append(True)
+
+	monkeypatch.setattr(campaign_play, "GameRun", Runaway)
+	monkeypatch.setattr(campaign_play, "make_map", lambda seed, players, size, levels, water: ("Maps/alpha_random/nk2-test", None))
+	monkeypatch.setattr(supply, "NK2_MEMORY_EVERY", 0.0)
+	monkeypatch.setattr(supply, "tree_rss_gb", lambda pid: 5.0 if pid == 4242 else None)
+	runner = supply.Runner(TrainConfig(), tmp_path, None, None, None, "w0")
+	items = list(runner.nk2(runner.sample_nk2(random.Random(4), 0, 1)))
+	assert len(items) == 1 and items[0]["kind"] == "failed" and items[0]["what"] == "nk2" and not items[0].get("check")
+	assert "over 2 GB of memory (5.0 GB" in items[0]["message"] and str(tmp_path / "run") in items[0]["message"] and ended

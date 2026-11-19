@@ -33,6 +33,7 @@ import secrets
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -90,6 +91,33 @@ def inference_ready(address, family):
 		return False
 	finally:
 		socket.setdefaulttimeout(before)
+
+
+NK2_MEMORY_EVERY = 5.0  # s between an NK2 game's memory reads (Runner.nk2: a runaway grew ~50-100 MB/s, 2026-11-19)
+
+
+def tree_rss_gb(pid):
+	"""The resident memory of a process and every process under it, GB (ps, so the same on Linux and macOS); None if it
+	cannot be read. An NK2 game's: headless.sh and its client and server."""
+	try:
+		out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,rss="], capture_output=True, text=True, timeout=10).stdout
+	except Exception:  # noqa: BLE001
+		return None
+	children, rss = {}, {}
+	for line in out.splitlines():
+		parts = line.split()
+		if len(parts) == 3 and all(x.isdigit() for x in parts):
+			p, parent, kb = (int(x) for x in parts)
+			children.setdefault(parent, []).append(p)
+			rss[p] = kb
+	if pid not in rss:
+		return None
+	total, todo = 0, [pid]
+	while todo:
+		p = todo.pop()
+		total += rss.get(p, 0)
+		todo.extend(children.get(p, ()))
+	return total / 2**20
 
 
 def process_gb(pid, field):
@@ -685,17 +713,29 @@ class Runner:
 		begun = time.time()
 		map_name = make_map(seed, players, spec["size"], config.levels, config.water)[0]
 		settings = window_settings(config) + nk2_settings(config, seed)
+		cap, over = float(getattr(config, "nk2_game_gb", 2.0)), None
 		try:
 			self.game = GameRun(battle_play.SOCKET_DIR / "teacher-none.sock", map_name, days, seed, max_seconds=config.game_seconds * time_scale(spec["size"]), battle_ai="BattleAI", game_key=key, settings=settings, niceness=config.niceness, teacher=True)
 			try:
+				checked = time.monotonic()
 				while not self.game.poll(stop):
 					time.sleep(0.25)
+					if cap > 0 and time.monotonic() - checked >= NK2_MEMORY_EVERY:  # (the game's own memory: joint10 2026-11-19 14:52)
+						checked = time.monotonic()
+						held = tree_rss_gb(self.game.process.pid)
+						if held is not None and held > cap:
+							over = held
+							self.game.terminate()
+							break
 				game, info = self.game.result()
 			finally:
 				self.game.terminate()
 				self.game = None
 		finally:
 			(battle_play.USER_DIR / (map_name + ".vmap")).unlink(missing_ok=True)
+		if over is not None:  # (its run directory kept: VCMI's logs of a runaway)
+			yield {"kind": "failed", "what": "nk2", "message": f"game {key} ({map_name}, {players} players): over {cap:g} GB of memory ({over:.1f} GB at {time.time() - begun:.0f} s): ended (run {info.run_dir})"}
+			return
 		if not (info.status.startswith("stopped") or "exit code 0" in info.status):
 			yield {"kind": "failed", "what": "nk2", "message": f"game {key} ({map_name}, {players} players): {info.status} (run {info.run_dir})"}
 			return
