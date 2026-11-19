@@ -1312,7 +1312,7 @@ class CampaignLearner:
 			r = self.nk2_stream.reading()
 			if isinstance(metrics, dict):
 				metrics.update(r)  # (critic_progress.csv's, after this report)
-			print(f"campaign nk2 stream: {r['nk2_games_in']} games in ({r['nk2_games_per_minute']:.1f} a minute), {r['nk2_dropped']} dropped by the history check, {r['nk2_held_out']} to the held-out ({'fixed' if r['nk2_heldout_ready'] else str(r['nk2_heldout_games_pending']) + ' of ' + str(self.config.nk2_heldout_games)}); the buffer {r['nk2_buffer_before']} -> {r['nk2_buffer_after']} games; rows taken {r['nk2_rows_taken']} of {r['nk2_rows_wanted']} wanted", flush=True)
+			print(f"campaign nk2 stream: {r['nk2_games_in']} games in ({r['nk2_games_per_minute']:.1f} a minute), {r['nk2_dropped']} dropped by the history check, {r['nk2_held_out']} to the held-out ({'fixed' if r['nk2_heldout_ready'] else str(r['nk2_heldout_games_pending']) + ' of ' + str(self.config.nk2_heldout_games)}); the buffer {r['nk2_buffer_before']} -> {r['nk2_buffer_after']} games (groups over the mean a game); rows taken {r['nk2_rows_taken']} of {r['nk2_rows_wanted']} wanted", flush=True)
 			for key, value in r.items():
 				self.writer.add_scalar(f"nk2_stream/{key[len('nk2_'):]}", float(value), self.version)
 		if self.device.type == "cuda":  # (the allocator's live tensors and its reserve, and what the card has left)
@@ -1709,12 +1709,13 @@ class CampaignLearner:
 		if groups:
 			self.nk2_stream.put(item["key"], groups)
 		keep = int(getattr(self.config, "nk2_keep_games", 0))
-		if keep and self.nk2_stream.games_seen <= keep:  # (config.nk2_keep_games: the first games' slim pickles, a ridge's rows)
+		if keep and groups and self.nk2_stream.games_seen <= keep:  # (config.nk2_keep_games: the first games' groups as labelled, a ridge's rows)
 			try:
 				folder = self.out / "nk2_kept"
 				folder.mkdir(parents=True, exist_ok=True)
-				with open(folder / f"slim_{item['key']}.pkl", "wb") as f:
-					pickle.dump(item["game"], f, protocol=pickle.HIGHEST_PROTOCOL)
+				with open(folder / f"groups_{item['key']}.pkl", "wb") as f:  # (one pickle a group, critic_store's old block format)
+					for group in groups:
+						pickle.dump(group, f, protocol=pickle.HIGHEST_PROTOCOL)
 			except Exception as error:  # noqa: BLE001 (a reading's rows: never the run's end)
 				print(f"campaign: an NK2 game not kept ({type(error).__name__}: {str(error)[:120]})", flush=True)
 
@@ -1783,11 +1784,16 @@ class CampaignLearner:
 		return True
 
 	def nk2_room(self):
-		"""Whether an NK2 game may be handed in now: the buffer under config.nk2_buffer_cap_games, or the held-out filling."""
+		"""Whether an NK2 game may be handed in now: the held-out filling, the buffer (in games: its groups over the mean
+		groups a game, the floor's unit) under config.nk2_buffer_cap_games, or campaign.stage "critic" waiting for a whole
+		take (never parked while the learner waits: the cap alone held the smoke of 2026-11-19 with too few rows above the
+		floor for a take, and nothing moved)."""
 		stream = getattr(self, "nk2_stream", None)
 		if stream is None:
 			return False
-		return stream.heldout is None or stream.buffer_games() < int(getattr(self.config, "nk2_buffer_cap_games", 300))
+		if stream.heldout is None or stream.buffer_size() < float(getattr(self.config, "nk2_buffer_cap_games", 300)):
+			return True
+		return getattr(self.config, "stage", "joint") == "critic" and not CampaignLearner.critic_ready(self)
 
 	def _save(self, path):
 		from battle_model.train import save_atomically  # (whole or not at all: the run resumes from it)

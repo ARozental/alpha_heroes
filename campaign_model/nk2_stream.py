@@ -133,15 +133,26 @@ class NK2Stream:
 			return int(max(0, room) * self.buffer_rows / len(self.buffer))
 
 	def buffer_games(self):
+		"""Distinct games with a group still in the buffer (a game partly taken counts whole)."""
 		with self.lock:
 			return len(self.in_buffer)
+
+	def buffer_size(self):
+		"""The buffer in games: its groups over the mean groups a game (the floor's and the cap's unit: a game partly taken
+		counts as the part left, so the cap can never hold the buffer where the floor leaves no whole take)."""
+		with self.lock:
+			return self._size()
+
+	def _size(self):
+		per_game = float(np.mean(self.group_counts)) if self.group_counts else 0.0
+		return len(self.buffer) / per_game if per_game > 0 else 0.0
 
 	def take(self, rows, keep_floor=True):
 		"""Whole groups drawn uniformly from the buffer until `rows` trained rows (a group's own drawn rows), each removed
 		as it is taken: a group is served once and never again. keep_floor: at most what leaves floor_games' groups in
 		the buffer (a starved buffer gives a short take, never a repeat)."""
 		with self.lock:
-			before = len(self.in_buffer)
+			before = round(self._size(), 1)
 			per_game = float(np.mean(self.group_counts)) if self.group_counts else 0.0
 			room = len(self.buffer) - (int(round(self.floor_games * per_game)) if keep_floor else 0)
 			chosen, taken, keep = [], 0, np.ones(len(self.buffer), dtype=bool)
@@ -158,7 +169,7 @@ class NK2Stream:
 				if self.in_buffer[g["game"]] <= 0:
 					del self.in_buffer[g["game"]]
 			self.buffer = [g for g, k in zip(self.buffer, keep) if k]
-			self.last.update(buffer_games_before=before, buffer_games_after=len(self.in_buffer), rows_taken=taken, rows_wanted=int(rows), groups_taken=len(chosen))
+			self.last.update(buffer_games_before=before, buffer_games_after=round(self._size(), 1), rows_taken=taken, rows_wanted=int(rows), groups_taken=len(chosen))
 			return chosen
 
 	def reading(self):
@@ -170,7 +181,7 @@ class NK2Stream:
 			out = {
 				"nk2_games_in": self.counts["games_in"], "nk2_dropped": self.counts["dropped"], "nk2_held_out": self.counts["held_out"],
 				"nk2_games_per_minute": (self.counts["games_in"] + self.counts["held_out"] + self.counts["dropped"]) / minutes,
-				"nk2_buffer_before": self.last.get("buffer_games_before", len(self.in_buffer)), "nk2_buffer_after": self.last.get("buffer_games_after", len(self.in_buffer)),
+				"nk2_buffer_before": self.last.get("buffer_games_before", round(self._size(), 1)), "nk2_buffer_after": self.last.get("buffer_games_after", round(self._size(), 1)),
 				"nk2_rows_taken": self.last.get("rows_taken", 0), "nk2_rows_wanted": self.last.get("rows_wanted", 0),
 				"nk2_heldout_ready": self.heldout is not None, "nk2_heldout_games_pending": len(self.pending),
 			}

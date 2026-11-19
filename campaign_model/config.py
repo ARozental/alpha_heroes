@@ -356,7 +356,7 @@ class CampaignConfig:
 	nk2_heldout_games: int = 150
 	nk2_heldout_rows: int = 5000
 	nk2_buffer_cap_games: int = 300
-	nk2_keep_games: int = 0  # the first this many stream games' slim pickles kept in run_dir/campaign/nk2_kept (a ridge's rows)
+	nk2_keep_games: int = 0  # the first this many stream games' groups, as labelled, kept in run_dir/campaign/nk2_kept (a ridge's rows)
 	# The run's stage (e5 for the user, 2026-11-19): "critic", the critic alone on the NK2 stream (no own games, no policy
 	# step, no link; an update when the stream holds a take above its floor); "joint", today's update
 	stage: str = "joint"

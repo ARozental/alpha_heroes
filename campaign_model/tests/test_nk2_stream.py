@@ -241,3 +241,27 @@ def test_a_critic_only_update_trains_the_critic_alone_on_stream_rows_taken_once(
 	assert len(rows) == 3 and header[:3] == ["version", "time", "seconds"]
 	last = dict(zip(header, rows[-1].split(",")))
 	assert last["version"] == "2" and float(last["critic_rows_pool"]) >= 8 and np.isfinite(float(last["critic_loss_pool_heldout"]))
+
+
+def test_the_stream_never_parks_while_a_critic_update_waits_and_a_partly_taken_game_counts_as_its_part():
+	"""(the smoke of 2026-11-19: at the cap in whole games the rows above the floor were less than a take; the pull parked,
+	the learner waited, nothing moved) the buffer in games is its groups over the mean groups a game; in stage "critic" the
+	pull is never parked while the learner waits for a whole take."""
+	from types import SimpleNamespace
+
+	from campaign_model.config import CampaignConfig
+	from campaign_model.learner import CampaignLearner
+
+	cfg = CampaignConfig(stage="critic", critic_net=True, nk2_stream=True, nk2_rows=40, nk2_floor_games=2, nk2_buffer_cap_games=3, nk2_heldout_games=0)
+	stream = NK2Stream(heldout_games=0, floor_games=2, seed=3)
+	learner = SimpleNamespace(config=cfg, nk2_stream=stream)
+	for i in range(3):
+		stream.put(f"g{i}", groups_of(f"g{i}", 10))
+	assert stream.buffer_size() == 3.0
+	assert not CampaignLearner.critic_ready(learner) and CampaignLearner.nk2_room(learner)  # (30 rows above the floor, a take 40: not parked)
+	stream.put("g3", groups_of("g3", 10))
+	assert CampaignLearner.critic_ready(learner) and not CampaignLearner.nk2_room(learner)  # (a take ready, over the cap: parked)
+	taken = stream.take(30)
+	assert len(taken) == 10 and stream.buffer_size() == 3.0 and stream.buffer_games() == 4  # (partly taken games: their part)
+	joint = SimpleNamespace(config=CampaignConfig(critic_net=True, nk2_stream=True, nk2_buffer_cap_games=3, nk2_heldout_games=0), nk2_stream=stream)
+	assert not CampaignLearner.nk2_room(joint)  # (the joint stage takes what is there: parked at the cap)

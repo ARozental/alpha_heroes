@@ -10,7 +10,7 @@
 # Every PC slot plays NK2 games (campaign.nk2_games, the memory gate the limit) and the Mac's worker slots too
 # (campaign.nk2_remote: its loader workers for them). The update: campaign.nk2_rows=12000 trained rows (one a player-day,
 # ~83 games), the buffer's floor 125 games, its cap 300; the held-out the first 150 games (5,000 rows), saved once to
-# campaign/nk2_heldout.pkl; the first 300 games' slim pickles kept in campaign/nk2_kept (ASK 4's ridge on NK2 rows).
+# campaign/nk2_heldout.pkl; the first 300 games' labelled groups kept in campaign/nk2_kept (ASK 4's ridge on NK2 rows).
 cd "$HOME/projects/alpha_heroes"
 export MALLOC_ARENA_MAX=2
 export ALPHA_EMPIRE_ALPHA=0.5  # (empire.py's u, as joint9: read at import in every process this script starts)
