@@ -204,6 +204,18 @@ def value_shared_now(config, version):
 	return max(shared, 1.25 ** -(version - start + 1))
 
 
+def host_available_gb():
+	"""The host's available memory in GB (/proc/meminfo's MemAvailable; nan elsewhere)."""
+	try:
+		with open("/proc/meminfo") as f:
+			for line in f:
+				if line.startswith("MemAvailable:"):
+					return int(line.split()[1]) / 2**20
+	except OSError:
+		pass
+	return float("nan")
+
+
 def store_empire_matches(meta, empire):
 	"""The critic store's labels (meta.json's empire, critic_store.py) were built at this empire."""
 	import dataclasses
@@ -1143,6 +1155,7 @@ class CampaignLearner:
 				if key in metrics and float(metrics[key]) == float(metrics[key]):
 					self.writer.add_scalar(f"critic/{name}", float(metrics[key]), self.version)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: the critic's and the link's readings)
+			metrics["host_available_gb"] = host_available_gb()
 			keys = CRITIC_LINE
 			print("campaign critic: " + "  ".join(f"{k} {float(metrics[k]):.4g}" for k in keys if k in metrics), flush=True)
 			if "critic_pass_pool" in metrics or "critic_pass_own" in metrics:  # (each minibatch's loss in order, e5's question of 2026-11-18)
@@ -2011,7 +2024,8 @@ CRITIC_LINE = (  # (the log's "campaign critic:" line; _raw: the cross-entropy b
 	"critic_loss_pool_first", "critic_loss_pool_last", "critic_loss_pool_mean", "critic_loss_raw_pool_mean", "critic_loss_pool_heldout",
 	"critic_loss_visible_own_mean", "critic_loss_visible_pool_mean", "critic_loss_visible_pool_heldout",
 	"critic_rows_own", "critic_rows_pool", "critic_rows_pool_heldout", "critic_steps_own", "critic_steps_pool", "critic_oom_retries",
-	"card_free_gb", "link_loss", "policy", "last_kl", "kl_target",
+	"critic_grad_own", "critic_grad_pool", "critic_clipped_own", "critic_clipped_pool", "card_free_gb", "host_available_gb",
+	"link_loss", "policy", "last_kl", "kl_target",
 )
 CRITIC_HELDOUT_ROWS = 1024  # the held-out tenth of the NK2 pool's rows read an update (no gradient): critic_unexplained_pool_heldout
 CRITIC_DAY_START_BATCH = 256  # (was 64: ~80 eager trunk calls an update under the model lock; 512 would ask the 6.5 GiB block that failed joint9 v13: 256 as the prepass, ~3.3 GiB)

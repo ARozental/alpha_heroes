@@ -1284,6 +1284,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		stats["critic_rows_pool"] = int(len(trained))
 	cm.train()
 	losses = {name: [] for name in ("own", "pool", "visible_own", "visible_pool", "raw_own", "raw_pool")}
+	grads = {"own": [], "pool": []}  # (each step's gradient norm before the clip, by source: e5's own-rows weight question)
 	oom = crit.get("oom") if isinstance(crit.get("oom"), dict) else {"retries": 0}
 
 	def step_rows(name, idx, x):
@@ -1312,7 +1313,8 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 				loss = loss + free_loss
 			opt.zero_grad(set_to_none=True)
 			loss.backward()
-			torch.nn.utils.clip_grad_norm_(cm.parameters(), max(float(config.grad_clip), 1e-6))
+			norm = torch.nn.utils.clip_grad_norm_(cm.parameters(), max(float(config.grad_clip), 1e-6))  # (its return: the norm before the clip)
+			grads[name].append(float(norm))
 			opt.step()
 			if not hasattr(cm, "free"):
 				losses[name].append(float(loss.detach()))
@@ -1342,6 +1344,10 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		if hasattr(it, "close"):
 			it.close()
 	stats["critic_oom_retries"] = int(oom.get("retries", 0))
+	for name, values in grads.items():
+		if values:
+			stats[f"critic_grad_{name}"] = float(np.mean(values))
+			stats[f"critic_clipped_{name}"] = float(np.mean([v > float(config.grad_clip) for v in values]))
 	for name, values in losses.items():
 		if values:
 			q = max(1, len(values) // 4)

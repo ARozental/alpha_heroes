@@ -500,3 +500,15 @@ def test_a_thin_card_reads_the_held_out_tenth_in_smaller_calls_and_skips_the_aft
 	crit = {"module": critic, "optimizer": critic_optimizer(critic, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None, "pool_heldout": pool}
 	metrics, _ = ppo_update(policy, torch.optim.Adam(policy.parameters(), lr=1e-3), decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, k).astype(np.float32), critic=crit)
 	assert metrics["card_free_gb"] == 1.0 and chunks == [128] and "critic_unexplained_pool_heldout_after" not in metrics
+
+
+def test_the_critics_gradient_norms_by_source_are_on_its_line():
+	"""(e5, 2026-11-18: the pool's targets are 4x wider than ours) critic_grad_own / _pool: the mean pre-clip norm of
+	each source's steps, critic_clipped_*: the share clipped."""
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=33)
+	k = len(decisions)
+	pool = {"decisions": decisions, "decode": decode, **{kk: v.copy() for kk, v in none.items()}, "targets": targets, "growth": np.full((k, c.N_VALUE_OFFSETS), np.nan, np.float32), "end": np.full(k, 0.3, np.float32)}
+	crit = {"module": critic, "optimizer": critic_optimizer(critic, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": pool}
+	metrics, _ = ppo_update(policy, torch.optim.Adam(policy.parameters(), lr=1e-3), decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, k).astype(np.float32), critic=crit)
+	for name in ("own", "pool"):
+		assert metrics[f"critic_grad_{name}"] >= 0 and 0 <= metrics[f"critic_clipped_{name}"] <= 1
