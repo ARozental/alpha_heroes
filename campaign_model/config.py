@@ -359,7 +359,8 @@ class CampaignConfig:
 	nk2_keep_games: int = 0  # the first this many stream games' groups, as labelled, kept in run_dir/campaign/nk2_kept (a ridge's rows)
 	# The run's stage (e5 for the user, 2026-11-19): "critic", the critic alone on the NK2 stream (no own games, no policy
 	# step, no link; an update when the stream holds a take above its floor); "policy", the policy alone on our games, the
-	# critic frozen; "joint", today's update
+	# critic frozen; "critic_own", the critic alone on our policy's games (the policy plays, frozen: no policy step);
+	# "joint", today's update
 	stage: str = "joint"
 	# The credit of four points (e5 for the user, 2026-11-19: "we want to at the very least ensure an average effect for
 	# each 2/5/7/end day points"): each horizon's credit (the share's real change less its baseline, mixed with the log
@@ -377,6 +378,10 @@ class CampaignConfig:
 	# Stage B (campaign.stage "policy"): the critic frozen (no step: its baselines and the link's targets only); at the
 	# stage's start, before its first game, the policy's shared layers set to the critic's and link_map at the identity
 	policy_body_from_critic: bool = False
+	# Stage D (the user, 2026-11-19: "kill the optimizer and train both togather"): a mark; at a start whose checkpoint has
+	# another (or none), both networks' Adam moments fresh and the KL control's lr_scale back to 1, the mark saved so a
+	# restart does not reset again. "" never
+	reset_optimizers: str = ""
 	link_before_again: bool = False  # (model_v2.link_before_again: the link reads the state the critic's trunk reads)
 	# Our rows' weight in the critic's loss balanced toward parity per step with the NK2 store's (e5, 2026-11-18: their
 	# pre-clip gradient norms 0.05-0.08 against 1.2-1.3, our rows ~1.3% of the critic's movement): learner.balance_critic_own

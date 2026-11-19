@@ -811,3 +811,45 @@ def test_the_fixed_weight_losses_are_the_start_weights_ruler_whatever_head_scale
 	assert whole == pytest.approx((4.5 * six + ended) / 5.5, rel=1e-5)
 	heavy = {"w:share": torch.tensor([3.0, 1.0, 1.0]), "w:growth": torch.tensor([2.0, 0.5, 0.2]), "w:end": torch.tensor([0.3])}
 	assert float(critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, heavy, 0.5)) != pytest.approx(whole, rel=1e-3)
+
+
+def test_stage_c_the_critic_learns_our_games_and_the_policy_takes_no_step():
+	"""(the user, 2026-11-19: "train the critic only on our policy") campaign.stage "critic_own": ppo_update with the
+	policy's passes at 0 and the critic not frozen: the critic moves on our rows, no policy weight does."""
+	from dataclasses import replace
+
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=23)
+	p0, c0 = copy.deepcopy(policy), copy.deepcopy(critic)
+	torch.manual_seed(9)
+	np.random.seed(9)
+	optimizer = torch.optim.Adam(policy.parameters(), lr=1e-3)
+	crit = {"module": critic, "optimizer": critic_optimizer(critic, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None}
+	metrics, _ = ppo_update(policy, optimizer, decisions, targets, None, replace(cfg, passes=0), decode=decode, advantages=np.linspace(-1, 1, len(decisions)).astype(np.float32), critic=crit)
+	assert metrics["steps"] == 0 and np.isfinite(metrics["critic_loss_own_first"])
+	assert all(torch.equal(a, b) for (_, a), (_, b) in zip(policy.named_parameters(), p0.named_parameters()))
+	assert any(not torch.equal(a, b) for (_, a), (_, b) in zip(critic.named_parameters(), c0.named_parameters()))
+
+
+def test_stage_d_reset_makes_both_optimizers_fresh_and_lr_scale_1_once_a_mark():
+	"""(the user, 2026-11-19: "kill the optimizer") learner.reset_optimizers: Adam's state empty for both networks, the
+	KL control's lr_scale 1, the mark kept (the learner's start compares it: a restart under the same mark keeps them)."""
+	from types import SimpleNamespace
+
+	from campaign_model.learner import reset_optimizers
+	from campaign_model.train import make_optimizer
+
+	cfg = CampaignConfig(**SMALL, critic_net=True)
+	torch.manual_seed(5)
+	policy = build_model(model_kwargs(cfg))
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	learner = SimpleNamespace(config=cfg, model=policy, critic=critic, optimizer=make_optimizer(policy, cfg), critic_optimizer=critic_optimizer(critic, cfg), lr_scale=0.3, optimizers_reset="")
+	for opt, net in ((learner.optimizer, policy), (learner.critic_optimizer, critic)):  # (a step each: moments to throw away)
+		for p in net.parameters():
+			p.grad = torch.ones_like(p)
+		opt.step()
+	assert learner.optimizer.state and learner.critic_optimizer.state
+	old = (learner.optimizer, learner.critic_optimizer)
+	reset_optimizers(learner, "stageD")
+	assert not learner.optimizer.state and not learner.critic_optimizer.state and learner.lr_scale == 1.0 and learner.optimizers_reset == "stageD"
+	assert learner.optimizer is not old[0] and learner.critic_optimizer is not old[1]
+	assert [g["lr"] for g in learner.optimizer.param_groups] == [g["lr"] for g in make_optimizer(policy, cfg).param_groups]
