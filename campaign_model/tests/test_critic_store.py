@@ -180,6 +180,36 @@ def test_incoming_games_become_a_fresh_block_and_retire_the_oldest_never_the_hel
 	assert {g["game"] for g in fresh} == {f"slim_new{i}" for i in range(12)}
 
 
+def test_the_intake_keeps_the_store_at_its_builds_game_days_whatever_the_blocks_sizes(tmp_path):
+	"""(b1, 2026-11-19) The intake retired whole blocks until it had freed what came in, so the store only shrank (joint9:
+	42,166 game-days to ~4,500 in 2 blocks by v70). 30 intakes of uneven size (e5's test) now leave it at its build's
+	size or above it by less than one block, every time, the sizes file matching the blocks."""
+	import json
+	import pickle
+
+	from campaign_model.critic_store import SIZES_FILE, ingest_incoming
+
+	store, incoming = tmp_path / "store", tmp_path / "incoming"
+	size = build_store([(f"g{i}", small_game(days=3)) for i in range(30)], store, CHANGE, blocks=3, seed=9)
+	(store / "meta.json").write_text(json.dumps({"train": size}))
+	target = size["game_days"]
+	incoming.mkdir()
+	rng, k = np.random.default_rng(5), 0
+	for _ in range(30):
+		for _ in range(int(rng.integers(1, 31))):  # (3 to 90 game-days an intake, against the built blocks' ~30)
+			with open(incoming / f"slim_n{k}.pkl", "wb") as f:
+				pickle.dump(small_game(days=3), f)
+			k += 1
+		done = ingest_incoming(incoming, store, CHANGE, rng=np.random.default_rng(k), fresh_heldout=False)
+		blocks = sorted(store.glob("block_*.pkl"))
+		counted = {b.name: len(read_block(b)) for b in blocks}
+		total = sum(counted.values())
+		assert done["store_game_days"] == total and done["store_blocks"] == len(blocks)
+		assert total >= target  # (never ratcheted under the build's size)
+		assert total - counted[blocks[0].name] < target or len(blocks) <= 2  # (within one block of it: no old block kept it could spare)
+		assert json.loads((store / SIZES_FILE).read_text()) == counted
+
+
 def test_the_own_replay_keeps_the_newest_updates_and_the_store_reads_new_blocks(tmp_path):
 	from campaign_model.critic_store import add_own_block
 

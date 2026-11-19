@@ -369,6 +369,7 @@ def feed_critic_store(learner):
 	if done.get("games"):
 		learner._store_fed = now
 		print(f"campaign critic store: {done['games']} NK2 games in, {done['game_days']} game-days as block {done['block']}; retired {done['retired']}"
+			+ (f"; the store {done['store_game_days']} game-days in {done['store_blocks']} blocks" if "store_game_days" in done else "")
 			+ (f"; {done['heldout_fresh_set_aside']} set aside for the fresh held-out" if done.get("heldout_fresh_set_aside") else ""), flush=True)
 	if done.get("heldout_fresh_written"):  # (the fresh held-out complete: read from the next update on, fixed)
 		try:

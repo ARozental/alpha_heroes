@@ -315,18 +315,59 @@ def ingest_incoming(incoming, store, config, empire=EmpireConfig(), labels=None,
 			path.unlink(missing_ok=True)
 		return {"games": 0}
 	blocks = sorted(store.glob("block_*.pkl"))
+	sizes = block_sizes(store, blocks)
+	before = sum(sizes[b.name] for b in blocks)
+	target = store_target(store, before)
 	number = max([int(b.stem.split("_")[1]) for b in blocks] + [-1]) + 1
-	write_block(store / f"block_{number:05d}.pkl", [groups[i] for i in rng.permutation(len(groups))])
-	retired, freed = [], 0
-	for old in blocks:  # (the oldest first, by number: as many game-days out as came in)
-		if freed >= len(groups) or len(blocks) - len(retired) <= 1:
+	name = f"block_{number:05d}.pkl"
+	write_block(store / name, [groups[i] for i in rng.permutation(len(groups))])
+	sizes[name] = len(groups)
+	total = before + len(groups)
+	retired = []
+	# The oldest first, by number, only while the store keeps at least its target's game-days without it (b1, 2026-11-19:
+	# "as many game-days out as came in" retired WHOLE blocks until it had freed the new block's game-days, so each intake
+	# took out at least what it brought and the store could only shrink: joint9's went from 42,166 game-days in 32
+	# blocks to 2 blocks of ~4,500 by v70, the NK2 pool the newest ~85 games), and never the last old block
+	for old in blocks:
+		if len(blocks) - len(retired) <= 1 or total - sizes[old.name] < target:
 			break
-		freed += len(read_block(old))
+		total -= sizes.pop(old.name)
 		old.unlink(missing_ok=True)
 		retired.append(old.name)
+	write_sizes(store, sizes)
 	for path in files:
 		path.unlink(missing_ok=True)
-	return {"games": len(files), "game_days": len(groups), "block": number, "retired": retired, "heldout_fresh_set_aside": aside["set_aside"], "heldout_fresh_written": aside["written"]}
+	return {"games": len(files), "game_days": len(groups), "block": number, "retired": retired, "store_game_days": total, "store_blocks": len(blocks) + 1 - len(retired), "heldout_fresh_set_aside": aside["set_aside"], "heldout_fresh_written": aside["written"]}
+
+
+SIZES_FILE = "block_sizes.json"  # (each training block's game-days: the intake's retirement reads them, not the blocks)
+
+
+def block_sizes(store, blocks):
+	"""{block file name: its game-days} for `blocks`, from the store's SIZES_FILE; a block it does not list read once and
+	counted (a store built before the file, or by build_store)."""
+	path = Path(store) / SIZES_FILE
+	try:
+		known = json.loads(path.read_text()) if path.exists() else {}
+	except ValueError:  # (a file cut mid-write: counted again)
+		known = {}
+	return {b.name: int(known[b.name]) if b.name in known else len(read_block(b)) for b in blocks}
+
+
+def write_sizes(store, sizes):
+	"""SIZES_FILE written whole, then renamed into place."""
+	path = Path(store) / SIZES_FILE
+	part = path.with_suffix(".part")
+	part.write_text(json.dumps(sizes, indent=0, sort_keys=True))
+	part.rename(path)
+
+
+def store_target(store, before):
+	"""The game-days the intake keeps the store at: its build's (meta.json's train.game_days), else what it holds now."""
+	try:
+		return int(json.loads((Path(store) / "meta.json").read_text())["train"]["game_days"])
+	except (OSError, ValueError, KeyError, TypeError):
+		return before
 
 
 def add_own_block(folder, games, version, config, empire=EmpireConfig(), labels=None, rng=None, keep_updates=10):

@@ -17,6 +17,10 @@ WHITELIST = {
 		"unexplained_pool_heldout_fresh", "unexplained_visible_pool_heldout_fresh",
 	)},
 	**{f"critic/{name}": f"critic_info/{name}" for name in ("rows_own", "rows_pool", "own_weight")},
+	# (e5, 2026-11-19: unexplained_own reads the V7 forecasts' calibration, 1.5x too wide, and hides their ranking, corr
+	# +0.24 on our rows against +0.21 for position and momentum alone: train.value_fit's correlation, the critic's V7 on
+	# our rows off the share prior; a fit reading, so critic_fit/, not the losses' critic/)
+	"campaign/value_corr": "critic_fit/corr_own",
 	# policy/
 	"campaign/policy_loss": "policy/policy_loss", "campaign/last_kl": "policy/kl", "campaign/entropy": "policy/entropy",
 	"campaign/clip_fraction": "policy/clip_fraction", "campaign/link_share_mean": "policy/link_share", "campaign/grad_norm": "policy/grad_norm", "campaign/learning_rate": "policy/learning_rate",
