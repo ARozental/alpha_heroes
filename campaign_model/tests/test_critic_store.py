@@ -269,3 +269,19 @@ def test_a_fresh_block_of_few_games_is_mixed_with_the_others_in_every_take(tmp_p
 	while store.passes == 0:
 		taken += [(g["game"], g["day"]) for g in store.take(30)]
 	assert len(set(taken)) == len(taken)  # (a pass: no game-day twice)
+
+
+def test_the_replay_rings_length_is_a_setting(monkeypatch, tmp_path):
+	"""(e5, 2026-11-18: if too few own games fitted harder cause the spikes, the ring grows to ~40 updates) config.
+	critic_replay_updates reaches add_own_block's keep_updates; 10 by default."""
+	from types import SimpleNamespace
+
+	import campaign_model.critic_store as store
+	from campaign_model.config import CampaignConfig
+	from campaign_model.learner import feed_critic_replay
+
+	seen = []
+	monkeypatch.setattr(store, "add_own_block", lambda *a, keep_updates, **k: seen.append(keep_updates) or {"games": 1, "game_days": 1, "blocks": 1})
+	for config, want in ((CampaignConfig(critic_replay=str(tmp_path)), 10), (CampaignConfig(critic_replay=str(tmp_path), critic_replay_updates=40), 40)):
+		feed_critic_replay(SimpleNamespace(config=config, critic=object(), version=7, empire=None), [object()])
+		assert seen[-1] == want

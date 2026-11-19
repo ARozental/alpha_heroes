@@ -316,20 +316,20 @@ def host_available_gb():
 	return float("nan")
 
 
-REPLAY_UPDATES = 10  # the own replay's updates kept (config.critic_replay)
+REPLAY_UPDATES = 10  # the own replay's updates kept by default (config.critic_replay_updates)
 REPLAY_MIN_BLOCKS = 2  # the replay used from this many updates' blocks (before: this update's own rows, as without it)
 
 
 def feed_critic_replay(learner, played):
 	"""config.critic_replay: this update's own games as a replay block (critic_store.add_own_block: two choices a
-	player-day, real-outcome labels), the newest REPLAY_UPDATES kept. Never the run's end."""
+	player-day, real-outcome labels), the newest config.critic_replay_updates kept. Never the run's end."""
 	folder = getattr(learner.config, "critic_replay", "") if getattr(learner, "critic", None) is not None else ""
 	if not folder or not played:
 		return None
 	try:
 		from .critic_store import add_own_block
 
-		done = add_own_block(folder, [(f"v{learner.version}g{i}", game) for i, game in enumerate(played)], learner.version, learner.config, learner.empire, getattr(learner, "labels", None), keep_updates=REPLAY_UPDATES)
+		done = add_own_block(folder, [(f"v{learner.version}g{i}", game) for i, game in enumerate(played)], learner.version, learner.config, learner.empire, getattr(learner, "labels", None), keep_updates=int(getattr(learner.config, "critic_replay_updates", REPLAY_UPDATES) or REPLAY_UPDATES))
 		print(f"campaign critic replay: {done['games']} games, {done['game_days']} game-days as block v{learner.version}; {done['blocks']} blocks kept", flush=True)
 		return done
 	except Exception as error:  # noqa: BLE001 (a diagnostic part: the critic trains on this update's rows without it)

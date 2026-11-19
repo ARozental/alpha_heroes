@@ -351,6 +351,7 @@ class CampaignConfig:
 	# block (the newest 10 updates kept) and the critic's own steps' rows are drawn from it by game-days; critic_incoming,
 	# a folder: NK2-vs-NK2 games arriving there (slim_*.pkl) become a fresh block of critic_store, its oldest retired
 	critic_replay: str = ""
+	critic_replay_updates: int = 10  # the own replay's updates kept (e5, 2026-11-18: ~40 if too few own games fitted harder is the spikes' cause)
 	critic_incoming: str = ""
 	# What the share heads V2, V5, V7 forecast (the model's "value" output; V_end is our share at the end either way):
 	#   "share"   our share of all empires' value VALUE_OFFSETS days on (from 1 / players)
