@@ -1498,6 +1498,105 @@ def share_baseline(real_change, predicted, trust):
 	return trust * predicted + (1.0 - trust) * mean
 
 
+HORIZONS = (2, 5, 7)  # (the credit's day points; the fourth, the end, is labels.end_advantages' week of V_end)
+
+
+def calibrated_baseline(real, forecast):
+	"""config.credit_calibrated (e5 for the user, 2026-11-19): the baseline b = alpha + beta x forecast fitted by least
+	squares on the rows where both are known, beta clamped to [0, 1] (a shrink toward the batch's mean: a forecast that
+	anti-correlates leaves the mean alone); (b [n], alpha, beta). Its residual never has more variance than real's."""
+	known = torch.isfinite(real) & torch.isfinite(forecast)
+	if int(known.sum()) < 2:
+		mean = real[known].mean() if int(known.sum()) else torch.zeros((), device=real.device)
+		return torch.full_like(real, float(mean)), float(mean), 0.0
+	r, f = real[known], forecast[known]
+	spread = f.var(unbiased=False)
+	beta = float(((r - r.mean()) * (f - f.mean())).mean() / spread) if float(spread) > 1e-12 else 0.0
+	beta = min(1.0, max(0.0, beta))
+	alpha = float(r.mean()) - beta * float(f.mean())
+	return alpha + beta * forecast, alpha, beta
+
+
+def horizon_terms(targets, growth_real, value_k, growth_k, log_phi, share_trust, calibrated=False):
+	"""The credit's two terms at each horizon of HORIZONS, [n, K] each, nan where the label is unknown: the share's real
+	change less its baseline (trust x V_k + (1 - trust) x the batch's mean, share_baseline's; calibrated: alpha + beta x
+	V_k) and the real log growth less its baseline (G_k's forecast whole; calibrated: alpha + beta x G_k). value_k,
+	growth_k: the heads' logits [n, K]. Readings for each term and horizon (rows where known): alpha, beta, the variance
+	ratio var(term) / var(real), rho (forecast against real) and s (the forecast's spread over the real's)."""
+	device = value_k.device
+	real = torch.from_numpy(np.asarray(targets, dtype=np.float32)).to(device) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP
+	predicted = torch.sigmoid(value_k.float()) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP
+	grown = (torch.from_numpy(np.asarray(growth_real, dtype=np.float32)).to(device) - log_phi.unsqueeze(1)).clamp(-GROWTH_CAP, GROWTH_CAP)
+	forecast = torch.sigmoid(growth_k.float()) * 2 * GROWTH_CAP - GROWTH_CAP
+	share, growth, stats = torch.empty_like(real), torch.empty_like(grown), {}
+	for k, h in enumerate(HORIZONS):
+		for name, x, f, out in (("share", real[:, k], predicted[:, k], share), ("growth", grown[:, k], forecast[:, k], growth)):
+			if calibrated:
+				b, alpha, beta = calibrated_baseline(x, f)
+			elif name == "share":
+				b, beta = share_baseline(x, f, share_trust), float(share_trust)
+				known = torch.isfinite(x)
+				alpha = (1.0 - beta) * (float(x[known].mean()) if int(known.sum()) else 0.0)
+			else:
+				b, alpha, beta = f, 0.0, 1.0
+			out[:, k] = x - b
+			known = torch.isfinite(x) & torch.isfinite(f)
+			tag = f"credit_{name}{h}"
+			stats[f"{tag}_alpha"], stats[f"{tag}_beta"] = alpha, beta
+			if int(known.sum()) > 2:
+				xs, fs, rs = x[known], f[known], out[:, k][known]
+				sx, sf = float(xs.std()), float(fs.std())
+				stats[f"{tag}_var_ratio"] = float(rs.var() / xs.var().clamp(min=1e-12))
+				stats[f"{tag}_rho"] = float(((xs - xs.mean()) * (fs - fs.mean())).mean() / max(sx * sf, 1e-12))
+				stats[f"{tag}_s"] = sf / max(sx, 1e-12)
+	return share, growth, stats
+
+
+def four_point(parts, end_part, weights):
+	"""The credit of the four points (e5 for the user, 2026-11-19: "ensuring equal effects is the minimum"): each point's
+	credit standardized over the rows where it is known (z_k), then A = the sum over the row's known points of
+	weight_k x z_k over the sum of those weights (a row near the game's end keeps its shorter horizons, at its scale);
+	nan where no point is known. parts [n, 3] (2, 5, 7 days), end_part [n] or None. (A [n], components [n, 4]: each
+	point's term of A, 0 where unknown; nan rows where A is)."""
+	n, device = parts.shape[0], parts.device
+	end_t = torch.from_numpy(np.asarray(end_part, dtype=np.float32)).to(device) if end_part is not None else torch.full((n,), float("nan"), device=device)
+	columns = torch.cat([parts.float(), end_t.unsqueeze(1)], dim=1)
+	z = torch.full_like(columns, float("nan"))
+	for k in range(columns.shape[1]):
+		known = torch.isfinite(columns[:, k])
+		if int(known.sum()) > 1:
+			x = columns[:, k][known]
+			z[:, k][known] = (x - x.mean()) / (x.std() + 1e-8)
+	w = torch.tensor([float(v) for v in weights], dtype=torch.float32, device=device)
+	valid = torch.isfinite(z)
+	total = (w * valid.float()).sum(dim=1)
+	components = torch.where(valid, w * z.nan_to_num(0.0), torch.zeros_like(z)) / total.clamp(min=1e-12).unsqueeze(1)
+	advantage = torch.where(total > 0, components.sum(dim=1), torch.full((n,), float("nan"), device=device))
+	components = torch.where((total > 0).unsqueeze(1), components, torch.full_like(components, float("nan")))
+	return advantage, components
+
+
+def horizon_gradient_shares(model, out, batch, final, clip):
+	"""Each credit point's share of the policy term's gradient norm on one micro-batch (e5, 2026-11-19: "equal effect" is
+	judged on it): the surrogate with the advantage replaced by the point's term of it (final [m, 4], horizon_final's:
+	the four sum to the advantage), its gradient's norm over the model's trainable weights; shares of the four norms'
+	sum, under credit_grad_share_<2|5|7|end>."""
+	keep = batch["keep"]
+	logp, _ = chosen_logp(out, {k: batch[k] for k in ("kind", "action", "index", "cell")})
+	logp = torch.where(keep > 0, logp, batch["old_logp"])
+	ratio = (logp - batch["old_logp"]).exp()
+	credit = keep * batch["credited"]
+	params = [p for p in model.parameters() if p.requires_grad]
+	norms = []
+	for k in range(final.shape[1]):
+		a = final[:, k].nan_to_num(0.0).to(ratio.dtype)
+		term = -(torch.minimum(ratio * a, ratio.clamp(1 - clip, 1 + clip) * a) * credit).sum() / batch["count_credit"]
+		grads = torch.autograd.grad(term, params, retain_graph=k < final.shape[1] - 1, allow_unused=True)
+		norms.append(float(torch.sqrt(sum(g.float().pow(2).sum() for g in grads if g is not None))))
+	total = sum(norms) or 1e-12
+	return {f"credit_grad_share_{name}": norm / total for name, norm in zip(("2", "5", "7", "end"), norms)}
+
+
 STEP_CLASS_PRIOR = 50.0  # rows at 0 added to each class's mean rest (step_credit): a class of few rows is barely corrected
 
 
@@ -1858,6 +1957,7 @@ def ppo_update(
 	anchor, end_now, prior = torch.empty(n, device=device), torch.empty(n, device=device), torch.empty(n, device=device)
 	growth_now, log_phi = torch.zeros(n, device=device), torch.zeros(n, device=device)  # (G7's logit, our log value: the attributed credit's)
 	segments = getattr(config, "credit_segments", False) and config.credit == "schedule" and growth is not None
+	horizons_by_policy = getattr(config, "credit_horizons", False) and config.credit == "schedule" and growth is not None and critic is None  # (the four points at the policy's own V_k, G_k)
 	# The separate critic (config.critic_net; critic.py): its trunk on every row in the prepass (no gradient), its head
 	# over them after it (the credit's per-row baselines V7, G7, V_end), its link state on its training rows (the policy's
 	# link loss), then its own steps on those rows and the pool's (train_critic)
@@ -1870,7 +1970,7 @@ def ppo_update(
 		c_players_all = torch.zeros(n, device=device)  # (each row's g_players: the free head's share prior)
 		c_pending = []  # (the prepass's chunks waiting for the critic's trunk: critic_states)
 		c_oom = {"retries": 0}  # (critic_states' and train_critic's halvings on running out of the GPU's memory)
-	if segments:  # (config.credit_segments: every offset's heads, V2 V5 V7 and G2 G5 G7)
+	if segments or horizons_by_policy:  # (config.credit_segments, credit_horizons without the critic: every offset's heads, V2 V5 V7 and G2 G5 G7)
 		value_all, growth_all = torch.zeros(n, c.N_VALUE_OFFSETS, device=device), torch.zeros(n, c.N_VALUE_OFFSETS, device=device)
 	side = torch.full((n,), 36.0, device=device)  # (each decision's map side: the schedule credit's share weight)
 	value_now = torch.zeros(n, device=device)  # (V7's logit: the schedule credit's share forecast)
@@ -1934,7 +2034,7 @@ def ppo_update(
 			if "growth_logit" in out:
 				growth_now[index] = out["growth_logit"][:, -1].float()
 				value_now[index] = out["value_logit"][:, -1].float()
-				if segments:
+				if segments or horizons_by_policy:
 					growth_all[index], value_all[index] = out["growth_logit"].float(), out["value_logit"].float()
 				log_phi[index] = out["phi"].float().clamp(min=PHI_FLOOR).log()
 			players = input_on_device(raw["wire"], "g_players") if prepare is not None else raw["g_players"]
@@ -2067,6 +2167,11 @@ def ppo_update(
 		if int(known.sum()) > 1:
 			attributed_stats = {"attributed_taken_share": float((taken[known] > 0).float().mean()), "attributed_taken_mean": float(taken[known].mean()), "attributed_own_std": float(own[known].std()), "attributed_taken_std": float(taken[known].std())}
 	schedule_stats, schedule_stats_segments, segment_rows = {}, {}, None
+	# config.credit_horizons (e5 for the user, 2026-11-19: "ensuring equal effects is the minimum"): the credit of the four
+	# points 2, 5, 7 days and the end, each standardized, at config.credit_horizon_weights (four_point)
+	horizons = getattr(config, "credit_horizons", False) and config.credit == "schedule" and growth_real is not None
+	horizon_parts = horizon_components = horizon_final = None
+	horizon_stats = {}
 	if config.credit == "schedule" and growth_real is not None:  # (config.credit: the share's weight grows by the day)
 		real7 = torch.from_numpy(np.asarray(growth_real, dtype=np.float32)[:, -1]).to(device)
 		grow = (real7 - log_phi).clamp(-GROWTH_CAP, GROWTH_CAP) - (torch.sigmoid(growth_now) * 2 * GROWTH_CAP - GROWTH_CAP)
@@ -2097,6 +2202,10 @@ def ppo_update(
 		# 	change = step_credit(change, share_forecast, step, day, share_step_trust, classes, price, config.outcome_share_min)
 		w = share_weight(day, side, config)
 		advantage = w * change + (1 - w) * grow  # (nan where a label is unknown: no credit)
+		if horizons:  # (each horizon's terms at the critic's own V_k and G_k; the 7-day point as the line above when uncalibrated)
+			h_value, h_growth = (c_out["value_logit"].float(), c_out["growth_logit"].float()) if crit is not None else (value_all, growth_all)
+			h_share, h_grow, horizon_stats = horizon_terms(targets, growth_real, h_value, h_growth, log_phi, share_trust, calibrated=getattr(config, "credit_calibrated", False))
+			horizon_parts = w.unsqueeze(1) * h_share + (1 - w.unsqueeze(1)) * h_grow  # [n, 3]
 		if segments:  # (config.credit_segments: the 7-day credit by segments, the long ones at the learner's measured k)
 			full = advantage
 			pieces = segment_surprises(targets, growth_real, value_all, growth_all, log_phi, share_trust, w, device)  # [n, 3]
@@ -2117,15 +2226,17 @@ def ppo_update(
 			if int(known.sum()) > 1:
 				schedule_stats.update(schedule_action_price_mean=float(charged[known].mean()), schedule_action_price_std=float(charged[known].std()), schedule_action_price_share=float(charged[known].mean() / advantage[known].std().clamp(min=1e-12)))  # (the mean charge over the 7-day credit's spread)
 			advantage = advantage - charged
+			if horizon_parts is not None:  # (the price stays on the 7-day point alone)
+				horizon_parts = torch.cat([horizon_parts[:, :2], (horizon_parts[:, 2] - charged).unsqueeze(1)], dim=1)
 	type_parts = None  # (config.type_evidence: the 7-day credit as it enters the blend, the end credit, each standardized, the learner's reading)
 	if getattr(config, "type_evidence", False):
 		try:
 			type_parts = [standardized(advantage.detach().cpu().numpy().astype(np.float32)), np.full(len(decisions), np.nan, np.float32)]
 		except Exception as error:  # (a reading: never the update's end)
 			print(f"campaign: FAILURE: the type evidence's credit parts ({type(error).__name__}: {str(error)[:200]})", flush=True)
-	if end is not None and end["weight"] > 0:  # the policy's credit moves toward the end's as V_end proves itself
+	if end is not None and (end["weight"] > 0 or horizon_parts is not None):  # the policy's credit moves toward the end's as V_end proves itself
 		turn = choices(decisions)["kind"] == c.DecisionKind.TURN
-		later = end_advantages(end_now.cpu().numpy(), end["step"], end["week"], end["real"], end["price"], turn, config.decision_price, end["outcome"], week_only=getattr(config, "end_week_share", -1.0) >= 1.0)
+		later = end_advantages(end_now.cpu().numpy(), end["step"], end["week"], end["real"], end["price"], turn, config.decision_price, end["outcome"], week_only=getattr(config, "end_week_share", -1.0) >= 1.0 or horizon_parts is not None)
 		end_credit_none = float(np.mean(~np.isfinite(later))) if len(later) else float("nan")  # (learner column end_credit_none)
 		if type_parts is not None:
 			try:
@@ -2137,10 +2248,21 @@ def ppo_update(
 		# in the learner, as the 7-day credit's check: the end credit is two thirds of the advantage, and no check saw it)
 		values = end_now.cpu().numpy()
 		end_step_error = np.where(end["step"] >= 0, values[np.maximum(end["step"], 0)] - end["real"], np.nan).astype(np.float32)
-		if attributed is not None or config.credit == "schedule":  # (two units, log growth and share: each standardized before they mix)
+		if horizon_parts is not None:  # (the four points, the end's the week of V_end: e5 2026-11-19)
+			advantage, horizon_components = four_point(horizon_parts, later, config.credit_horizon_weights)
+		elif attributed is not None or config.credit == "schedule":  # (two units, log growth and share: each standardized before they mix)
 			advantage = torch.from_numpy(blend_credit(standardized(advantage.cpu().numpy()), standardized(later), end["weight"])).to(device)
 		else:
 			advantage = torch.from_numpy(blend_credit(advantage.cpu().numpy(), later, end["weight"])).to(device)
+	if horizon_parts is not None and horizon_components is None:  # (no end point: the three day points)
+		advantage, horizon_components = four_point(horizon_parts, None, config.credit_horizon_weights)
+	if horizon_parts is not None:  # (each day point's raw spread and the share of rows that have it)
+		for k, name in enumerate(("2", "5", "7")):
+			column = horizon_parts[:, k]
+			known = torch.isfinite(column)
+			horizon_stats[f"credit_point_{name}_known"] = float(known.float().mean())
+			if int(known.sum()) > 1:
+				horizon_stats[f"credit_point_{name}_sd"] = float(column[known].std())
 	credited = torch.isfinite(advantage)
 	type_credit = None
 	if type_parts is not None:
@@ -2160,6 +2282,11 @@ def ppo_update(
 		hidden_t = torch.from_numpy(np.asarray(hidden, dtype=bool)).to(device)
 		kinds = [rows for rows in (credited & ~hidden_t, credited & hidden_t) if int(rows.sum()) > 1]
 		by_kind = len(kinds) == 2
+	if horizon_components is not None:  # (each point's term through the same standardization: the four sum to the advantage)
+		horizon_final = torch.zeros_like(horizon_components)
+		for rows in (kinds if by_kind else [credited] if int(credited.sum()) > 1 else []):
+			scale = advantage[rows].std() + 1e-8
+			horizon_final = torch.where(rows.unsqueeze(1), (horizon_components - horizon_components[rows].mean(dim=0)) / scale, horizon_final)
 	if by_kind:
 		standard = advantage.clone()
 		for rows in kinds:
@@ -2337,6 +2464,13 @@ def ppo_update(
 						checked = gradient_check(model, check[0] - check[3], check[3], check[4], prefix="grad_raw_", watch=WATCHED)
 					del check
 					gc.collect()
+				if horizon_final is not None and "credit_grad_share_2" not in horizon_stats:
+					try:  # (a reading on the check micro-batch, never the step's path: each point's share of the policy term's gradient)
+						horizon_stats.update(horizon_gradient_shares(model, forward(model_inputs(raw)), batch, horizon_final[sub], config.clip))
+					except Exception as error:  # noqa: BLE001
+						horizon_stats["credit_grad_share_2"] = float("nan")
+						print(f"campaign: the credit points' gradient shares failed ({type(error).__name__}: {str(error)[:160]})", flush=True)
+					gc.collect()
 				if fs_parts is not None:  # (summed on the device: a float() here waited for the GPU every micro-batch)
 					fs_scale = 1.0 if fs_rows is not None else share  # (with the minibatch's counts a micro-batch's parts are already its share of the mean)
 					foresight_sum = fs_parts * fs_scale if foresight_sum is None else foresight_sum + fs_parts * fs_scale
@@ -2419,6 +2553,7 @@ def ppo_update(
 		noise=noise,  # (loss_noise's, when measured)
 		**attributed_stats,
 		**schedule_stats,
+		**horizon_stats,
 		signal_ratio=signal_ratio(optimizer),  # (the steps' noise: the user's 2026-10-31 aim of 0.25+, with 4,096-decision steps)
 		signal_fraction=signal_fraction(optimizer),  # (the share of each group's gradient that is signal, at any beta1)
 		**trunk_moments(model, optimizer),  # (the trunk group's shared layers and its policy heads apart)
