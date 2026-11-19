@@ -715,3 +715,15 @@ def test_the_fresh_held_out_is_read_apart_from_the_pools_and_never_trained_on():
 	assert "critic_unexplained_pool_heldout_fresh" not in without
 	for (name, a), (_, b) in zip(critic.named_parameters(), c0.named_parameters()):
 		assert torch.equal(a, b), name
+
+
+def test_the_own_weights_cap_is_a_setting():
+	"""(e5, 2026-11-18) config.critic_own_cap: the balancer never above it (32 by default, as before)."""
+	from types import SimpleNamespace
+
+	from campaign_model.learner import balance_critic_own
+
+	for cap, start, want in ((32.0, 18.0, 18.0 * 1.25), (4.0, 18.0, 4.0), (4.0, 3.5, 4.0)):
+		one = SimpleNamespace(config=CampaignConfig(critic_own_balance=True, critic_own_cap=cap), critic_own_weight=start)
+		balance_critic_own(one, {"critic_grad_own": 0.1, "critic_grad_pool": 1.0})  # (own far under parity: up)
+		assert one.critic_own_weight == pytest.approx(want), (cap, start)

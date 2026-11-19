@@ -347,6 +347,7 @@ class CampaignConfig:
 	# Our rows' weight in the critic's loss balanced toward parity per step with the NK2 store's (e5, 2026-11-18: their
 	# pre-clip gradient norms 0.05-0.08 against 1.2-1.3, our rows ~1.3% of the critic's movement): learner.balance_critic_own
 	critic_own_balance: bool = False
+	critic_own_cap: float = 32.0  # its weight's most (e5, 2026-11-18: ~4 if v49-v53 say too few own games fitted harder are the spikes' cause)
 	# Games feed the store (e5 for the user, 2026-11-18): critic_replay, a folder: each update's own games become a replay
 	# block (the newest 10 updates kept) and the critic's own steps' rows are drawn from it by game-days; critic_incoming,
 	# a folder: NK2-vs-NK2 games arriving there (slim_*.pkl) become a fresh block of critic_store, its oldest retired

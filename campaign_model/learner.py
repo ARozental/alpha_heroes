@@ -257,7 +257,7 @@ def value_shared_now(config, version):
 
 
 CRITIC_OWN_STEP = 1.25  # the own rows' weight moves at most this factor an update (the loss shares' step)
-CRITIC_OWN_CAP = 32.0
+CRITIC_OWN_CAP = 32.0  # (the default of config.critic_own_cap)
 
 
 def balance_critic_own(learner, metrics):
@@ -270,7 +270,7 @@ def balance_critic_own(learner, metrics):
 	own, pool = metrics.get("critic_grad_own", float("nan")), metrics.get("critic_grad_pool", float("nan"))
 	if own == own and pool == pool and own > 0 and pool > 0:
 		target = weight * pool / own
-		weight = float(np.clip(np.clip(target, weight / CRITIC_OWN_STEP, weight * CRITIC_OWN_STEP), 1.0, CRITIC_OWN_CAP))
+		weight = float(np.clip(np.clip(target, weight / CRITIC_OWN_STEP, weight * CRITIC_OWN_STEP), 1.0, float(getattr(learner.config, "critic_own_cap", CRITIC_OWN_CAP))))
 	learner.critic_own_weight = weight
 
 
@@ -672,7 +672,7 @@ class CampaignLearner:
 				saved = torch.load(latest, map_location=device, weights_only=False)
 				if "critic" in saved:
 					self.critic, self.critic_optimizer, added = load_critic(self.critic, config, saved["critic"], saved["critic_optimizer"])
-					self.critic_own_weight = float(saved.get("critic_own_weight", 1.0))
+					self.critic_own_weight = min(float(saved.get("critic_own_weight", 1.0)), float(getattr(config, "critic_own_cap", CRITIC_OWN_CAP)))  # (a lowered cap from the first update)
 					print(f"campaign: the critic resumed ({sum(p.numel() for p in self.critic.parameters())} parameters){f'; new, from 0: {len(added)} tensors ({added[0].split(chr(46))[0]}), its own optimizer group' if added else ''}", flush=True)
 				del saved
 			self.model.link_outputs = True
