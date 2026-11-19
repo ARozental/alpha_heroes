@@ -1164,6 +1164,21 @@ def excess_head_loss(logits, targets, valid):
 	return (excess_loss(logits, targets) * valid).sum(dim=0) / valid.sum(dim=0).clamp(min=1)
 
 
+def fixed_losses(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, growth_weight):
+	"""The critic's excess losses at FIXED weights (e5, 2026-11-19: a ruler head_scale's weights never move; the start's,
+	share 1, growth growth_weight, end 1): "six", the share and growth heads' weighted mean, and "end", V_end's; no
+	auxiliary term. Without gradient. (six, end), nan where a part has no rows."""
+	with torch.no_grad():
+		six, weight = excess_head_loss(out["value_logit"], targets, share_valid).sum(), float(c.N_VALUE_OFFSETS)
+		if growth is not None:
+			now = phi.detach().clamp(min=PHI_FLOOR).log().unsqueeze(-1)
+			scaled = ((growth - now).clamp(-GROWTH_CAP, GROWTH_CAP) + GROWTH_CAP) / (2 * GROWTH_CAP)
+			six = six + growth_weight * excess_head_loss(out["growth_logit"], scaled, growth_valid).sum()
+			weight += growth_weight * c.N_VALUE_OFFSETS
+		ended = excess_head_loss(out["end_logit"].unsqueeze(-1), end.unsqueeze(-1), end_valid.unsqueeze(-1)).sum() if end is not None else torch.tensor(float("nan"))
+	return float(six) / weight, float(ended)
+
+
 def critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, head_w, growth_weight, share_now=None, raw=False):
 	"""The critic's loss on its rows: the share heads, the growth heads (our value's log growth on their 0..1 scale) and
 	V_end, each at the update's head weight (head_w, config.head_scale) where it has one, their mean. Each head's term is
@@ -1281,12 +1296,14 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		with torch.no_grad():  # (the loss on the held-out rows before the steps: 0 a perfect critic)
 			h_sl = h_t["share_logit"].float()
 			stats[f"critic_loss_pool_heldout{suffix}"] = float(critic_loss(h_out, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight))
+		stats[f"critic_fixed_six_pool_heldout{suffix}"], stats[f"critic_fixed_end_pool_heldout{suffix}"] = fixed_losses(h_out, h_phi, h_t["targets"], h_t["share_valid"], *h_args, config.growth_weight)
 		if hasattr(cm, "free"):
 			with torch.no_grad():
 				h_free = cm.free(h_hidden, h_players)
 				stats[f"critic_unexplained_visible_pool_heldout{suffix}"] = critic_unexplained(h_free, h_rows, h_t["targets"], h_t["share_valid"])
 				stats.update(head_stats(heads_name, critic_head_fit(h_free, h_rows, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w=head_w), visible=True))
 				stats[f"critic_loss_visible_pool_heldout{suffix}"] = float(critic_loss(h_free, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight, share_now=h_sl))
+				stats[f"critic_fixed_six_visible_pool_heldout{suffix}"], stats[f"critic_fixed_end_visible_pool_heldout{suffix}"] = fixed_losses(h_free, h_phi, h_t["targets"], h_t["share_valid"], *h_args, config.growth_weight)
 		stats[f"critic_rows_pool_heldout{suffix}"] = int(h_m)
 
 	if pool is not None and len(pool["decisions"]):
@@ -1312,6 +1329,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		marks("heldout")
 	cm.train()
 	losses = {name: [] for name in ("own", "pool", "visible_own", "visible_pool", "raw_own", "raw_pool")}
+	fixed = {f"{part}_{head}{name}": [] for part in ("six", "end") for head in ("", "visible_") for name in ("own", "pool")}  # (fixed_losses' a step: the stream's rows' ruler)
 	grads = {"own": [], "pool": []}  # (each step's gradient norm before the clip, by source: e5's own-rows weight question)
 	sequence = []  # ((source, its loss) of each step in order)
 	own_weight = float(crit.get("own_weight", 1.0) or 1.0)  # (learner.balance_critic_own's)
@@ -1336,10 +1354,17 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 				t, sv, g, gv, e, ev = pool_t["targets"][idx], pool_t["share_valid"][idx], pool_t["growth"][idx], pool_t["growth_valid"][idx], pool_t["end"][idx], pool_t["end_valid"][idx]
 			out_p = cm.outputs(raw.float(), sl)
 			loss = critic_loss(out_p, p, t, sv, g, gv, e, ev, head_w, config.growth_weight)
+			six, end_ = fixed_losses(out_p, p, t, sv, g, gv, e, ev, config.growth_weight)
+			fixed[f"six_{name}"].append(six)
+			fixed[f"end_{name}"].append(end_)
 			with torch.no_grad():  # (the raw cross-entropy, logged for one restart so the series join: progress.csv)
 				losses[f"raw_{name}"].append(float(critic_loss({k: v.detach() for k, v in out_p.items()}, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, raw=True)))
 			if hasattr(cm, "free"):  # (the visible head: the same rows, targets and weights, from the body's state alone)
-				free_loss = critic_loss(cm.free(h, x.get("g_players")), p, t, sv, g, gv, e, ev, head_w, config.growth_weight, share_now=sl)
+				free_out = cm.free(h, x.get("g_players"))
+				free_loss = critic_loss(free_out, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, share_now=sl)
+				six, end_ = fixed_losses(free_out, p, t, sv, g, gv, e, ev, config.growth_weight)
+				fixed[f"six_visible_{name}"].append(six)
+				fixed[f"end_visible_{name}"].append(end_)
 				losses[f"visible_{name}"].append(float(free_loss.detach()))
 				losses[name].append(float(loss.detach()))  # (critic_loss_own / _pool: the privileged head's alone, as before)
 				loss = loss + free_loss
@@ -1386,6 +1411,11 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		if values:
 			stats[f"critic_grad_{name}"] = float(np.mean(values))
 			stats[f"critic_clipped_{name}"] = float(np.mean([v > float(config.grad_clip) for v in values]))
+	for key, values in fixed.items():  # (each source's mean over the pass: critic_fixed_<six|end>_<visible_><own|pool>_mean)
+		kept = [v for v in values if v == v]
+		if kept:
+			part, rest = key.split("_", 1)
+			stats[f"critic_fixed_{part}_{rest}_mean"] = float(np.mean(kept))
 	for name, values in losses.items():
 		if values:
 			q = max(1, len(values) // 4)

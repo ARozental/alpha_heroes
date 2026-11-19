@@ -263,6 +263,7 @@ CRITIC_PROGRESS = (  # (critic_progress.csv's columns, campaign.stage "critic": 
 	"critic_rows_pool", "critic_steps_pool", "critic_loss_pool_mean", "critic_loss_visible_pool_mean", "critic_loss_pool_heldout", "critic_loss_visible_pool_heldout",
 	"critic_loss_pool_first", "critic_loss_pool_last", "critic_unexplained_pool", "critic_unexplained_pool_heldout", "critic_unexplained_visible_pool_heldout",
 	"critic_unexplained_pool_heldout_after", "critic_grad_pool", "critic_clipped_pool", "critic_oom_retries", "card_free_gb", "host_available_gb",
+	"critic_fixed_six_pool_mean", "critic_fixed_six_pool_heldout", "critic_fixed_six_visible_pool_mean", "critic_fixed_six_visible_pool_heldout", "critic_fixed_end_pool_mean", "critic_fixed_end_pool_heldout", "critic_fixed_end_visible_pool_mean", "critic_fixed_end_visible_pool_heldout",
 	"nk2_games_in", "nk2_dropped", "nk2_held_out", "nk2_games_per_minute", "nk2_buffer_before", "nk2_buffer_after", "nk2_rows_taken", "nk2_rows_wanted",
 )
 
@@ -2315,6 +2316,9 @@ CRITIC_CHARTS = (
 	# ours: the pass's mean, the held-out tenth's before the steps)
 	("loss_own", "critic_loss_own_mean"), ("loss_pool_heldout", "critic_loss_pool_heldout"),
 	("loss_pool", "critic_loss_pool_mean"), ("loss_visible_pool", "critic_loss_visible_pool_mean"),  # (the NK2 stream's rows, each seen once: read before its step)
+	# (e5, 2026-11-19: the losses at FIXED weights, the start's share 1 / growth 0.5 / end 1, a ruler head_scale never moves;
+	# "six" the share and growth heads, "end" V_end; our rows', the stream's, the held-out's, both heads)
+	("fixed_six_own", "critic_fixed_six_own_mean"), ("fixed_six_pool", "critic_fixed_six_pool_mean"), ("fixed_six_pool_heldout", "critic_fixed_six_pool_heldout"), ("fixed_six_visible_own", "critic_fixed_six_visible_own_mean"), ("fixed_six_visible_pool", "critic_fixed_six_visible_pool_mean"), ("fixed_six_visible_pool_heldout", "critic_fixed_six_visible_pool_heldout"), ("fixed_end_own", "critic_fixed_end_own_mean"), ("fixed_end_pool", "critic_fixed_end_pool_mean"), ("fixed_end_pool_heldout", "critic_fixed_end_pool_heldout"), ("fixed_end_visible_own", "critic_fixed_end_visible_own_mean"), ("fixed_end_visible_pool", "critic_fixed_end_visible_pool_mean"), ("fixed_end_visible_pool_heldout", "critic_fixed_end_visible_pool_heldout"),
 	("loss_visible_own", "critic_loss_visible_own_mean"), ("loss_visible_pool_heldout", "critic_loss_visible_pool_heldout"),
 	("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool"), ("own_weight", "critic_own_weight"),
 )
@@ -2324,6 +2328,7 @@ CRITIC_LINE = (  # (the log's "campaign critic:" line; _raw: the cross-entropy b
 	"critic_loss_own_first", "critic_loss_own_last", "critic_loss_own_mean", "critic_loss_raw_own_mean",
 	"critic_loss_pool_first", "critic_loss_pool_last", "critic_loss_pool_mean", "critic_loss_raw_pool_mean", "critic_loss_pool_heldout",
 	"critic_loss_visible_own_mean", "critic_loss_visible_pool_mean", "critic_loss_visible_pool_heldout",
+	"critic_fixed_six_own_mean", "critic_fixed_six_pool_mean", "critic_fixed_six_pool_heldout", "critic_fixed_six_visible_own_mean", "critic_fixed_six_visible_pool_mean", "critic_fixed_six_visible_pool_heldout", "critic_fixed_end_own_mean", "critic_fixed_end_pool_mean", "critic_fixed_end_pool_heldout", "critic_fixed_end_visible_own_mean", "critic_fixed_end_visible_pool_mean", "critic_fixed_end_visible_pool_heldout",
 	"critic_rows_own", "critic_rows_pool", "critic_rows_pool_heldout", "critic_steps_own", "critic_steps_pool", "critic_oom_retries",
 	"critic_grad_own", "critic_grad_pool", "critic_clipped_own", "critic_clipped_pool", "critic_own_weight", "card_free_gb", "host_available_gb",
 	"link_loss", "policy", "last_kl", "kl_target",

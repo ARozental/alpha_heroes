@@ -790,3 +790,22 @@ def test_stage_b_a_frozen_critic_takes_no_step_and_the_policy_still_moves():
 	assert metrics.get("critic_frozen") == 1.0 and "critic_loss_own_first" not in metrics
 	assert all(torch.equal(a, b) for (_, a), (_, b) in zip(critic.named_parameters(), c0.named_parameters()))
 	assert any(not torch.equal(a, b) for (_, a), (_, b) in zip(policy.named_parameters(), p0.named_parameters()))
+
+
+def test_the_fixed_weight_losses_are_the_start_weights_ruler_whatever_head_scale_says():
+	"""(e5, 2026-11-19) train.fixed_losses: "six" and "end" at the start's weights recombine to critic_loss at no head
+	weights ((4.5 x six + end) / 5.5 with growth_weight 0.5); head weights never move them."""
+	from campaign_model.train import fixed_losses
+
+	g = torch.Generator().manual_seed(3)
+	n, k = 64, c.N_VALUE_OFFSETS
+	out = {"value_logit": torch.randn(n, k, generator=g), "growth_logit": torch.randn(n, k, generator=g), "end_logit": torch.randn(n, generator=g)}
+	phi = torch.rand(n, generator=g) * 5000 + 100
+	targets, share_valid = torch.rand(n, k, generator=g), torch.ones(n, k)
+	growth, growth_valid = torch.log(phi).unsqueeze(-1) + torch.randn(n, k, generator=g) * 0.3, torch.ones(n, k)
+	end, end_valid = torch.rand(n, generator=g), torch.ones(n)
+	six, ended = fixed_losses(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, 0.5)
+	whole = float(critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, None, 0.5))
+	assert whole == pytest.approx((4.5 * six + ended) / 5.5, rel=1e-5)
+	heavy = {"w:share": torch.tensor([3.0, 1.0, 1.0]), "w:growth": torch.tensor([2.0, 0.5, 0.2]), "w:end": torch.tensor([0.3])}
+	assert float(critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, heavy, 0.5)) != pytest.approx(whole, rel=1e-3)
