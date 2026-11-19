@@ -31,6 +31,9 @@ WHITELIST = {
 	"campaign/wait_seconds": "speed/wait_seconds", "campaign/game_seconds": "speed/game_seconds", "campaign/prepass_seconds": "speed/prepass_seconds",
 }
 PREFIXES = {"campaign_actions/": "actions/", "critic_heads/": "critic_heads/", "critic_steps/": "critic_steps/", "policy_steps/": "policy_steps/"}  # (the action-type shares, their names kept; the critic's per-head fits)
+# A named eval set's charts (evaluate.write_set_charts' campaign_eval_<set>/<key>, served as eval_<set>/<name>)
+SET_CHARTS = {"score_own": "score", "score_own_se": "score_se", "score_own_d28": "score_d28", "eliminated_own": "eliminated", "won_own": "won",
+	"max_level_ours": "max_level_ours", "max_level_theirs": "max_level_theirs", "major_won": "major_won"}
 DROPPED = {"campaign_actions/dismiss"}  # (constant 0 in joint9: the user via e5, 2026-11-18)
 
 
@@ -38,6 +41,9 @@ def tracked(tag):
 	"""The tag's name in the tracked set, or None."""
 	if tag in DROPPED:
 		return None
+	if tag.startswith("campaign_eval_"):  # (a named eval set's charts, evaluate.write_set_charts: eval_<set>/<chart>)
+		group, _, key = tag.partition("/")
+		return f"eval_{group[len('campaign_eval_'):]}/{SET_CHARTS[key]}" if key in SET_CHARTS else None
 	if tag in WHITELIST:
 		return WHITELIST[tag]
 	for old, new in PREFIXES.items():

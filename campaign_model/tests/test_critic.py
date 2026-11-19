@@ -635,3 +635,54 @@ def test_the_own_fit_median_of_five_starts_from_the_runs_line_in_progress_csv(tm
 	note_own_fit(fresh, m)
 	assert m["critic_unexplained_own_med5"] == 1.2
 	assert tracked("critic/unexplained_own_med5") == "critic_fit/unexplained_own_med5"
+
+
+def test_the_representative_twelve_are_balanced_and_charted_on_one_basis(tmp_path):
+	"""(e5 for the user, 2026-11-18: every fourth setup was the hard quarter) config.eval_own_set rep12: one setup of each
+	class mod 12 (3 of each residue mod 4, 4 of each player count, the seats spread); its charts campaign_eval_rep12/
+	(served eval_rep12/) start with the earlier 48-setup evals recomputed on its setups, the every-fourth ones left out,
+	and its points never on the old campaign_eval/ charts."""
+	from campaign_model.evaluate import EVAL_SETS, log, plan, setups, split_row
+	from campaign_model.tb_filter import tracked
+
+	cfg = CampaignConfig(eval_own_games=48, eval_follow_games=0, eval_own_every=4, eval_own_set="rep12")
+	chosen = [i for i, _ in plan(cfg)]
+	assert chosen == list(EVAL_SETS["rep12"]) and sorted({i % 12 for i in chosen}) == list(range(12))
+	games = setups(48)
+	assert {n: sum(games[i][1] == n for i in chosen) for n in (2, 3, 4)} == {2: 4, 3: 4, 4: 4}
+	assert all(sum(i % 4 == r for i in chosen) == 3 for r in range(4))
+	for n in (2, 3, 4):
+		seats = sorted((i // 3) % n for i in chosen if games[i][1] == n)
+		assert set(seats) == set(range(n)), (n, seats)
+
+	def game(setup, score, version):
+		return {"setup": setup, "arm": "own", "score": score, "score_d28": score, "eliminated": score == 0, "won": False, "players": games[setup][1], "phi": 1.0,
+			"seed": games[setup][0], "map": f"m{setup}", "color": games[setup][2], "max_level_ours": 3, "major_won": 0.0, "version": version}
+
+	class Rec:
+		def __init__(self):
+			self.points = []
+
+		def add_scalar(self, tag, value, step):
+			self.points.append((tag, round(float(value), 6), step))
+
+		def flush(self):
+			pass
+
+	def row(version, setups_played, score_of):
+		played = [game(i, score_of(i), version) for i in setups_played]
+		return {"version": version, "epoch": 0, "games": len(played), "per_game": played, "short": 0, "failed": 0, "seconds": 1.0, "ai_errors": 0, **split_row(played)}
+
+	path = tmp_path / "eval.csv"
+	log(row(1, range(48), lambda i: 0.5 if i in EVAL_SETS["rep12"] else 0.1), path, Rec())  # (a 48-setup eval)
+	log(row(18, range(0, 48, 4), lambda i: 0.2), path, Rec())  # (every fourth)
+	rec = Rec()
+	log(row(50, EVAL_SETS["rep12"], lambda i: 0.3), path, rec)  # (the first on the set)
+	scores = [(step, value) for tag, value, step in rec.points if tag == "campaign_eval_rep12/score_own"]
+	assert scores == [(1, 0.5), (50, 0.3)]  # (v1 recomputed on the 12, then this eval; v18 not on this basis)
+	assert not any(tag.startswith("campaign_eval/") for tag, _, _ in rec.points)
+	rec = Rec()
+	log(row(60, EVAL_SETS["rep12"], lambda i: 0.4), path, rec)
+	assert [(step, value) for tag, value, step in rec.points if tag == "campaign_eval_rep12/score_own"] == [(60, 0.4)]
+	assert tracked("campaign_eval_rep12/score_own") == "eval_rep12/score" and tracked("campaign_eval_rep12/eliminated_own") == "eval_rep12/eliminated"
+	assert tracked("campaign_eval_rep12/phi_own") is None

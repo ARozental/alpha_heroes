@@ -609,6 +609,10 @@ class CampaignConfig:
 	# OWN's setups: every this-many-th of the first eval_own_games (the user via e5, 2026-11-18: "evals before that are
 	# mostly a waste of time, so they can be smaller": 48 and 4, the 12 setups 0, 4, ... 44, 4 games each of 2, 3, 4 players)
 	eval_own_every: int = 1
+	# OWN's setups by name, over eval_own_every (evaluate.EVAL_SETS): "rep12" the representative 12 (e5 for the user,
+	# 2026-11-18: every fourth was the hard quarter, v1 0.000 and v11 0.066 there against 0.144 / 0.141 on the 48),
+	# charted as eval_rep12/ from v1 and v11 recomputed on its setups; "" the setups by eval_own_every
+	eval_own_set: str = ""
 	eval_follow_games: int = 0
 	eval_days: int = 56  # (the score at day 28 is logged too: score_d28)
 	# The campaign model samples, as in training (seeded per game and seat: AlphaMapAI's ALPHA_MAP_SEED_<COLOR>). Greedy
