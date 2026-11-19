@@ -284,6 +284,29 @@ def body_from_policy(critic, policy):
 	return len(ours)
 
 
+def policy_from_critic(policy, critic):
+	"""Stage B's copy (e5 for the user, 2026-11-19): the policy's tensors that the critic's body has (every body key, at
+	its shape) set to the critic's in place, then link_map at the identity (weight I, bias 0: with identical bodies the
+	link's prediction is the critic's state and its loss 0). Every body key must be the policy's (else ValueError).
+	Returns the tensors copied."""
+	theirs, ours = critic.body.state_dict(), policy.state_dict()
+	wrong = [k for k, v in theirs.items() if k not in ours or ours[k].shape != v.shape or ours[k].dtype != v.dtype]
+	if wrong:
+		raise ValueError(f"the policy cannot take the critic's body: {len(wrong)} tensors differ ({wrong[:4]})")
+	with torch.no_grad():
+		for k, v in theirs.items():
+			ours[k].copy_(v)
+		link = getattr(policy, "link_map", None)
+		if link is not None:
+			link.weight.copy_(torch.eye(link.weight.shape[0], link.weight.shape[1], dtype=link.weight.dtype, device=link.weight.device))
+			link.bias.zero_()
+	after = policy.state_dict()
+	unequal = [k for k in theirs if not torch.equal(after[k], theirs[k])]
+	if unequal:
+		raise ValueError(f"the policy differs from the critic's body after the copy: {unequal[:4]}")
+	return len(theirs)
+
+
 def write_critic_progress(learner, metrics, seconds):
 	"""campaign.stage "critic": one row of run/campaign/critic_progress.csv an update (version, time, seconds and
 	CRITIC_PROGRESS's readings; nan where missing). A reading: its error a line, never the run's end."""
@@ -636,6 +659,7 @@ class CampaignLearner:
 					print(f"campaign: the critic resumed ({sum(p.numel() for p in self.critic.parameters())} parameters){f'; new, from 0: {len(added)} tensors ({added[0].split(chr(46))[0]}), its own optimizer group' if added else ''}", flush=True)
 				del saved
 			self.model.link_outputs = True
+			self.model.link_before_again = bool(getattr(config, "link_before_again", False))  # (stage B: the link at the critic's point)
 			self._resumed_critic = resumed_critic
 			print(f"campaign: the critic network: {self.critic_kwargs}, {sum(p.numel() for p in self.critic.parameters())} parameters", flush=True)
 		if getattr(config, "nk2_inputs", False) or config.nk2_prior or config.nk2_prior_fallback or config.nk2_label_prior or config.nk2_follow or not getattr(config, "nk2_teacher", True):
@@ -670,6 +694,12 @@ class CampaignLearner:
 			# the empire's buffers are the policy's as it will be served)
 			copied = body_from_policy(self.critic, self.model)
 			print(f"campaign: the critic's body set to the policy's, {copied} tensors (one init: identical at batch 0)", flush=True)
+		if getattr(self, "critic", None) is not None and getattr(config, "stage", "joint") == "policy" and getattr(config, "policy_body_from_critic", False) and self.policy_updates == 0:
+			# (stage B, e5 for the user 2026-11-19: the policy's shared layers set to the trained critic's, link_map at the
+			# identity so the link reads 0; at the stage's start, before its first game is played and served, so the first
+			# update's old log-probabilities are the copied policy's own)
+			copied = policy_from_critic(self.model, self.critic)
+			print(f"campaign: stage policy: the policy's shared layers set to the critic's, {copied} tensors; link_map at the identity", flush=True)
 		self.labeler = Labeler(self.labels, self.empire, foresight=self.kwargs.get("architecture") == "v2", share_target=config.share_target)
 		if config.credit == "schedule" and config.share_target != "change":
 			raise SystemExit("campaign.credit 'schedule' reads the share heads as changes: it needs campaign.share_target 'change'")
@@ -1690,6 +1720,7 @@ class CampaignLearner:
 		(0: critic_pool_share of the update's), taken once and never again, leaving nk2_floor_games games in the buffer;
 		its held-out, fixed, read every update once it is complete."""
 		batch = {"module": self.critic, "optimizer": self.critic_optimizer, "rows": np.asarray(rows, dtype=np.int64)}
+		batch["frozen"] = getattr(self.config, "stage", "joint") == "policy"  # (stage B: the critic frozen, its baselines and the link's targets only)
 		batch["own_weight"] = float(getattr(self, "critic_own_weight", 1.0)) if getattr(self.config, "critic_own_balance", False) else 1.0
 		batch.update({name: np.concatenate([part[name] for part in parts]) for name in ("rivals", "present", "share_logit")})
 		batch["pool"] = batch["pool_heldout"] = None

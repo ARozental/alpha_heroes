@@ -2551,9 +2551,12 @@ def ppo_update(
 			critic_stats.update(head_stats("own", critic_head_fit(c_out, own_rows, c_phi_all, targets_t, share_valid, *g_args, *e_args, head_w=head_w)))
 			if hasattr(cm, "free"):
 				critic_stats.update(head_stats("own", critic_head_fit(cm.free(c_hidden_all, c_players_all), own_rows, c_phi_all, targets_t, share_valid, *g_args, *e_args, head_w=head_w), visible=True))
-		critic_stats.update(train_critic(cm, crit, config, own_rows, c_hidden_all, c_phi_all, c_rivals, c_mask, c_share, targets_t, share_valid,
-			growth_t if growth is not None else None, growth_valid if growth is not None else None, end_t if end is not None else None, end_valid if end is not None else None,
-			head_w, lambda chunks: _prefetched(chunks, decode, device, fed, config.decode_threads), model_inputs, device))
+		if crit.get("frozen"):  # (campaign.stage "policy": the critic frozen, no step; its readings on our rows above only)
+			critic_stats["critic_frozen"] = 1.0
+		else:
+			critic_stats.update(train_critic(cm, crit, config, own_rows, c_hidden_all, c_phi_all, c_rivals, c_mask, c_share, targets_t, share_valid,
+				growth_t if growth is not None else None, growth_valid if growth is not None else None, end_t if end is not None else None, end_valid if end is not None else None,
+				head_w, lambda chunks: _prefetched(chunks, decode, device, fed, config.decode_threads), model_inputs, device))
 		del c_hidden_all, c_link_all, c_phi_all
 	if config.target_kl and steps:
 		if stopped:
