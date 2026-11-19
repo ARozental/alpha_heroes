@@ -120,6 +120,24 @@ def step_by_mean_shares(learner, metrics, terms, shares, state, frozen):
 		state["weight"][term] = float(np.clip(np.clip(target, weight / LOSS_SCALE_STEP, weight * LOSS_SCALE_STEP), low, high))
 
 
+def write_step_losses(self, metrics):
+	"""The per-step charts (the user, 2026-11-18 16:05: "I expected to see the loss at every step during training"): each
+	policy micro-batch's own policy loss and link loss (policy_steps/), each critic step's excess loss by source
+	(critic_steps/loss_own, _pool); x a count of steps since the run began, kept in the checkpoint."""
+	counts = getattr(self, "step_counts", None)
+	if counts is None:  # (a learner made without __init__: the tests')
+		counts = self.step_counts = {"policy": 0, "critic": 0}
+	for policy, link in metrics.pop("policy_step_losses", None) or []:
+		counts["policy"] += 1
+		if policy == policy:  # (nan: a micro-batch without credited rows, no point)
+			self.writer.add_scalar("policy_steps/policy_loss", float(policy), counts["policy"])
+		if getattr(self, "critic", None) is not None and link == link:  # (nan: none of the critic's rows in it)
+			self.writer.add_scalar("policy_steps/link_loss", float(link), counts["policy"])
+	for source, loss in metrics.pop("critic_step_sequence", None) or []:
+		counts["critic"] += 1
+		self.writer.add_scalar(f"critic_steps/loss_{source}", float(loss), counts["critic"])
+
+
 def loss_terms(learner):
 	"""The loss shares' terms: the link's in the value's place with the separate critic."""
 	return CRITIC_LOSS_TERMS if getattr(learner, "critic", None) is not None else LOSS_TERMS
@@ -1262,7 +1280,7 @@ class CampaignLearner:
 			print("campaign memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
 		print("campaign stages (seconds): " + "  ".join(f"{b[0]} {b[1] - a[1]:.1f}" for a, b in zip(marks, marks[1:])), flush=True)
 		if isinstance(metrics, dict):
-			self._write_step_losses(metrics)
+			write_step_losses(self, metrics)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: the per-head charts, critic_heads/)
 			for key, value in metrics.items():
 				if key.startswith("critic_heads/") and isinstance(value, float) and value == value:
@@ -1706,21 +1724,6 @@ class CampaignLearner:
 		state = {key: value.detach().cpu() for key, value in self.model.state_dict().items()}
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
 		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {}))} if getattr(self, "critic", None) is not None else {})}, path)
-
-	def _write_step_losses(self, metrics):
-		"""The per-step charts (the user, 2026-11-18 16:05: "I expected to see the loss at every step during training"): each
-		policy micro-batch's own policy loss and link loss (policy_steps/), each critic step's excess loss by source
-		(critic_steps/loss_own, _pool); x a count of steps since the run began, kept in the checkpoint."""
-		counts = self.step_counts
-		for policy, link in metrics.pop("policy_step_losses", None) or []:
-			counts["policy"] += 1
-			if policy == policy:  # (nan: a micro-batch without credited rows, no point)
-				self.writer.add_scalar("policy_steps/policy_loss", float(policy), counts["policy"])
-			if getattr(self, "critic", None) is not None and link == link:  # (nan: none of the critic's rows in it)
-				self.writer.add_scalar("policy_steps/link_loss", float(link), counts["policy"])
-		for source, loss in metrics.pop("critic_step_sequence", None) or []:
-			counts["critic"] += 1
-			self.writer.add_scalar(f"critic_steps/loss_{source}", float(loss), counts["critic"])
 
 	# ---- the loss shares (config.loss_shares) ----
 

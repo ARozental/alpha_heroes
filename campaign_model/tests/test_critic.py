@@ -581,7 +581,7 @@ def test_each_micro_batch_and_critic_step_has_its_loss_for_the_per_step_charts()
 	learner writes them at x = steps since the run began, the counts carried on."""
 	from types import SimpleNamespace
 
-	from campaign_model.learner import CampaignLearner
+	from campaign_model.learner import write_step_losses
 
 	from dataclasses import replace
 
@@ -607,6 +607,6 @@ def test_each_micro_batch_and_critic_step_has_its_loss_for_the_per_step_charts()
 			self.points.append((tag, step))
 
 	one = SimpleNamespace(step_counts={"policy": 10, "critic": 3}, writer=Rec(), critic=object())
-	CampaignLearner._write_step_losses(one, {"policy_step_losses": [[0.1, 0.2], [0.3, 0.4]], "critic_step_sequence": [("own", 0.01), ("pool", 0.02)]})
+	write_step_losses(one, {"policy_step_losses": [[0.1, 0.2], [0.3, 0.4]], "critic_step_sequence": [("own", 0.01), ("pool", 0.02)]})
 	assert one.writer.points == [("policy_steps/policy_loss", 11), ("policy_steps/link_loss", 11), ("policy_steps/policy_loss", 12), ("policy_steps/link_loss", 12), ("critic_steps/loss_own", 4), ("critic_steps/loss_pool", 5)]
 	assert one.step_counts == {"policy": 12, "critic": 5}
