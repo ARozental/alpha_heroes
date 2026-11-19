@@ -1251,7 +1251,7 @@ def stream_head_weights(pool_t, p_phi, trained, head_scale, config, device):
 	return {f"w:{name}": torch.tensor(values, dtype=torch.float32, device=device) for name, values in weights.items() if name in measured}, var, weights
 
 
-def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, share, targets_t, share_valid, growth_t, growth_valid, end_t, end_valid, head_w, prefetch, model_inputs, device, head_scale=None):
+def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, share, targets_t, share_valid, growth_t, growth_valid, end_t, end_valid, head_w, prefetch, model_inputs, device, head_scale=None, marks=None):
 	"""The separate critic's steps an update (config.critic_net): one pass over its rows of this update (one decision drawn
 	per player-day) and the NK2 pool's (crit["pool"], at most config.critic_pool_share of its positions), in minibatches
 	of config.critic_batch, alternating; each row's rivals' states and Phi as the update started (no gradient through
@@ -1304,8 +1304,12 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		stats["critic_rows_pool"] = int(len(trained))
 		if head_w is None and head_scale is not None:  # (campaign.stage "critic": the heads' weights from the stream's rows)
 			head_w, stats["head_var"], stats["head_weights"] = stream_head_weights(pool_t, p_phi, trained, head_scale, config, device)
+	if marks is not None:  # (the caller's memory stages: rss_gb's at each, e5 2026-11-19)
+		marks("states")
 	if heldout is not None and len(heldout["decisions"]):  # (e5, 2026-11-18: the pool's fit on games the critic never trains on; after the stream's states, for its head weights)
 		read_heldout(heldout, "", "heldout")
+	if marks is not None:
+		marks("heldout")
 	cm.train()
 	losses = {name: [] for name in ("own", "pool", "visible_own", "visible_pool", "raw_own", "raw_pool")}
 	grads = {"own": [], "pool": []}  # (each step's gradient norm before the clip, by source: e5's own-rows weight question)
@@ -1371,6 +1375,8 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			idx = torch.as_tensor(np.asarray(rows), device=device)
 			step_rows(name, idx, model_inputs(inputs) if name == "own" else inputs)
 	cm.eval()
+	if marks is not None:
+		marks("steps")
 	for it in (own_iter, pool_iter):  # (their decode threads ended)
 		if hasattr(it, "close"):
 			it.close()

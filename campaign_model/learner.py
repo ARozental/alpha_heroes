@@ -1813,8 +1813,9 @@ class CampaignLearner:
 		if getattr(self.config, "head_scale", False):
 			scale = {"var": getattr(self, "head_var", None), "ramp": min(1.0, updates / HEAD_SCALE_RAMP)}  # (measured on the stream's rows, never held: e5 2026-11-19)
 		none = torch.zeros(0, dtype=torch.long, device=self.device)
+		memory = [("taken", rss_gb())]  # (the update's memory by stage, this process's RSS: e5's question of 2026-11-19)
 		try:
-			metrics = train_critic(self.critic, crit, self.config, none, *([None] * 12), lambda chunks: iter(()), None, self.device, head_scale=scale)
+			metrics = train_critic(self.critic, crit, self.config, none, *([None] * 12), lambda chunks: iter(()), None, self.device, head_scale=scale, marks=lambda stage: memory.append((stage, rss_gb())))
 		except torch.OutOfMemoryError as error:  # (its rows were taken: used once, never again)
 			torch.cuda.empty_cache()
 			print(f"campaign critic update {self.version + 1}: out of GPU memory, its {len(groups)} game-days dropped: {str(error)[:300]}", flush=True)
@@ -1830,7 +1831,13 @@ class CampaignLearner:
 				self._save(self.out / f"checkpoint_{self.version:05d}.pt")
 		seconds = time.time() - started
 		metrics["host_available_gb"] = host_available_gb()
-		print(f"campaign critic update {self.version}: {len(groups)} game-days, {metrics.get('critic_rows_pool', 0)} rows, {metrics.get('critic_steps_pool', 0)} steps, {seconds:.0f} s", flush=True)
+		n_groups = len(groups)
+		del pool, crit, groups  # (the take's rows: used once, never again)
+		trim_memory()
+		memory.append(("trimmed", rss_gb()))
+		if all(value == value for _, value in memory):
+			print("campaign critic memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
+		print(f"campaign critic update {self.version}: {n_groups} game-days, {metrics.get('critic_rows_pool', 0)} rows, {metrics.get('critic_steps_pool', 0)} steps, {seconds:.0f} s", flush=True)
 		self.writer.add_scalar("campaign/update_seconds", seconds, self.version)
 		CampaignLearner._report_critic(self, metrics)
 		write_critic_progress(self, metrics, seconds)
