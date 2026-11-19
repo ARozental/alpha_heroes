@@ -305,6 +305,7 @@ def test_an_nk2_game_over_its_memory_cap_is_ended_and_counted_with_its_run_kept(
 	class Runaway:
 		def __init__(self, *args, **kwargs):
 			self.process = SimpleNamespace(pid=4242)
+			self.server = SimpleNamespace(records={"t1:ledger#3": b"x" * 2048, "t1:RED:7": b"y" * 4096})
 
 		def poll(self, stop=None):
 			return False  # (never ends by itself)
@@ -319,7 +320,29 @@ def test_an_nk2_game_over_its_memory_cap_is_ended_and_counted_with_its_run_kept(
 	monkeypatch.setattr(campaign_play, "make_map", lambda seed, players, size, levels, water: ("Maps/alpha_random/nk2-test", None))
 	monkeypatch.setattr(supply, "NK2_MEMORY_EVERY", 0.0)
 	monkeypatch.setattr(supply, "tree_rss_gb", lambda pid: 5.0 if pid == 4242 else None)
+	from battle_model import play as battle_play
+
+	run = tmp_path / "run"
+	(run / "logs").mkdir(parents=True)
+	(run / "logs" / "VCMI_Client_log.txt").write_text("\n".join(f"client line {i}" for i in range(500)))
+	(run / "logs" / "VCMI_Server_log.txt").write_text("server says hello")
+	monkeypatch.setattr(campaign_play, "run_dir_of", lambda pid: run)
+	monkeypatch.setattr(battle_play, "USER_DIR", tmp_path / "user")
+	(tmp_path / "user" / "Maps" / "alpha_random").mkdir(parents=True)
+	(tmp_path / "user" / "Maps" / "alpha_random" / "nk2-test.vmap").write_bytes(b"MAP")
 	runner = supply.Runner(TrainConfig(), tmp_path, None, None, None, "w0")
 	items = list(runner.nk2(runner.sample_nk2(random.Random(4), 0, 1)))
 	assert len(items) == 1 and items[0]["kind"] == "failed" and items[0]["what"] == "nk2" and not items[0].get("check")
 	assert "over 2 GB of memory (5.0 GB" in items[0]["message"] and str(tmp_path / "run") in items[0]["message"] and ended
+	assert items[0]["over_memory"]
+	report = (run / "nk2_trip.txt").read_text()
+	assert "over 2 GB (5.00 GB)" in report and "seed" in report and "records received: 2 messages" in report and "the newest keys: t1:ledger#3, t1:RED:7" in report
+	assert "client line 499" in report and "client line 299" not in report and "server says hello" in report  # (the last 200 lines)
+	assert (run / "map.vmap").read_bytes() == b"MAP"  # (the map kept, to replay the game alone)
+	from types import SimpleNamespace as NS
+
+	from campaign_model.learner import CampaignLearner
+
+	stream = NK2Stream(heldout_games=0)
+	CampaignLearner.nk2_failed(NS(nk2_stream=stream), items[0])
+	assert stream.reading()["nk2_over_memory"] == 1

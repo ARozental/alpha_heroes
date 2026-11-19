@@ -99,6 +99,12 @@ class NK2Stream:
 			self.in_buffer[key] += len(groups)
 			self.counts["games_in"] += 1
 
+	def over_memory(self, message):
+		"""A game ended over its memory cap (supply.Runner.nk2; counted, never trained on)."""
+		with self.lock:
+			self.counts["over_memory"] += 1
+			self.last["over_memory_message"] = str(message)[:200]
+
 	def dropped(self, reason):
 		"""A game the history check refused (counted, never trained on)."""
 		with self.lock:
@@ -179,7 +185,7 @@ class NK2Stream:
 			now = time.time()
 			minutes = max((now - self.read_at) / 60.0, 1e-6)
 			out = {
-				"nk2_games_in": self.counts["games_in"], "nk2_dropped": self.counts["dropped"], "nk2_held_out": self.counts["held_out"],
+				"nk2_games_in": self.counts["games_in"], "nk2_dropped": self.counts["dropped"], "nk2_over_memory": self.counts["over_memory"], "nk2_held_out": self.counts["held_out"],
 				"nk2_games_per_minute": (self.counts["games_in"] + self.counts["held_out"] + self.counts["dropped"]) / minutes,
 				"nk2_buffer_before": self.last.get("buffer_games_before", round(self._size(), 1)), "nk2_buffer_after": self.last.get("buffer_games_after", round(self._size(), 1)),
 				"nk2_rows_taken": self.last.get("rows_taken", 0), "nk2_rows_wanted": self.last.get("rows_wanted", 0),

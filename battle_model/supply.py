@@ -120,6 +120,59 @@ def tree_rss_gb(pid):
 	return total / 2**20
 
 
+def tail_text(path, lines=200, limit=400_000):
+	"""A text file's last lines (its last `limit` bytes read: a runaway's log can be huge)."""
+	try:
+		with open(path, "rb") as f:
+			f.seek(0, 2)
+			f.seek(max(0, f.tell() - limit))
+			return b"\n".join(f.read().splitlines()[-lines:]).decode("utf-8", "replace")
+	except OSError as error:
+		return f"({error})"
+
+
+def nk2_trip_report(game, spec, map_name, held, cap, seconds):
+	"""An NK2 game over its memory cap (Runner.nk2), before it is ended: into its run directory, nk2_trip.txt (its
+	spec and map, so it can be replayed alone; its process tree's memory per process; the records received so far, their
+	bytes, the newest day and keys; the last 200 lines of VCMI's client and server logs) and the map itself (map.vmap).
+	e5, 2026-11-19: the teacher's recorder holds a turn's records in memory until the turn's END, so a turn that never
+	ends grows without bound; this says whether that is what ran away."""
+	import shutil
+
+	from battle_model import play as battle_play
+	from campaign_model.play import latest_day, run_dir_of
+
+	run = run_dir_of(game.process.pid)
+	if run is None:
+		return None
+	out = [f"NK2 game {spec.get('key')}: over {cap:g} GB ({held:.2f} GB) at {seconds:.0f} s", f"map {map_name} seed {spec.get('seed')} players {spec.get('players')} size {spec.get('size')} days {spec.get('days')}", ""]
+	try:
+		table = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,rss=,comm="], capture_output=True, text=True, timeout=10).stdout
+		rows = [line.split(None, 3) for line in table.splitlines() if len(line.split(None, 3)) == 4]
+		children = {}
+		for pid, ppid, rss, comm in rows:
+			children.setdefault(ppid, []).append((pid, rss, comm))
+		out.append("the process tree (pid, RSS GB, command):")
+		todo = [(str(game.process.pid), 0)]
+		by_pid = {pid: (rss, comm) for pid, _, rss, comm in rows}
+		while todo:
+			pid, depth = todo.pop()
+			rss, comm = by_pid.get(pid, ("0", "?"))
+			out.append(f"{'  ' * depth}{pid} {int(rss) / 2**20:.2f} {comm}")
+			todo.extend((child, depth + 1) for child, _, _ in children.get(pid, ()))
+	except Exception as error:  # noqa: BLE001
+		out.append(f"(ps failed: {error})")
+	records = dict(getattr(game.server, "records", {}) or {})
+	out += ["", f"records received: {len(records)} messages, {sum(len(v) for v in records.values()) / 2**20:.1f} MB, newest day {latest_day(records)}", "the newest keys: " + ", ".join(list(records)[-12:]), ""]
+	for name in ("VCMI_Client_log.txt", "VCMI_Server_log.txt"):
+		out += [f"== the last 200 lines of logs/{name}", tail_text(Path(run) / "logs" / name), ""]
+	(Path(run) / "nk2_trip.txt").write_text("\n".join(out))
+	source = battle_play.USER_DIR / (map_name + ".vmap")
+	if source.exists():
+		shutil.copy(source, Path(run) / "map.vmap")
+	return run
+
+
 def process_gb(pid, field):
 	"""A process's VmRSS or VmHWM (its peak resident memory) in GB on Linux, else None."""
 	try:
@@ -725,6 +778,10 @@ class Runner:
 						held = tree_rss_gb(self.game.process.pid)
 						if held is not None and held > cap:
 							over = held
+							try:  # (before the end: the game still as it ran away; a diagnostic, never the worker's end)
+								nk2_trip_report(self.game, spec, map_name, held, cap, time.time() - begun)
+							except Exception as error:  # noqa: BLE001
+								print(f"supply: the NK2 trip report failed ({type(error).__name__}: {str(error)[:160]})", flush=True)
 							self.game.terminate()
 							break
 				game, info = self.game.result()
@@ -733,8 +790,8 @@ class Runner:
 				self.game = None
 		finally:
 			(battle_play.USER_DIR / (map_name + ".vmap")).unlink(missing_ok=True)
-		if over is not None:  # (its run directory kept: VCMI's logs of a runaway)
-			yield {"kind": "failed", "what": "nk2", "message": f"game {key} ({map_name}, {players} players): over {cap:g} GB of memory ({over:.1f} GB at {time.time() - begun:.0f} s): ended (run {info.run_dir})"}
+		if over is not None:  # (its run directory kept, nk2_trip.txt in it: VCMI's logs of a runaway)
+			yield {"kind": "failed", "what": "nk2", "message": f"game {key} ({map_name}, {players} players): over {cap:g} GB of memory ({over:.1f} GB at {time.time() - begun:.0f} s): ended (run {info.run_dir})", "over_memory": True}
 			return
 		if not (info.status.startswith("stopped") or "exit code 0" in info.status):
 			yield {"kind": "failed", "what": "nk2", "message": f"game {key} ({map_name}, {players} players): {info.status} (run {info.run_dir})"}

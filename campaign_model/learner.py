@@ -265,6 +265,7 @@ CRITIC_PROGRESS = (  # (critic_progress.csv's columns, campaign.stage "critic": 
 	"critic_unexplained_pool_heldout_after", "critic_grad_pool", "critic_clipped_pool", "critic_oom_retries", "card_free_gb", "host_available_gb",
 	"critic_fixed_six_pool_mean", "critic_fixed_six_pool_heldout", "critic_fixed_six_visible_pool_mean", "critic_fixed_six_visible_pool_heldout", "critic_fixed_end_pool_mean", "critic_fixed_end_pool_heldout", "critic_fixed_end_visible_pool_mean", "critic_fixed_end_visible_pool_heldout",
 	"nk2_games_in", "nk2_dropped", "nk2_held_out", "nk2_games_per_minute", "nk2_buffer_before", "nk2_buffer_after", "nk2_rows_taken", "nk2_rows_wanted",
+	"nk2_over_memory",  # (last: a file written before it keeps its columns)
 )
 
 
@@ -1384,7 +1385,7 @@ class CampaignLearner:
 			if total:
 				rate = r["nk2_games_per_minute"] * total / max(1, r["nk2_games_in"] + r["nk2_held_out"] + r["nk2_dropped"])
 				print("campaign nk2 stream by machine: " + "  ".join(f"{host} {n} games ({rate * n / total:.1f} a minute)" for host, n in sorted(hosts.items())), flush=True)
-			print(f"campaign nk2 stream: {r['nk2_games_in']} games in ({r['nk2_games_per_minute']:.1f} a minute), {r['nk2_dropped']} dropped by the history check, {r['nk2_held_out']} to the held-out ({'fixed' if r['nk2_heldout_ready'] else str(r['nk2_heldout_games_pending']) + ' of ' + str(self.config.nk2_heldout_games)}); the buffer {r['nk2_buffer_before']} -> {r['nk2_buffer_after']} games (groups over the mean a game); rows taken {r['nk2_rows_taken']} of {r['nk2_rows_wanted']} wanted", flush=True)
+			print(f"campaign nk2 stream: {r['nk2_games_in']} games in ({r['nk2_games_per_minute']:.1f} a minute), {r['nk2_dropped']} dropped by the history check, {r['nk2_over_memory']} ended over their memory cap, {r['nk2_held_out']} to the held-out ({'fixed' if r['nk2_heldout_ready'] else str(r['nk2_heldout_games_pending']) + ' of ' + str(self.config.nk2_heldout_games)}); the buffer {r['nk2_buffer_before']} -> {r['nk2_buffer_after']} games (groups over the mean a game); rows taken {r['nk2_rows_taken']} of {r['nk2_rows_wanted']} wanted", flush=True)
 			for key, value in r.items():
 				self.writer.add_scalar(f"nk2_stream/{key[len('nk2_'):]}", float(value), self.version)
 		if self.device.type == "cuda":  # (the allocator's live tensors and its reserve, and what the card has left)
@@ -1800,6 +1801,9 @@ class CampaignLearner:
 		"""An NK2 game that failed: the history check's refusals counted in the stream's reading; the others said."""
 		if getattr(self, "nk2_stream", None) is not None and item.get("check"):
 			self.nk2_stream.dropped(item.get("message", ""))
+		elif getattr(self, "nk2_stream", None) is not None and item.get("over_memory"):
+			self.nk2_stream.over_memory(item.get("message", ""))
+			print(f"campaign: an NK2 game over its memory cap: {str(item.get('message', ''))[:300]}", flush=True)
 		else:
 			print(f"campaign: an NK2 game failed: {str(item.get('message', ''))[:300]}", flush=True)
 
