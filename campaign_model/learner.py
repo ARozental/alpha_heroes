@@ -1312,6 +1312,11 @@ class CampaignLearner:
 			r = self.nk2_stream.reading()
 			if isinstance(metrics, dict):
 				metrics.update(r)  # (critic_progress.csv's, after this report)
+			hosts, self.nk2_hosts = dict(getattr(self, "nk2_hosts", None) or {}), Counter()
+			total = sum(hosts.values())
+			if total:
+				rate = r["nk2_games_per_minute"] * total / max(1, r["nk2_games_in"] + r["nk2_held_out"] + r["nk2_dropped"])
+				print("campaign nk2 stream by machine: " + "  ".join(f"{host} {n} games ({rate * n / total:.1f} a minute)" for host, n in sorted(hosts.items())), flush=True)
 			print(f"campaign nk2 stream: {r['nk2_games_in']} games in ({r['nk2_games_per_minute']:.1f} a minute), {r['nk2_dropped']} dropped by the history check, {r['nk2_held_out']} to the held-out ({'fixed' if r['nk2_heldout_ready'] else str(r['nk2_heldout_games_pending']) + ' of ' + str(self.config.nk2_heldout_games)}); the buffer {r['nk2_buffer_before']} -> {r['nk2_buffer_after']} games (groups over the mean a game); rows taken {r['nk2_rows_taken']} of {r['nk2_rows_wanted']} wanted", flush=True)
 			for key, value in r.items():
 				self.writer.add_scalar(f"nk2_stream/{key[len('nk2_'):]}", float(value), self.version)
@@ -1708,6 +1713,10 @@ class CampaignLearner:
 			return
 		if groups:
 			self.nk2_stream.put(item["key"], groups)
+		hosts = getattr(self, "nk2_hosts", None)
+		if hosts is None:
+			hosts = self.nk2_hosts = Counter()
+		hosts[str(item.get("host", "?"))] += 1  # (the games by machine since the last report: the stream's line)
 		keep = int(getattr(self.config, "nk2_keep_games", 0))
 		if keep and groups and self.nk2_stream.games_seen <= keep:  # (config.nk2_keep_games: the first games' groups as labelled, a ridge's rows)
 			try:

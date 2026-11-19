@@ -708,7 +708,7 @@ class Runner:
 		if problem is not None:
 			yield {"kind": "failed", "what": "nk2", "message": f"game {key}: the history check: {problem}", "check": True}
 			return
-		yield {"kind": "nk2", "key": key, "game": game, "seconds": time.time() - begun}
+		yield {"kind": "nk2", "key": key, "game": game, "seconds": time.time() - begun, "host": socket.gethostname()}  # (where it played: the stream's games by machine)
 
 	def battle(self, spec, keep_record=False):
 		"""Plays one generated battle here; yields its items (one a recorded side)."""

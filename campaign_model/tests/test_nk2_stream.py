@@ -145,6 +145,9 @@ def test_an_nk2_game_is_played_as_teacher_with_our_settings_slimmed_checked_and_
 	assert spec["kind"] == "nk2" and spec["days"] == 56
 	items = list(runner.nk2(spec))
 	assert [i["kind"] for i in items] == ["nk2"] and items[0]["key"] == spec["key"]
+	import socket
+
+	assert items[0]["host"] == socket.gethostname()  # (where it played: the stream's games by machine)
 	per_day = {}
 	for d in items[0]["game"].decisions:
 		per_day[(d.color, d.day)] = per_day.get((d.color, d.day), 0) + 1
@@ -218,7 +221,8 @@ def test_a_critic_only_update_trains_the_critic_alone_on_stream_rows_taken_once(
 	assert not CampaignLearner.ready(learner)  # (no held-out yet)
 	x = rich_inputs(8, seed=5)
 	for i in range(4):
-		CampaignLearner.nk2_arrived(learner, {"key": f"g{i}", "game": small_game(days=4, inputs=[encoded(x, b) for b in range(8)])})
+		CampaignLearner.nk2_arrived(learner, {"key": f"g{i}", "game": small_game(days=4, inputs=[encoded(x, b) for b in range(8)]), "host": "pc" if i % 2 else "mac"})
+	assert dict(learner.nk2_hosts) == {"pc": 2, "mac": 2}
 	taken, take = [], stream.take
 	stream.take = lambda rows, keep_floor=True: (lambda got: (taken.append({id(g) for g in got}), got)[1])(take(rows, keep_floor))
 	p0, c0 = copy.deepcopy(policy.state_dict()), copy.deepcopy(critic.state_dict())
