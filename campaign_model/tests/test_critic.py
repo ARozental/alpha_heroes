@@ -572,3 +572,41 @@ def test_the_own_rows_weight_moves_toward_parity_by_the_step_rule_and_reaches_th
 		norms.append(metrics["critic_grad_own"])
 		assert metrics["critic_own_weight"] == weight
 	assert norms[1] == pytest.approx(4.0 * norms[0], rel=1e-3)
+
+
+def test_each_micro_batch_and_critic_step_has_its_loss_for_the_per_step_charts():
+	"""(the user, 2026-11-18 16:05: "I expected to see the loss at every step during training") ppo_update's
+	policy_step_losses: [policy, link] of each micro-batch at its own rows' means (one micro-batch a minibatch here: the
+	minibatch's); critic_step_sequence: each critic step's source and loss in order, the passes' lists' values; the
+	learner writes them at x = steps since the run began, the counts carried on."""
+	from types import SimpleNamespace
+
+	from campaign_model.learner import CampaignLearner
+
+	from dataclasses import replace
+
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup()
+	p0, c0 = copy.deepcopy(policy), copy.deepcopy(critic)
+	m = _run(cfg, policy, critic, decisions, targets, decode, none, None)  # (several micro-batches a minibatch)
+	assert len(m["policy_step_losses"]) == m["steps"] * cfg.micro_batches and cfg.micro_batches > 1
+	assert all(np.isfinite(p) for p, _ in m["policy_step_losses"])
+	assert any(not np.isfinite(k) for _, k in m["policy_step_losses"]) and any(np.isfinite(k) for _, k in m["policy_step_losses"])  # (the micro-batches without the critic's rows: nan)
+	m = _run(replace(cfg, micro_batches=1), p0, c0, decisions, targets, decode, none, None)  # (one: each micro-batch the minibatch)
+	seq = m["policy_step_losses"]
+	assert len(seq) == m["steps"] and all(np.isfinite(v) for pair in seq for v in pair)
+	assert np.mean([p for p, _ in seq]) == pytest.approx(m["policy"], rel=1e-4, abs=1e-6)
+	assert np.mean([k for _, k in seq]) == pytest.approx(m["link_loss"], rel=1e-4, abs=1e-6)
+	steps = m["critic_step_sequence"]
+	assert [v for s, v in steps if s == "own"] == pytest.approx(m["critic_pass_own"], abs=1e-4) and {s for s, _ in steps} == {"own"}
+
+	class Rec:
+		def __init__(self):
+			self.points = []
+
+		def add_scalar(self, tag, value, step):
+			self.points.append((tag, step))
+
+	one = SimpleNamespace(step_counts={"policy": 10, "critic": 3}, writer=Rec(), critic=object())
+	CampaignLearner._write_step_losses(one, {"policy_step_losses": [[0.1, 0.2], [0.3, 0.4]], "critic_step_sequence": [("own", 0.01), ("pool", 0.02)]})
+	assert one.writer.points == [("policy_steps/policy_loss", 11), ("policy_steps/link_loss", 11), ("policy_steps/policy_loss", 12), ("policy_steps/link_loss", 12), ("critic_steps/loss_own", 4), ("critic_steps/loss_pool", 5)]
+	assert one.step_counts == {"policy": 12, "critic": 5}

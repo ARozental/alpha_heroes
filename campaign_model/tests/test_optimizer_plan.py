@@ -381,3 +381,23 @@ def test_the_link_off_the_balancer_holds_at_one_and_its_share_is_a_reading():
 	assert frozen.loss_weights()["link"] == 1.0 and frozen.loss_scale["weight"]["foresight"] == 0.0263
 	balanced = learner(CampaignConfig(loss_shares=True, nk2_teacher=False), critic=object(), loss_scale={"log_norm": {}, "weight": {"value": 1.0, "teacher": 1.0, "foresight": 1.0, "link": 16.0}})
 	assert balanced.loss_weights()["link"] == 16.0  # (the default: as before)
+
+
+def test_the_links_share_and_its_five_update_mean_are_read_and_charted():
+	"""(the user via e5, 2026-11-18: "the MSE effect on the gradient should be around 5%") the link's share of every
+	term's gradient each update and the mean of the last five, charted as campaign/link_share_mean (policy/link_share)."""
+	config = CampaignConfig(loss_shares=True, nk2_teacher=False, link_balanced=False, loss_shares_freeze=1)
+	one = learner(config, critic=object(), loss_scale={"log_norm": {}, "weight": {"value": 1.0, "teacher": 1.0, "foresight": 0.0263, "link": 1.0}})
+	one.version = 45
+	points = []
+	one.writer = type("W", (), {"add_scalar": lambda self, tag, value, step: points.append((tag, value, step))})()
+	reads = []
+	for link in (0.1, 0.0, 0.1, 0.0, 0.1, 0.1):
+		m = {"grad_raw_policy": 0.9, "grad_raw_link": link, "grad_raw_teacher": float("nan"), "grad_raw_foresight": 0.0}
+		one._note_gradients(m)
+		reads.append((m["link_share"], m["link_share_mean"]))
+	assert reads[0] == pytest.approx((0.1, 0.1)) and reads[1] == pytest.approx((0.0, 0.05))
+	assert reads[-1][1] == pytest.approx(np.mean([0.0, 0.1, 0.0, 0.1, 0.1]))  # (the last five)
+	assert points[-1][0] == "campaign/link_share_mean" and points[-1][2] == 45
+	from campaign_model.tb_filter import tracked
+	assert tracked("campaign/link_share_mean") == "policy/link_share" and tracked("policy_steps/link_loss") == "policy_steps/link_loss" and tracked("critic_steps/loss_own") == "critic_steps/loss_own"

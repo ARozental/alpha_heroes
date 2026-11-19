@@ -519,6 +519,7 @@ class CampaignLearner:
 		self.type_evidence = {part: {} for part in TYPE_PARTS}  # (config.type_evidence: the policy's credit by action type, a reading)
 		self.head_ev = {}  # each head's explained variance at the day starts, smoothed: how far it grades the next (grade_trust)
 		self.value_pool, self.head_pool = None, {}  # their parts (labels.pooled_ev): the residual variance and the variance, smoothed apart
+		self.step_counts = {"policy": 0, "critic": 0}  # (the per-step charts' x: every micro-batch and critic step since the run began)
 		self.head_var, self.head_scale_updates = None, 0  # (config.head_scale) the heads' running target variances, the updates since it began
 		self.loss_scale, self.teacher_share = None, None  # (config.loss_shares) {"log_norm", "weight"} of the terms; the teacher's share
 		self.trust_ema = None  # (config.trust_memory) trust's slow average, trust() floors it at config.trust_floor
@@ -564,6 +565,7 @@ class CampaignLearner:
 			self.value_pool, self.head_pool = state.get("value_pool"), state.get("head_pool", {})
 			self.head_var, self.head_scale_updates = state.get("head_var"), state.get("head_scale_updates", 0)
 			self.loss_scale, self.teacher_share = state.get("loss_scale"), state.get("teacher_share")
+			self.step_counts.update(state.get("step_counts") or {})
 			self.trust_ema = state.get("trust_ema")
 			self.head_residual, self.head_var_slow, self.head_residual_updates = state.get("head_residual"), state.get("head_var_slow"), state.get("head_residual_updates", 0)
 			self.head_weights_frozen = state.get("head_weights_frozen")
@@ -1259,6 +1261,8 @@ class CampaignLearner:
 		if all(value == value for _, value in memory):
 			print("campaign memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
 		print("campaign stages (seconds): " + "  ".join(f"{b[0]} {b[1] - a[1]:.1f}" for a, b in zip(marks, marks[1:])), flush=True)
+		if isinstance(metrics, dict):
+			self._write_step_losses(metrics)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: the per-head charts, critic_heads/)
 			for key, value in metrics.items():
 				if key.startswith("critic_heads/") and isinstance(value, float) and value == value:
@@ -1701,7 +1705,22 @@ class CampaignLearner:
 
 		state = {key: value.detach().cpu() for key, value in self.model.state_dict().items()}
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
-		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0))} if getattr(self, "critic", None) is not None else {})}, path)
+		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {}))} if getattr(self, "critic", None) is not None else {})}, path)
+
+	def _write_step_losses(self, metrics):
+		"""The per-step charts (the user, 2026-11-18 16:05: "I expected to see the loss at every step during training"): each
+		policy micro-batch's own policy loss and link loss (policy_steps/), each critic step's excess loss by source
+		(critic_steps/loss_own, _pool); x a count of steps since the run began, kept in the checkpoint."""
+		counts = self.step_counts
+		for policy, link in metrics.pop("policy_step_losses", None) or []:
+			counts["policy"] += 1
+			if policy == policy:  # (nan: a micro-batch without credited rows, no point)
+				self.writer.add_scalar("policy_steps/policy_loss", float(policy), counts["policy"])
+			if getattr(self, "critic", None) is not None and link == link:  # (nan: none of the critic's rows in it)
+				self.writer.add_scalar("policy_steps/link_loss", float(link), counts["policy"])
+		for source, loss in metrics.pop("critic_step_sequence", None) or []:
+			counts["critic"] += 1
+			self.writer.add_scalar(f"critic_steps/loss_{source}", float(loss), counts["critic"])
 
 	# ---- the loss shares (config.loss_shares) ----
 
@@ -1837,7 +1856,16 @@ class CampaignLearner:
 					state["weight"][term] = float(np.clip(np.clip(target, weight / LOSS_SCALE_STEP, weight * LOSS_SCALE_STEP), 1e-4, 1e6))
 		now = {term: metrics.get(f"grad_shared_{term}", float("nan")) for term in terms}
 		total = sum(v for v in now.values() if np.isfinite(v))  # (every term's: the link's share as a reading even when not balanced)
-		print("campaign loss shares (target / this update's): " + "  ".join(f"{term} {shares[term]:.2f}/{now[term] / total if total > 0 and np.isfinite(now[term]) else float('nan'):.2f}" for term in terms) + "  weights next: " + "  ".join(f"{term} {state['weight'][term]:.3g}" for term in terms[1:] if term in state["weight"]) + (f" (frozen since v{self.config.loss_shares_freeze})" if frozen else ""), flush=True)
+		link_note = ""
+		if "link" in now and total > 0 and np.isfinite(now["link"]):  # (the link's share of the gradient, a reading: e5 re-sizes link_weight by its 5-update mean)
+			seen = getattr(self, "link_share_history", None)
+			seen = self.link_share_history = (seen or []) + [now["link"] / total]
+			del seen[:-LOSS_SHARE_WINDOW]
+			metrics["link_share"], metrics["link_share_mean"] = seen[-1], float(np.mean(seen))
+			if getattr(self, "writer", None) is not None:
+				self.writer.add_scalar("campaign/link_share_mean", metrics["link_share_mean"], self.version)
+			link_note = f"  link share {seen[-1]:.3f}, mean of {len(seen)} {metrics['link_share_mean']:.3f}"
+		print("campaign loss shares (target / this update's): " + "  ".join(f"{term} {shares[term]:.2f}/{now[term] / total if total > 0 and np.isfinite(now[term]) else float('nan'):.2f}" for term in terms) + "  weights next: " + "  ".join(f"{term} {state['weight'][term]:.3g}" for term in terms[1:] if term in state["weight"]) + (f" (frozen since v{self.config.loss_shares_freeze})" if frozen else "") + link_note, flush=True)
 
 	# ---- evaluation ----
 

@@ -1293,6 +1293,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 	cm.train()
 	losses = {name: [] for name in ("own", "pool", "visible_own", "visible_pool", "raw_own", "raw_pool")}
 	grads = {"own": [], "pool": []}  # (each step's gradient norm before the clip, by source: e5's own-rows weight question)
+	sequence = []  # ((source, its loss) of each step in order)
 	own_weight = float(crit.get("own_weight", 1.0) or 1.0)  # (learner.balance_critic_own's)
 	stats["critic_own_weight"] = own_weight
 	oom = crit.get("oom") if isinstance(crit.get("oom"), dict) else {"retries": 0}
@@ -1331,6 +1332,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			opt.step()
 			if not hasattr(cm, "free"):
 				losses[name].append(float(loss.detach()))
+			sequence.append((name, losses[name][-1]))  # (the steps in order, own and pool: the learner's critic_steps/ charts)
 		except torch.OutOfMemoryError:
 			opt.zero_grad(set_to_none=True)
 			if torch.cuda.is_available():
@@ -1357,6 +1359,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		if hasattr(it, "close"):
 			it.close()
 	stats["critic_oom_retries"] = int(oom.get("retries", 0))
+	stats["critic_step_sequence"] = sequence
 	for name, values in grads.items():
 		if values:
 			stats[f"critic_grad_{name}"] = float(np.mean(values))
@@ -2201,6 +2204,11 @@ def ppo_update(
 			torch.cuda.empty_cache()
 	totals, steps, stopped, update_kl, recent = Counter(), 0, False, 0.0, deque(maxlen=KL_WINDOW)
 	step_norms, step_bound = [], []  # each step's gradient norms before the clip ([total, GRAD_GROUPS']) and which clips bound
+	# each micro-batch's own policy loss and link loss, in order (the user, 2026-11-18 16:05: "I expected to see the loss at
+	# every step during training"): its parts are its share of the minibatch's means, taken back to its own rows' means on
+	# the device and read at the minibatch's one sync
+	step_losses = []
+	policy_at, link_at = STEP_PARTS.index("policy"), STEP_PARTS.index("link_loss")
 	kl_trace = []  # each step's KL before it, in order (the KL control's reading: kl_first, kl_growth)
 	full_windows = 0  # micro-batches stepped over every hero slot (more of our heroes than config.window_budget allows)
 	stopped_pass = 0  # the pass the KL control ended (0: none; b1, 2026-10-31: with passes=2, a second pass mostly cut short adds nothing)
@@ -2244,7 +2252,7 @@ def ppo_update(
 			if fs_rows is not None:  # (config.foresight_minibatch_counts: each foresight mask's count over the minibatch)
 				counts.update({f"fs:{name}": fs_rows[name][index].sum() for name in COUNT_NAMES if name in fs_rows})
 			optimizer.zero_grad(set_to_none=False)  # (in place: a recorded step adds into these .grad tensors)
-			parts = []
+			parts, micro_reads = [], []
 			for part in parts_of_rows:
 				sub, keep = index[part[0] : part[-1] + 1], whole[part[0] : part[-1] + 1]  # (array_split's parts: consecutive)
 				waited = time.perf_counter()
@@ -2318,6 +2326,12 @@ def ppo_update(
 					foresight_sum = fs_parts * fs_scale if foresight_sum is None else foresight_sum + fs_parts * fs_scale
 					foresight_sums["steps_seen"] += share
 				parts.append(metrics)  # (summed on the device: one sync a step, not six a micro-batch)
+				own_credit = (keep * credited_f[sub]).sum()  # (a micro-batch without credited or critic rows: nan, no point charted)
+				own_link = link_valid[sub].sum() if crit is not None else None
+				micro_reads.append(torch.stack([
+					torch.where(own_credit > 0, metrics[policy_at] * counts["credit"] / own_credit.clamp(min=1), torch.full_like(metrics[policy_at], float("nan"))),
+					torch.where(own_link > 0, metrics[link_at] * counts["link"] / own_link.clamp(min=1), torch.full_like(metrics[link_at], float("nan"))) if crit is not None else metrics[link_at],
+				]).float())
 				if nkp_on and micro_count % nkp_every == 0:  # (nk_predict's own step: its gradient into the head's .grad, the minibatch's step takes it)
 					mark = time.perf_counter()
 					nkp_batch = {"scale": shares.setdefault(("nkp", share), torch.full((), share * nkp_every, device=device))}
@@ -2341,6 +2355,7 @@ def ppo_update(
 			read = torch.cat([torch.stack(parts).sum(dim=0), grad_norm.detach().float().reshape(1), group_norms, bound]).tolist()  # (a sync: the minibatch's GPU work is done here)
 			sums, grad_norm, norms_now, bound_now = read[: len(STEP_PARTS)], read[len(STEP_PARTS)], read[len(STEP_PARTS) + 1 : len(STEP_PARTS) + 1 + len(GRAD_GROUPS)], read[len(STEP_PARTS) + 1 + len(GRAD_GROUPS) :]
 			step_norms.append([grad_norm, *norms_now])
+			step_losses.extend(torch.stack(micro_reads).tolist())  # (after the sync above: no wait of its own)
 			step_bound.append(bound_now)
 			clock["steps"] += time.perf_counter() - stepped
 			step = Counter(dict(zip(STEP_PARTS, sums)))
@@ -2392,6 +2407,7 @@ def ppo_update(
 		signal_fraction=signal_fraction(optimizer),  # (the share of each group's gradient that is signal, at any beta1)
 		**trunk_moments(model, optimizer),  # (the trunk group's shared layers and its policy heads apart)
 		grad_norms=step_norms,  # (each step's: the learner's clip calibration, config.grad_clip_by_group)
+		policy_step_losses=step_losses,  # ([policy, link] of each micro-batch in order: the learner's policy_steps/ charts)
 		**{f"grad_norm_{name}": float(np.median([norms[1 + i] for norms in step_norms])) for i, name in enumerate(GRAD_GROUPS) if step_norms},
 		**{f"clip_bound_{name}": float(np.mean([bound[i] for bound in step_bound])) for i, name in enumerate(GRAD_GROUPS) if step_bound},
 		clipped_by_group=clips is not None,

@@ -18,7 +18,7 @@ WHITELIST = {
 	**{f"critic/{name}": f"critic_info/{name}" for name in ("rows_own", "rows_pool", "own_weight")},
 	# policy/
 	"campaign/policy_loss": "policy/policy_loss", "campaign/last_kl": "policy/kl", "campaign/entropy": "policy/entropy",
-	"campaign/clip_fraction": "policy/clip_fraction", "campaign/grad_norm": "policy/grad_norm", "campaign/learning_rate": "policy/learning_rate",
+	"campaign/clip_fraction": "policy/clip_fraction", "campaign/link_share_mean": "policy/link_share", "campaign/grad_norm": "policy/grad_norm", "campaign/learning_rate": "policy/learning_rate",
 	# play/
 	"campaign/decisions_per_player_day": "play/decisions_per_player_day", "campaign/days": "play/days", "campaign/heroes": "play/heroes",
 	"campaign/phi_end": "play/phi_end", "campaign/eliminated": "play/eliminated", "campaign_failures/idle_movement": "play/idle_movement",
@@ -30,7 +30,7 @@ WHITELIST = {
 	"campaign/update_seconds": "speed/update_seconds", "campaign/games": "speed/games", "campaign/decisions": "speed/decisions",
 	"campaign/wait_seconds": "speed/wait_seconds", "campaign/game_seconds": "speed/game_seconds", "campaign/prepass_seconds": "speed/prepass_seconds",
 }
-PREFIXES = {"campaign_actions/": "actions/", "critic_heads/": "critic_heads/"}  # (the action-type shares, their names kept; the critic's per-head fits)
+PREFIXES = {"campaign_actions/": "actions/", "critic_heads/": "critic_heads/", "critic_steps/": "critic_steps/", "policy_steps/": "policy_steps/"}  # (the action-type shares, their names kept; the critic's per-head fits)
 DROPPED = {"campaign_actions/dismiss"}  # (constant 0 in joint9: the user via e5, 2026-11-18)
 
 
