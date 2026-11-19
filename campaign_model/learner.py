@@ -86,6 +86,38 @@ LOSS_TERMS = ("policy", "value", "teacher", "foresight")
 CRITIC_LOSS_TERMS = ("policy", "link", "teacher", "foresight")
 
 
+LOSS_SHARE_WINDOW = 5  # (e5, 2026-11-18: the link's share read 0.08, 0.33, 0.12 while its weight climbed: one update's share is noise)
+LOSS_WEIGHT_BOUNDS = {"link": (1e-4, 16.0), "foresight": (0.01, 1e6), "teacher": (1e-4, 1e6)}
+
+
+def step_by_mean_shares(learner, metrics, terms, shares, state, frozen):
+	"""The separate critic's loss shares: each term's weight a step toward its target share by the mean of its last
+	LOSS_SHARE_WINDOW updates' shares of the policy body's gradient (grad_shared_*, at the weights then): weight x
+	target / mean, at most LOSS_SCALE_STEP an update, within LOSS_WEIGHT_BOUNDS; a term with no target share keeps its
+	weight."""
+	now = {term: metrics.get(f"grad_shared_{term}", float("nan")) for term in terms}
+	total = sum(v for v in now.values() if np.isfinite(v))
+	history = getattr(learner, "loss_share_history", None)
+	if history is None:
+		history = learner.loss_share_history = []
+	if total > 0:
+		history.append({term: now[term] / total for term in terms if np.isfinite(now[term])})
+		del history[:-LOSS_SHARE_WINDOW]
+	if frozen or not history:
+		return
+	for term in terms[1:]:
+		if term not in state["weight"] or shares.get(term, 0.0) <= 0:
+			continue
+		seen = [h[term] for h in history if term in h]
+		mean = float(np.mean(seen)) if seen else float("nan")
+		if not mean > 0:
+			continue
+		weight = state["weight"][term]
+		target = weight * shares[term] / mean
+		low, high = LOSS_WEIGHT_BOUNDS.get(term, (1e-4, 1e6))
+		state["weight"][term] = float(np.clip(np.clip(target, weight / LOSS_SCALE_STEP, weight * LOSS_SCALE_STEP), low, high))
+
+
 def loss_terms(learner):
 	"""The loss shares' terms: the link's in the value's place with the separate critic."""
 	return CRITIC_LOSS_TERMS if getattr(learner, "critic", None) is not None else LOSS_TERMS
@@ -1719,7 +1751,9 @@ class CampaignLearner:
 				state["log_norm"][term] = math.log(norm) if old is None else LOSS_SCALE_MEMORY * old + (1 - LOSS_SCALE_MEMORY) * math.log(norm)
 		shares, norms = self.loss_shares(), state["log_norm"]
 		frozen = bool(self.config.loss_shares_freeze) and self.version >= self.config.loss_shares_freeze  # (step 3: measured, not moved)
-		if "policy" in norms and not frozen:
+		if terms == CRITIC_LOSS_TERMS:  # (the separate critic: steered by the last LOSS_SHARE_WINDOW updates' mean shares, bounded)
+			step_by_mean_shares(self, metrics, terms, shares, state, frozen)
+		elif "policy" in norms and not frozen:
 			for term in terms[1:]:
 				if term in norms and term in state["weight"]:
 					target = shares[term] / shares["policy"] * math.exp(norms["policy"] - norms[term])

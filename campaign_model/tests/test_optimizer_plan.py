@@ -334,3 +334,26 @@ def test_with_the_separate_critic_the_link_takes_the_values_share():
 	assert w["link"] == pytest.approx(LOSS_SCALE_STEP) and w["foresight"] == pytest.approx(0.7 / LOSS_SCALE_STEP) and w["value"] == 353.0
 	plain = learner(CampaignConfig(loss_shares=True, nk2_teacher=False), loss_scale={"log_norm": {}, "weight": {"value": 1.0, "teacher": 2.0, "foresight": 1.0}})
 	assert "link" not in plain.loss_shares() and "link" not in plain.loss_weights()
+
+
+def test_with_the_critic_the_weights_follow_the_last_five_shares_mean_within_bounds():
+	"""(e5, 2026-11-18) learner.step_by_mean_shares: one update's share does not steer alone; link at most 16,
+	foresight at least 0.01."""
+	from campaign_model.learner import LOSS_SCALE_STEP, LOSS_WEIGHT_BOUNDS
+
+	config = CampaignConfig(loss_shares=True, nk2_teacher=False)
+	one = learner(config, critic=object(), loss_scale={"log_norm": {}, "weight": {"value": 1.0, "teacher": 1.0, "foresight": 1.0, "link": 15.0}})
+	# the link's share far under its 3/8 and the foresight's far over its 1/8, five updates running
+	for _ in range(5):
+		one._note_gradients({"grad_raw_policy": 1.0, "grad_raw_link": 0.001, "grad_raw_teacher": float("nan"), "grad_raw_foresight": 10.0})
+	w = one.loss_scale["weight"]
+	assert w["link"] == LOSS_WEIGHT_BOUNDS["link"][1]  # (15 x 1.25 capped at 16)
+	assert w["foresight"] == pytest.approx(1.0 / LOSS_SCALE_STEP**5)
+	for _ in range(60):
+		one._note_gradients({"grad_raw_policy": 1.0, "grad_raw_link": 0.001, "grad_raw_teacher": float("nan"), "grad_raw_foresight": 1000.0})
+	assert one.loss_scale["weight"]["foresight"] == LOSS_WEIGHT_BOUNDS["foresight"][0]
+	# one update of noise against four steady ones: the mean steers, not the noise
+	two = learner(config, critic=object(), loss_scale={"log_norm": {}, "weight": {"value": 1.0, "teacher": 1.0, "foresight": 1.0, "link": 4.0}})
+	for raw_link in (0.375 / 4.0, 0.375 / 4.0, 0.375 / 4.0, 0.375 / 4.0, 3.0 / 4.0):
+		two._note_gradients({"grad_raw_policy": 0.5, "grad_raw_link": raw_link, "grad_raw_teacher": float("nan"), "grad_raw_foresight": 0.125})
+	assert two.loss_scale["weight"]["link"] < 4.0 and two.loss_scale["weight"]["link"] > 4.0 / LOSS_SCALE_STEP
