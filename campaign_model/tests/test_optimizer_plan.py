@@ -357,3 +357,27 @@ def test_with_the_critic_the_weights_follow_the_last_five_shares_mean_within_bou
 	for raw_link in (0.375 / 4.0, 0.375 / 4.0, 0.375 / 4.0, 0.375 / 4.0, 3.0 / 4.0):
 		two._note_gradients({"grad_raw_policy": 0.5, "grad_raw_link": raw_link, "grad_raw_teacher": float("nan"), "grad_raw_foresight": 0.125})
 	assert two.loss_scale["weight"]["link"] < 4.0 and two.loss_scale["weight"]["link"] > 4.0 / LOSS_SCALE_STEP
+
+
+def test_the_link_off_the_balancer_holds_at_one_and_its_share_is_a_reading():
+	"""(the user via e5, 2026-11-18: "is it possible that the link_loss is too strong? ... a moving target") config.
+	link_balanced False: the balancer's link weight 1 whatever the checkpoint held (16), never moved; the foresight
+	balanced against the policy alone (7 : 1), the link's gradient outside the total; with the shares frozen the
+	foresight's weight holds too."""
+	config = CampaignConfig(loss_shares=True, nk2_teacher=False, link_balanced=False)
+	one = learner(config, critic=object(), loss_scale={"log_norm": {}, "weight": {"value": 1.0, "teacher": 1.0, "foresight": 1.0, "link": 16.0}})
+	shares = one.loss_shares()
+	assert shares["link"] == 0.0 and shares["policy"] == pytest.approx(7 / 8) and shares["foresight"] == pytest.approx(1 / 8)
+	assert one.loss_weights()["link"] == 1.0
+	for _ in range(5):  # (the foresight exactly at 1/8 of policy + foresight; the link's gradient 5x the policy's)
+		one._note_gradients({"grad_raw_policy": 0.875, "grad_raw_link": 5.0, "grad_raw_teacher": float("nan"), "grad_raw_foresight": 0.125})
+	w = one.loss_scale["weight"]
+	assert w["link"] == 1.0 and w["foresight"] == pytest.approx(1.0)  # (the link not in the foresight's total)
+	frozen = learner(CampaignConfig(loss_shares=True, nk2_teacher=False, link_balanced=False, loss_shares_freeze=1), critic=object(),
+		loss_scale={"log_norm": {}, "weight": {"value": 1.0, "teacher": 1.0, "foresight": 0.0263, "link": 16.0}})
+	frozen.version = 45
+	for _ in range(5):
+		frozen._note_gradients({"grad_raw_policy": 1.0, "grad_raw_link": 0.1, "grad_raw_teacher": float("nan"), "grad_raw_foresight": 10.0})
+	assert frozen.loss_weights()["link"] == 1.0 and frozen.loss_scale["weight"]["foresight"] == 0.0263
+	balanced = learner(CampaignConfig(loss_shares=True, nk2_teacher=False), critic=object(), loss_scale={"log_norm": {}, "weight": {"value": 1.0, "teacher": 1.0, "foresight": 1.0, "link": 16.0}})
+	assert balanced.loss_weights()["link"] == 16.0  # (the default: as before)

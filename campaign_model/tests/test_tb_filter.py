@@ -45,3 +45,17 @@ def test_the_gpu_mode_file_reads_80_or_falls_back_to_95(tmp_path):
 	assert gpu_mode(f) == 95
 	f.write_text("garbage")
 	assert gpu_mode(f) == 95
+
+
+def test_the_critic_tab_holds_its_losses_alone():
+	"""(the user via e5, 2026-11-18: "the only things I want there are the losses that should go to 0 and are active")
+	critic/ the losses; critic_fit/ the unexplained readings; critic_info/ the counts and the own weight (tb_relay's
+	served names, so the relay passes them through unchanged)."""
+	for name in ("loss_own", "loss_pool_heldout", "loss_visible_own", "loss_visible_pool_heldout", "link_loss"):
+		assert tracked(f"critic/{name}") == f"critic/{name}"
+	for name in ("unexplained_own", "unexplained_pool_heldout", "unexplained_pool_heldout_after", "unexplained_visible_own", "unexplained_visible_pool_heldout"):
+		assert tracked(f"critic/{name}") == f"critic_fit/{name}"
+	for name in ("rows_own", "rows_pool", "own_weight"):
+		assert tracked(f"critic/{name}") == f"critic_info/{name}"
+	for dead in ("critic/loss_free_own", "critic/loss_free_pool", "critic/unexplained_pool", "campaign_actions/dismiss"):
+		assert tracked(dead) is None, dead

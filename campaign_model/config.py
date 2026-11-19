@@ -334,6 +334,11 @@ class CampaignConfig:
 	critic_lr: float = 1e-4  # the critic's body; its head at learning_rate x value_lr_factor (the value group's)
 	critic_batch: int = 64  # the critic's rows a step (its gradient over them)
 	link_weight: float = 1.0  # the link loss's weight in the policy's loss (sized on a smoke: its gradient on the body ~ the policy loss's)
+	# The link on the loss shares (config.loss_shares: its weight x the balancer's, steered to its share). False (the
+	# user via e5, 2026-11-18: "is it possible that the link_loss is too strong? ... it is a moving target after all"; a
+	# share kept constant pulls at full strength when the states already match): the balancer's link weight held at 1,
+	# link_weight alone sets it, the link's share a reading only; policy and foresight balanced between themselves
+	link_balanced: bool = True
 	critic_pool: str = ""  # a directory of all-NK2 games' rows (slim_*.pkl) for the critic alone; never the policy's or the link loss's
 	critic_pool_share: float = 0.5  # the pool's share of the critic's positions an update, at most
 	# The critic's NK2 game-day store (critic_store.py; e5 for the user, 2026-11-18): a folder of block_*.pkl, heldout.pkl

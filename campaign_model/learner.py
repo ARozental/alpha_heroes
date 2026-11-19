@@ -95,13 +95,15 @@ def step_by_mean_shares(learner, metrics, terms, shares, state, frozen):
 	LOSS_SHARE_WINDOW updates' shares of the policy body's gradient (grad_shared_*, at the weights then): weight x
 	target / mean, at most LOSS_SCALE_STEP an update, within LOSS_WEIGHT_BOUNDS; a term with no target share keeps its
 	weight."""
-	now = {term: metrics.get(f"grad_shared_{term}", float("nan")) for term in terms}
+	# (the shares among the balanced terms: the policy and those with a target; config.link_balanced False: the link's a
+	# reading only, outside the total its partners' shares are read against)
+	now = {term: metrics.get(f"grad_shared_{term}", float("nan")) for term in terms if term == "policy" or shares.get(term, 0.0) > 0}
 	total = sum(v for v in now.values() if np.isfinite(v))
 	history = getattr(learner, "loss_share_history", None)
 	if history is None:
 		history = learner.loss_share_history = []
 	if total > 0:
-		history.append({term: now[term] / total for term in terms if np.isfinite(now[term])})
+		history.append({term: now[term] / total for term in now if np.isfinite(now[term])})
 		del history[:-LOSS_SHARE_WINDOW]
 	if frozen or not history:
 		return
@@ -1710,6 +1712,8 @@ class CampaignLearner:
 		if not getattr(self.config, "nk2_teacher", True):
 			teacher = 0.0
 		rest = 1.0 - teacher
+		if getattr(self, "critic", None) is not None and not getattr(self.config, "link_balanced", True):  # (the link a reading: policy : foresight 7 : 1)
+			return {"policy": rest * 7 / 8, "link": 0.0, "value": 0.0, "teacher": teacher, "foresight": rest / 8}
 		if getattr(self, "critic", None) is not None:  # (the value's terms are off: the link takes its share)
 			return {"policy": rest * 4 / 8, "link": rest * 3 / 8, "value": 0.0, "teacher": teacher, "foresight": rest / 8}
 		return {"policy": rest * 4 / 8, "value": rest * 3 / 8, "teacher": teacher, "foresight": rest / 8}
@@ -1725,6 +1729,8 @@ class CampaignLearner:
 			self.loss_scale = {"log_norm": {}, "weight": {"value": 1.0, "teacher": self.teacher_weight, "foresight": 1.0}}
 		if getattr(self, "critic", None) is not None:  # (the link's weight over campaign.link_weight: 1 to start, as it ran)
 			self.loss_scale["weight"].setdefault("link", 1.0)
+			if not getattr(self.config, "link_balanced", True):  # (held at 1 whatever a checkpoint saved: link_weight alone)
+				self.loss_scale["weight"]["link"] = 1.0
 		shares = self.loss_shares()
 		if not taught:  # (the others' weights as they stand: the frozen ones, or the balancer's with the teacher's share 0)
 			return {**self.loss_scale["weight"], "teacher": 0.0, "kl_teacher": 0.0}
@@ -1830,7 +1836,7 @@ class CampaignLearner:
 						target = float(np.clip(weight, target, VALUE_SHARE_CAP * target))
 					state["weight"][term] = float(np.clip(np.clip(target, weight / LOSS_SCALE_STEP, weight * LOSS_SCALE_STEP), 1e-4, 1e6))
 		now = {term: metrics.get(f"grad_shared_{term}", float("nan")) for term in terms}
-		total = sum(v for v in now.values() if np.isfinite(v))
+		total = sum(v for v in now.values() if np.isfinite(v))  # (every term's: the link's share as a reading even when not balanced)
 		print("campaign loss shares (target / this update's): " + "  ".join(f"{term} {shares[term]:.2f}/{now[term] / total if total > 0 and np.isfinite(now[term]) else float('nan'):.2f}" for term in terms) + "  weights next: " + "  ".join(f"{term} {state['weight'][term]:.3g}" for term in terms[1:] if term in state["weight"]) + (f" (frozen since v{self.config.loss_shares_freeze})" if frozen else ""), flush=True)
 
 	# ---- evaluation ----
