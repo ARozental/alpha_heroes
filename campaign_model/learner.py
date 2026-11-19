@@ -257,6 +257,7 @@ def value_shared_now(config, version):
 
 CRITIC_OWN_STEP = 1.25  # the own rows' weight moves at most this factor an update (the loss shares' step)
 CRITIC_OWN_CAP = 32.0  # (the default of config.critic_own_cap)
+POLICY_KEEP_EVERY = 10  # (campaign.stage "policy": a checkpoint_<v> kept every this many policy updates, the random-walk check's at 30, 60, ...)
 CRITIC_KEEP_EVERY = 20  # (campaign.stage "critic": a checkpoint_<v> kept every this many updates, the critic's readings at 20, 40, 80, 160)
 CRITIC_PROGRESS = (  # (critic_progress.csv's columns, campaign.stage "critic": the stop rule's and the reports' readings)
 	"critic_rows_pool", "critic_steps_pool", "critic_loss_pool_mean", "critic_loss_visible_pool_mean", "critic_loss_pool_heldout", "critic_loss_visible_pool_heldout",
@@ -1272,6 +1273,8 @@ class CampaignLearner:
 						+ f"), their mean advantage before the charge {metrics['loop_adv_before']:+.4f}; a pair's same-day repeat dialogs {loop_seen.get('repeat_dialogs', 0)}, "
 						+ f"not loops {loop_seen.get('repeat_not_loop', 0) / max(loop_seen.get('repeat_dialogs', 0), 1):.3f}, of those troops back to the last giver {loop_seen.get('repeat_not_loop_back', 0) / max(loop_seen.get('repeat_not_loop', 0), 1):.3f}", flush=True)
 				self._save(self.out / "checkpoint_latest.pt")
+				if getattr(self.config, "stage", "joint") == "policy" and self.policy_updates % POLICY_KEEP_EVERY == 0:  # (stage B: e5's random-walk check reads kept weights)
+					self._save(self.out / f"checkpoint_{self.version:05d}.pt")
 		unspool(game for game, _ in games)  # (in the checkpoint now: this process's, or the update process's)
 		if self.worker:  # (the process saved its checkpoint with the trust before this update: one update behind)
 			self._note_value_ev(metrics)
