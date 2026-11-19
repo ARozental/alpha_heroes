@@ -23,9 +23,10 @@ from .empire import EmpireConfig
 STORE_BLOCKS = 32  # block files of a store (the static pool: ~1,000 game-days, ~6,000 rows each)
 
 
-def game_groups(game, game_id, config, empire=EmpireConfig(), labels=None, rng=None):
+def game_groups(game, game_id, config, empire=EmpireConfig(), labels=None, rng=None, keep=1):
 	"""A game's groups, one a game-day (see the module). config: share_target and outcome_share_min; labels:
-	labels.LabelConfig for share_target "share"."""
+	labels.LabelConfig for share_target "share". keep 2 (our own games' replay, e5 2026-11-18): each player-day's TWO
+	drawn decisions kept as its choices, one drawn at each use (assemble); keep 1: the one drawn here."""
 	from .labels import LabelConfig, end_labels, end_targets, growth_labels, label, ladder_targets, share_change_labels
 	from .learner import privileged_rivals
 
@@ -43,18 +44,42 @@ def game_groups(game, game_id, config, empire=EmpireConfig(), labels=None, rng=N
 		by_day[d.day][d.color].append(i)
 	groups = []
 	for day in sorted(by_day):
-		trained = [int(rng.choice(rows)) for _, rows in sorted(by_day[day].items())]
+		picks = [sorted(int(i) for i in rng.choice(rows, size=min(keep, len(rows)), replace=False)) for _, rows in sorted(by_day[day].items())]
+		trained = [i for pick in picks for i in pick]
 		rival_rows = sorted({int(r) for i in trained for r in rivals["rivals"][i] if r >= 0} - set(trained))
 		order = trained + rival_rows
 		local = {row: k for k, row in enumerate(order)}
 		r = rivals["rivals"][trained]
+		if keep > 1:  # (each player's choices: indices among the trained rows, one drawn a use)
+			choices, k = [], 0
+			for pick in picks:
+				choices.append(list(range(k, k + len(pick))))
+				k += len(pick)
 		groups.append({
 			"game": game_id, "day": int(day), "rows": [game.decisions[i] for i in order], "trained": len(trained),
 			"targets": np.asarray(graded[trained], np.float32), "growth": np.asarray(grown[trained], np.float32), "end": np.asarray(ends[trained], np.float32),
 			"share_logit": np.asarray(rivals["share_logit"][trained], np.float32), "present": np.asarray(rivals["present"][trained], np.float32),
 			"rivals": np.where(r >= 0, np.vectorize(lambda x: local.get(int(x), -1))(np.maximum(r, 0)), -1).astype(np.int64),
 		})
+		if keep > 1:
+			groups[-1]["choices"] = choices
 	return groups
+
+
+def choose(group, rng):
+	"""A group with choices (keep 2) as one with one trained row a player, drawn now; others as they are."""
+	if "choices" not in group:
+		return group
+	pick = [int(rng.choice(c)) for c in group["choices"]]
+	rival_rows = sorted({int(r) for i in pick for r in group["rivals"][i] if r >= 0})
+	order = pick + rival_rows
+	local = {row: j for j, row in enumerate(order)}
+	r = group["rivals"][pick]
+	return {
+		"game": group["game"], "day": group["day"], "rows": [group["rows"][i] for i in order], "trained": len(pick),
+		**{key: group[key][pick] for key in ("targets", "growth", "end", "share_logit", "present")},
+		"rivals": np.where(r >= 0, np.vectorize(lambda x: local.get(int(x), -1))(np.maximum(r, 0)), -1).astype(np.int64),
+	}
 
 
 def _load_game(path):
@@ -129,7 +154,8 @@ class CriticStore:
 	trained rows, the rest of the block opening the next take; a pass of the store sees no row twice."""
 
 	def __init__(self, folder, seed=None):
-		self.blocks = sorted(Path(folder).glob("block_*.pkl"))
+		self.folder = Path(folder)
+		self.blocks = sorted(self.folder.glob("block_*.pkl"))
 		assert self.blocks, f"no blocks in {folder}"
 		self.rng = np.random.default_rng(seed)
 		# (a random block first: a restart does not re-read the same blocks first)
@@ -139,10 +165,19 @@ class CriticStore:
 		chosen, trained = [], 0
 		while trained < want:
 			if self.position >= len(self.groups):
-				self.block += 1
-				if self.block >= len(self.blocks):
+				# (the folder read again at each block: fresh blocks join, retired ones are gone; the next block by name)
+				current = self.blocks[self.block] if 0 <= self.block < len(self.blocks) else None
+				self.blocks = sorted(self.folder.glob("block_*.pkl")) or self.blocks
+				later = [i for i, b in enumerate(self.blocks) if current is None or b.name > current.name]
+				if later:
+					self.block = later[0]
+				else:
 					self.block, self.passes = 0, self.passes + 1
-				self.groups = read_block(self.blocks[self.block])
+				try:
+					self.groups = read_block(self.blocks[self.block])
+				except FileNotFoundError:  # (retired between the glob and the read)
+					self.groups = []
+					continue
 				self.groups = [self.groups[i] for i in self.rng.permutation(len(self.groups))]
 				self.position = 0
 				if not self.groups:
@@ -150,19 +185,21 @@ class CriticStore:
 			group = self.groups[self.position]
 			self.position += 1
 			chosen.append(group)
-			trained += group["trained"]
+			trained += len(group["choices"]) if "choices" in group else group["trained"]  # (the rows it gives once chosen)
 		return chosen
 
 
-def assemble(groups, rivals_width=None):
+def assemble(groups, rivals_width=None, rng=None):
 	"""Groups into train_critic's pool dict: every row (trained, then rival-only, group by group), each row's rivals as
-	indices into it (-1 none), targets NaN on rival-only rows, and "train": the trained rows' indices."""
+	indices into it (-1 none), targets NaN on rival-only rows, and "train": the trained rows' indices. A group with
+	choices (keep 2) gives one of each player's, drawn with rng."""
 	from .model_v2 import PRIVILEGED_RIVALS
 
 	width = rivals_width or PRIVILEGED_RIVALS
+	rng = rng if rng is not None else np.random.default_rng()
 	decisions, train = [], []
 	parts = {"rivals": [], "present": [], "share_logit": [], "targets": [], "growth": [], "end": []}
-	for g in groups:
+	for g in (choose(g, rng) for g in groups):
 		base, k, m = len(decisions), g["trained"], len(g["rows"])
 		decisions += g["rows"]
 		train += range(base, base + k)
@@ -183,3 +220,68 @@ def assemble(groups, rivals_width=None):
 	if not decisions:
 		return None
 	return {"decisions": decisions, "train": np.asarray(train, np.int64), **{name: np.concatenate(values) for name, values in parts.items()}}
+
+
+
+def write_block(path, groups):
+	"""Groups as one block file (written whole, then renamed into place: a reader never meets half a block)."""
+	path = Path(path)
+	part = path.with_suffix(".part")
+	with open(part, "wb") as f:
+		for group in groups:
+			pickle.dump(group, f, protocol=pickle.HIGHEST_PROTOCOL)
+	part.rename(path)
+
+
+def ingest_incoming(incoming, store, config, empire=EmpireConfig(), labels=None, rng=None, min_games=1):
+	"""The NK2 games arrived in `incoming` (slim_*.pkl, on demand; e5 for the user, 2026-11-18) as ONE fresh block of
+	the store, at this empire; the store's oldest training blocks retired to keep its game-days about as they were
+	(the held-out block never); the games' files removed once their block is written. Returns what was done."""
+	incoming, store = Path(incoming), Path(store)
+	files = sorted(incoming.glob("slim_*.pkl")) if incoming.exists() else []
+	if len(files) < min_games:
+		return {"games": 0}
+	rng = rng if rng is not None else np.random.default_rng()
+	groups = []
+	for path in files:
+		try:
+			groups += game_groups(_load_game(path), path.stem, config, empire, labels, rng)
+		except Exception as error:  # noqa: BLE001 (a game that does not read: dropped)
+			print(f"critic store: {path.name} skipped ({type(error).__name__}: {str(error)[:120]})", flush=True)
+	if not groups:
+		for path in files:
+			path.unlink(missing_ok=True)
+		return {"games": 0}
+	blocks = sorted(store.glob("block_*.pkl"))
+	number = max([int(b.stem.split("_")[1]) for b in blocks] + [-1]) + 1
+	write_block(store / f"block_{number:05d}.pkl", [groups[i] for i in rng.permutation(len(groups))])
+	retired, freed = [], 0
+	for old in blocks:  # (the oldest first, by number: as many game-days out as came in)
+		if freed >= len(groups) or len(blocks) - len(retired) <= 1:
+			break
+		freed += len(read_block(old))
+		old.unlink(missing_ok=True)
+		retired.append(old.name)
+	for path in files:
+		path.unlink(missing_ok=True)
+	return {"games": len(files), "game_days": len(groups), "block": number, "retired": retired}
+
+
+def add_own_block(folder, games, version, config, empire=EmpireConfig(), labels=None, rng=None, keep_updates=10):
+	"""An update's own games as a replay block (two choices a player-day, real-outcome labels: game_groups' keep 2),
+	the replay holding the newest `keep_updates` updates' blocks. games: (game id, Game) pairs."""
+	folder = Path(folder)
+	folder.mkdir(parents=True, exist_ok=True)
+	rng = rng if rng is not None else np.random.default_rng()
+	groups = []
+	for game_id, game in games:
+		try:
+			groups += game_groups(game, game_id, config, empire, labels, rng, keep=2)
+		except Exception as error:  # noqa: BLE001 (a game whose labels fail: not replayed)
+			print(f"critic replay: {game_id} skipped ({type(error).__name__}: {str(error)[:120]})", flush=True)
+	if groups:
+		write_block(folder / f"block_{int(version):06d}.pkl", [groups[i] for i in rng.permutation(len(groups))])
+	blocks = sorted(folder.glob("block_*.pkl"))
+	for old in blocks[:-keep_updates]:
+		old.unlink(missing_ok=True)
+	return {"games": len(games), "game_days": len(groups), "blocks": min(len(blocks), keep_updates)}

@@ -266,6 +266,67 @@ def host_available_gb():
 	return float("nan")
 
 
+REPLAY_UPDATES = 10  # the own replay's updates kept (config.critic_replay)
+REPLAY_MIN_BLOCKS = 2  # the replay used from this many updates' blocks (before: this update's own rows, as without it)
+
+
+def feed_critic_replay(learner, played):
+	"""config.critic_replay: this update's own games as a replay block (critic_store.add_own_block: two choices a
+	player-day, real-outcome labels), the newest REPLAY_UPDATES kept. Never the run's end."""
+	folder = getattr(learner.config, "critic_replay", "") if getattr(learner, "critic", None) is not None else ""
+	if not folder or not played:
+		return None
+	try:
+		from .critic_store import add_own_block
+
+		done = add_own_block(folder, [(f"v{learner.version}g{i}", game) for i, game in enumerate(played)], learner.version, learner.config, learner.empire, getattr(learner, "labels", None), keep_updates=REPLAY_UPDATES)
+		print(f"campaign critic replay: {done['games']} games, {done['game_days']} game-days as block v{learner.version}; {done['blocks']} blocks kept", flush=True)
+		return done
+	except Exception as error:  # noqa: BLE001 (a diagnostic part: the critic trains on this update's rows without it)
+		print(f"campaign: FAILURE: the critic replay's block failed ({type(error).__name__}: {str(error)[:200]})", flush=True)
+		return None
+
+
+def critic_replay_store(learner):
+	"""The replay's CriticStore once REPLAY_MIN_BLOCKS blocks exist (made once, it reads new blocks as they come)."""
+	folder = getattr(learner.config, "critic_replay", "") if getattr(learner, "critic", None) is not None else ""
+	if not folder:
+		return None
+	if getattr(learner, "_critic_replay", None) is None:
+		if len(list(Path(folder).glob("block_*.pkl"))) < REPLAY_MIN_BLOCKS:
+			return None
+		from .critic_store import CriticStore
+
+		learner._critic_replay = CriticStore(folder)
+	return learner._critic_replay
+
+
+def feed_critic_store(learner):
+	"""config.critic_incoming: the NK2 games arrived as a fresh block of the critic store (critic_store.ingest_incoming,
+	at this update's empire, its oldest training block retired); none for an hour: one line. Never the run's end."""
+	incoming = getattr(learner.config, "critic_incoming", "")
+	store = getattr(learner.config, "critic_store", "")
+	if not incoming or not store or getattr(learner, "critic_store", None) is None:
+		return None
+	try:
+		from .critic_store import ingest_incoming
+
+		done = ingest_incoming(incoming, store, learner.config, learner.empire, getattr(learner, "labels", None))
+	except Exception as error:  # noqa: BLE001
+		print(f"campaign: FAILURE: the critic store's intake failed ({type(error).__name__}: {str(error)[:200]})", flush=True)
+		return None
+	now = time.time()
+	if done.get("games"):
+		learner._store_fed = now
+		print(f"campaign critic store: {done['games']} NK2 games in, {done['game_days']} game-days as block {done['block']}; retired {done['retired']}", flush=True)
+	elif now - getattr(learner, "_store_fed", now) > 3600 and now - getattr(learner, "_store_quiet_said", 0) > 3600:
+		learner._store_quiet_said = now
+		print("campaign critic store: no NK2 games in for an hour: the store cycles what it has", flush=True)
+	if not hasattr(learner, "_store_fed"):
+		learner._store_fed = now
+	return done
+
+
 def store_empire_matches(meta, empire):
 	"""The critic store's labels (meta.json's empire, critic_store.py) were built at this empire."""
 	import dataclasses
@@ -1171,6 +1232,7 @@ class CampaignLearner:
 		self._relabel_waiting()
 		memory.append(("updated", rss_gb()))
 		marks.append(("updated", time.perf_counter()))
+		feed_critic_replay(self, played)  # (config.critic_replay: before the trim strips the games' inputs)
 		features = getattr(self.model, "features", None)
 		if features is not None and hasattr(features, "correction_values"):  # (2026-11-15: the new bounded corrections, each update)
 			values = features.correction_values()
@@ -1575,6 +1637,12 @@ class CampaignLearner:
 		batch.update({name: np.concatenate([part[name] for part in parts]) for name in ("rivals", "present", "share_logit")})
 		share = float(getattr(self.config, "critic_pool_share", 0.5))
 		store = getattr(self, "critic_store", None)
+		feed_critic_store(self)  # (config.critic_incoming: the NK2 games arrived since, as a fresh block)
+		replay = critic_replay_store(self)
+		if replay is not None:  # (our own rows by game-days over the newest updates' games, about this update's count)
+			from .critic_store import assemble
+
+			batch["replay"] = assemble(replay.take(len(rows)), rng=np.random.default_rng())
 		want = int(round(len(rows) * share / max(1e-6, 1.0 - share))) if (self.critic_pool_files or store is not None) and share > 0 else 0
 		if store is not None:  # (whole game-day groups up to the share; the rest of a block opens the next update)
 			from .critic_store import assemble
@@ -2078,7 +2146,7 @@ CRITIC_LINE = (  # (the log's "campaign critic:" line; _raw: the cross-entropy b
 	"critic_loss_own_first", "critic_loss_own_last", "critic_loss_own_mean", "critic_loss_raw_own_mean",
 	"critic_loss_pool_first", "critic_loss_pool_last", "critic_loss_pool_mean", "critic_loss_raw_pool_mean", "critic_loss_pool_heldout",
 	"critic_loss_visible_own_mean", "critic_loss_visible_pool_mean", "critic_loss_visible_pool_heldout",
-	"critic_rows_own", "critic_rows_pool", "critic_rows_pool_heldout", "critic_steps_own", "critic_steps_pool", "critic_oom_retries",
+	"critic_rows_own", "critic_rows_own_replay", "critic_rows_pool", "critic_rows_pool_heldout", "critic_steps_own", "critic_steps_pool", "critic_oom_retries",
 	"critic_grad_own", "critic_grad_pool", "critic_clipped_own", "critic_clipped_pool", "critic_own_weight", "card_free_gb", "host_available_gb",
 	"link_loss", "policy", "last_kl", "kl_target",
 )

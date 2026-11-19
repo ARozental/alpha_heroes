@@ -1,6 +1,8 @@
 """The critic's game-day store (campaign_model/critic_store.py; e5 for the user, 2026-11-18): rivals inside the group at
 the rival's last earlier-day row, rival-only rows never in a step, blocks over many games, a pass sees each group once."""
 import copy
+
+import pytest
 import dataclasses
 
 import numpy as np
@@ -118,3 +120,131 @@ def test_the_learner_takes_game_days_to_its_share_and_refuses_a_store_of_another
 	learner.empire = dataclasses.replace(EmpireConfig(), no_town_factor=0.3)
 	batch = CampaignLearner._critic_batch(learner, parts, list(range(10)))
 	assert batch["pool"] is None and batch["pool_heldout"] is None
+
+
+def test_own_replay_groups_keep_two_choices_and_a_use_draws_one_with_its_rivals():
+	from campaign_model.critic_store import choose
+
+	game = small_game(days=5, per_day=3)
+	groups = game_groups(game, "own", CHANGE, rng=np.random.default_rng(3), keep=2)
+	full = privileged_rivals(game, np.ones(len(game.decisions), dtype=bool), 0)
+	index = {id(d): i for i, d in enumerate(game.decisions)}
+	seen = set()
+	for g in groups:
+		assert g["trained"] == 4 and [len(c) for c in g["choices"]] == [2, 2]
+		for draw in range(6):
+			one = choose(g, np.random.default_rng(draw))
+			assert one["trained"] == 2 and {d.color for d in one["rows"][:2]} == {"RED", "BLUE"}
+			for k in range(2):
+				i = index[id(one["rows"][k])]
+				seen.add(i)
+				for slot, r in enumerate(one["rivals"][k]):
+					want = full["rivals"][i, slot]
+					assert (r == -1) if want < 0 else (one["rows"][r] is game.decisions[want])
+	assert len(seen) > 10  # (both choices of a player-day met over the draws)
+
+
+def test_v_end_labels_follow_end_labels_real_at_the_cap_none_at_a_time_limit():
+	"""(e5's correction, 2026-11-18) a game that reached its day cap: its rows carry their share at the cap; a game
+	stopped by the time limit before its cap: no V_end label."""
+	capped = small_game(days=4)
+	capped.days = 4
+	stopped = small_game(days=4)
+	stopped.days = 30
+	for game, labelled in ((capped, True), (stopped, False)):
+		for g in game_groups(game, "g", CHANGE, rng=np.random.default_rng(5), keep=2):
+			assert bool(np.all(np.isfinite(g["end"]))) == labelled
+
+
+def test_incoming_games_become_a_fresh_block_and_retire_the_oldest_never_the_held_out(tmp_path):
+	import pickle
+
+	from campaign_model.critic_store import heldout_block, ingest_incoming
+
+	store, incoming = tmp_path / "store", tmp_path / "incoming"
+	games = [(f"g{i}", small_game(days=3)) for i in range(30)]
+	build_store(games, store, CHANGE, blocks=3, seed=9)
+	heldout_block(games[:3], store / "heldout.pkl", CHANGE, rows=6, seed=10)
+	before = sorted(p.name for p in store.glob("block_*.pkl"))
+	assert ingest_incoming(incoming, store, CHANGE) == {"games": 0}  # (nothing in: nothing done, no wait)
+	incoming.mkdir()
+	for i in range(12):
+		with open(incoming / f"slim_new{i}.pkl", "wb") as f:
+			pickle.dump(small_game(days=3), f)
+	done = ingest_incoming(incoming, store, CHANGE, rng=np.random.default_rng(11))
+	after = sorted(p.name for p in store.glob("block_*.pkl"))
+	assert done["games"] == 12 and done["game_days"] == 36 and f"block_{done['block']:05d}.pkl" in after
+	assert done["retired"] and all(r in before for r in done["retired"]) and done["retired"][0] == before[0]
+	assert (store / "heldout.pkl").exists() and not list(incoming.glob("slim_*.pkl"))
+	fresh = read_block(store / f"block_{done['block']:05d}.pkl")
+	assert {g["game"] for g in fresh} == {f"slim_new{i}" for i in range(12)}
+
+
+def test_the_own_replay_keeps_the_newest_updates_and_the_store_reads_new_blocks(tmp_path):
+	from campaign_model.critic_store import add_own_block
+
+	for version in range(1, 14):
+		add_own_block(tmp_path, [(f"v{version}g{i}", small_game(days=3)) for i in range(3)], version, CHANGE, rng=np.random.default_rng(version), keep_updates=10)
+	names = sorted(p.name for p in tmp_path.glob("block_*.pkl"))
+	assert names == [f"block_{v:06d}.pkl" for v in range(4, 14)]
+	store = CriticStore(tmp_path, seed=1)
+	taken = assemble(store.take(40), rng=np.random.default_rng(2))
+	assert len(taken["train"]) >= 40 and len({d.day for d in taken["decisions"]}) >= 2
+	add_own_block(tmp_path, [("v14g0", small_game(days=3))], 14, CHANGE, rng=np.random.default_rng(14), keep_updates=10)
+	games = set()
+	for _ in range(30):
+		games |= {g["game"] for g in store.take(40)}
+	assert "v14g0" in games
+
+
+def test_with_a_replay_the_critics_own_steps_take_its_rows_and_the_policy_is_untouched():
+	from campaign_model.critic import critic_optimizer
+	from campaign_model.tests.test_critic import _update_setup
+	from campaign_model.tests.test_model import encoded
+	from campaign_model.tests.test_model_v2 import rich_inputs
+	from campaign_model.train import ppo_update
+
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=41)
+	x = rich_inputs(8, seed=41)
+	replay = assemble(game_groups(small_game(inputs=[encoded(x, b) for b in range(8)]), "own", CHANGE, rng=np.random.default_rng(1), keep=2), rng=np.random.default_rng(2))
+	results = []
+	for sample in (None, replay):
+		torch.manual_seed(9)
+		np.random.seed(9)
+		pol, crt = copy.deepcopy(policy), copy.deepcopy(critic)
+		crit = {"module": crt, "optimizer": critic_optimizer(crt, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None, "replay": sample}
+		metrics, _ = ppo_update(pol, torch.optim.Adam(pol.parameters(), lr=1e-3), decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, len(decisions)).astype(np.float32), critic=crit)
+		results.append((pol, crt, metrics))
+	assert "critic_rows_own_replay" not in results[0][2] and results[1][2]["critic_rows_own_replay"] == len(replay["train"])
+	assert np.isfinite(results[1][2]["link_loss"]) and results[1][2]["link_loss"] == pytest.approx(results[0][2]["link_loss"])
+	for (name, a), (_, b) in zip(results[0][0].named_parameters(), results[1][0].named_parameters()):
+		assert torch.equal(a, b), name  # (the replay reaches the critic alone)
+	assert any(not torch.equal(a, b) for a, b in zip(results[0][1].parameters(), results[1][1].parameters()))
+
+
+def test_the_learner_writes_replay_blocks_uses_them_from_the_second_and_takes_in_nk2_games(tmp_path):
+	import pickle
+	from types import SimpleNamespace
+
+	from campaign_model.empire import EmpireConfig
+	from campaign_model.learner import CampaignLearner, critic_replay_store, feed_critic_replay, feed_critic_store
+
+	replay_dir, store_dir, incoming = tmp_path / "replay", tmp_path / "store", tmp_path / "in"
+	build_store([(f"g{i}", small_game(days=3)) for i in range(20)], store_dir, CHANGE, blocks=2, seed=3)
+	config = CampaignConfig(share_target="change", critic_replay=str(replay_dir), critic_incoming=str(incoming), critic_store=str(store_dir), critic_pool_share=0.5)
+	learner = SimpleNamespace(config=config, critic=object(), critic_optimizer=None, version=7, empire=EmpireConfig(), labels=None, critic_pool_files=[], critic_store=CriticStore(store_dir, seed=4), critic_store_heldout=None, critic_store_meta={"empire": __import__("dataclasses").asdict(EmpireConfig())})
+	assert feed_critic_replay(learner, [small_game(days=3) for _ in range(4)])["game_days"] == 12
+	assert critic_replay_store(learner) is None  # (one block: this update's own rows, as without it)
+	learner.version = 8
+	feed_critic_replay(learner, [small_game(days=3) for _ in range(4)])
+	assert critic_replay_store(learner) is not None
+	parts = [{"rivals": np.full((10, 3), -1), "present": np.zeros((10, 3), np.float32), "share_logit": np.zeros(10, np.float32)}]
+	batch = CampaignLearner._critic_batch(learner, parts, list(range(10)))
+	assert len(batch["replay"]["train"]) >= 10 and len(batch["pool"]["train"]) >= 10
+	incoming.mkdir()
+	for i in range(3):
+		with open(incoming / f"slim_n{i}.pkl", "wb") as f:
+			pickle.dump(small_game(days=3), f)
+	done = feed_critic_store(learner)
+	assert done["games"] == 3 and not list(incoming.glob("*.pkl"))
+	assert feed_critic_store(learner) == {"games": 0}

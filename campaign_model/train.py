@@ -1283,6 +1283,13 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		pool_chunks = [perm[i : i + size] for i in range(0, len(perm), size)]
 		pool_iter = _prefetched(pool_chunks, decode_pool, device, threads=config.decode_threads)
 		stats["critic_rows_pool"] = int(len(trained))
+	replay = crit.get("replay")  # (our own games' replay, critic_store.add_own_block: then the own steps' rows, game-days over ~200 games)
+	replay_t = None
+	if replay is not None and len(replay.get("train", [])):
+		replay_t, r_hidden, r_phi, decode_replay, _ = pool_states(cm, replay, device, config, oom=crit.get("oom"))
+		r_perm = np.random.permutation(np.asarray(replay["train"], dtype=np.int64))
+		own_chunks = [r_perm[i : i + size] for i in range(0, len(r_perm), size)]
+		stats["critic_rows_own"] = stats["critic_rows_own_replay"] = int(len(r_perm))
 	cm.train()
 	losses = {name: [] for name in ("own", "pool", "visible_own", "visible_pool", "raw_own", "raw_pool")}
 	grads = {"own": [], "pool": []}  # (each step's gradient norm before the clip, by source: e5's own-rows weight question)
@@ -1295,16 +1302,17 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		down to 64 (e5, 2026-11-18: a size constant degrades, never drops an update)."""
 		try:
 			_, h, p = cm.trunk(x)
-			if name == "own":
+			if name == "own" and replay_t is None:
 				r, mk, sl = rivals[idx], mask[idx], share[idx]
 				raw = cm.head(h, hidden_all[r], mk, sl, rival_extra(p.detach().float(), phi_all[r], mk))
 				t, sv = targets_t[idx], share_valid[idx]
 				g, gv = (growth_t[idx], growth_valid[idx]) if growth_t is not None else (None, None)
 				e, ev = (end_t[idx], end_valid[idx]) if end_t is not None else (None, None)
-			else:
-				r, mk, sl = pool_t["rivals"][idx], pool_t["mask"][idx], pool_t["share_logit"][idx].float()
-				raw = cm.head(h, p_hidden[r], mk, sl, rival_extra(p.detach().float(), p_phi[r], mk))
-				t, sv, g, gv, e, ev = pool_t["targets"][idx], pool_t["share_valid"][idx], pool_t["growth"][idx], pool_t["growth_valid"][idx], pool_t["end"][idx], pool_t["end_valid"][idx]
+			else:  # (the store's rows, or the replay's as our own)
+				src_t, src_hidden, src_phi = (replay_t, r_hidden, r_phi) if name == "own" else (pool_t, p_hidden, p_phi)
+				r, mk, sl = src_t["rivals"][idx], src_t["mask"][idx], src_t["share_logit"][idx].float()
+				raw = cm.head(h, src_hidden[r], mk, sl, rival_extra(p.detach().float(), src_phi[r], mk))
+				t, sv, g, gv, e, ev = src_t["targets"][idx], src_t["share_valid"][idx], src_t["growth"][idx], src_t["growth_valid"][idx], src_t["end"][idx], src_t["end_valid"][idx]
 			out_p = cm.outputs(raw.float(), sl)
 			loss = critic_loss(out_p, p, t, sv, g, gv, e, ev, head_w, config.growth_weight)
 			with torch.no_grad():  # (the raw cross-entropy, logged for one restart so the series join: progress.csv)
@@ -1333,7 +1341,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			half = len(idx) // 2
 			step_rows(name, idx[:half], {k: v[:half] for k, v in x.items()})
 			step_rows(name, idx[half:], {k: v[half:] for k, v in x.items()})
-	own_iter = prefetch(own_chunks)
+	own_iter = _prefetched(own_chunks, decode_replay, device, threads=config.decode_threads) if replay_t is not None else prefetch(own_chunks)
 	sources = [("own", own_iter, len(own_chunks)), ("pool", pool_iter, len(pool_chunks))]
 	left = {name: count for name, _, count in sources}
 	while any(left.values()):
@@ -1343,7 +1351,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			left[name] -= 1
 			rows, inputs = next(it)
 			idx = torch.as_tensor(np.asarray(rows), device=device)
-			step_rows(name, idx, model_inputs(inputs) if name == "own" else inputs)
+			step_rows(name, idx, model_inputs(inputs) if name == "own" and replay_t is None else inputs)
 	cm.eval()
 	for it in (own_iter, pool_iter):  # (their decode threads ended)
 		if hasattr(it, "close"):
