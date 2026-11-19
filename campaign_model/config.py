@@ -339,21 +339,33 @@ class CampaignConfig:
 	# share kept constant pulls at full strength when the states already match): the balancer's link weight held at 1,
 	# link_weight alone sets it, the link's share a reading only; policy and foresight balanced between themselves
 	link_balanced: bool = True
-	critic_pool: str = ""  # a directory of all-NK2 games' rows (slim_*.pkl) for the critic alone; never the policy's or the link loss's
-	critic_pool_share: float = 0.5  # the pool's share of the critic's positions an update, at most
-	# The critic's NK2 game-day store (critic_store.py; e5 for the user, 2026-11-18): a folder of block_*.pkl, heldout.pkl
-	# and meta.json; set, it replaces critic_pool's whole-game samples (game-days over every game an update)
-	critic_store: str = ""
+	critic_pool_share: float = 0.5  # the NK2 stream's share of the critic's rows an update (nk2_rows 0: by this share of our own rows)
+	# The critic's Nullkiller2 games, made on the fly and each used once (the user, 2026-11-19: "there shouldn't be a pool at
+	# all! the IterableDataset should hold code to make them on the fly"; campaign_model/nk2_stream.py, supply.Games' kind
+	# "nk2"): nk2_games of them at once on this machine, nk2_remote loader workers for remote slots; each an all-Nullkiller2
+	# game of nk2_days, slimmed, its history checked, labelled at the learner's empire; an update takes nk2_rows trained rows
+	# (0: critic_pool_share of the update's rows, as the store's take was) of the buffer, leaving nk2_floor_games games' groups
+	# in it for mixing; the first nk2_heldout_games games are the fixed held-out (nk2_heldout_rows trained rows, saved);
+	# no game starts while the buffer holds nk2_buffer_cap_games games
+	nk2_stream: bool = False
+	nk2_games: int = 0
+	nk2_remote: int = 0
+	nk2_days: int = 56
+	nk2_rows: int = 0
+	nk2_floor_games: int = 125
+	nk2_heldout_games: int = 150
+	nk2_heldout_rows: int = 5000
+	nk2_buffer_cap_games: int = 300
+	nk2_keep_games: int = 0  # the first this many stream games' slim pickles kept in run_dir/campaign/nk2_kept (a ridge's rows)
+	# The run's stage (e5 for the user, 2026-11-19): "critic", the critic alone on the NK2 stream (no own games, no policy
+	# step, no link; an update when the stream holds a take above its floor); "joint", today's update
+	stage: str = "joint"
+	# One init (the user, 2026-11-19): a new run's critic body set to the policy's own tensors at construction
+	critic_body_from_policy: bool = False
 	# Our rows' weight in the critic's loss balanced toward parity per step with the NK2 store's (e5, 2026-11-18: their
 	# pre-clip gradient norms 0.05-0.08 against 1.2-1.3, our rows ~1.3% of the critic's movement): learner.balance_critic_own
 	critic_own_balance: bool = False
 	critic_own_cap: float = 32.0  # its weight's most (e5, 2026-11-18: ~4 if v49-v53 say too few own games fitted harder are the spikes' cause)
-	# Games feed the store (e5 for the user, 2026-11-18): critic_replay, a folder: each update's own games become a replay
-	# block (the newest 10 updates kept) and the critic's own steps' rows are drawn from it by game-days; critic_incoming,
-	# a folder: NK2-vs-NK2 games arriving there (slim_*.pkl) become a fresh block of critic_store, its oldest retired
-	critic_replay: str = ""
-	critic_replay_updates: int = 10  # the own replay's updates kept (e5, 2026-11-18: ~40 if too few own games fitted harder is the spikes' cause)
-	critic_incoming: str = ""
 	# What the share heads V2, V5, V7 forecast (the model's "value" output; V_end is our share at the end either way):
 	#   "share"   our share of all empires' value VALUE_OFFSETS days on (from 1 / players)
 	#   "change"  how much the logit of that share changes by then (labels.share_change_labels; the user's design,

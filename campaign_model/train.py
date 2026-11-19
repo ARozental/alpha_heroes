@@ -1234,7 +1234,24 @@ def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256):
 	return pool_t, p_hidden, p_phi, decode_pool, m
 
 
-def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, share, targets_t, share_valid, growth_t, growth_valid, end_t, end_valid, head_w, prefetch, model_inputs, device):
+def stream_head_weights(pool_t, p_phi, trained, head_scale, config, device):
+	"""campaign.stage "critic" (no own rows to measure them on; e5, 2026-11-19): head_scale's per-head weights from the NK2
+	stream rows' targets, the formula and memory of ppo_update's (the share's variance, the growth's on its 0..1 scale over
+	the value now, the end's); held weights (head_scale["frozen"]) as they are. (head_w, the running variances, the weights)."""
+	rows = torch.as_tensor(np.asarray(trained, dtype=np.int64), device=device)
+	measured = {"share": masked_variance(pool_t["targets"][rows], pool_t["share_valid"][rows]).tolist()}
+	now = p_phi[rows].clamp(min=PHI_FLOOR).log().unsqueeze(-1)
+	scaled = ((pool_t["growth"][rows] - now).clamp(-GROWTH_CAP, GROWTH_CAP) + GROWTH_CAP) / (2 * GROWTH_CAP)
+	measured["growth"] = masked_variance(scaled, pool_t["growth_valid"][rows]).tolist()
+	measured["end"] = masked_variance(pool_t["end"][rows].unsqueeze(-1), pool_t["end_valid"][rows].unsqueeze(-1)).tolist()
+	var = running(head_scale.get("var") or {}, measured, HEAD_SCALE_MEMORY)
+	weights = head_weights(var, float(head_scale.get("ramp", 1.0)), config.growth_weight)
+	if head_scale.get("frozen"):
+		weights = {name: list(values) for name, values in head_scale["frozen"].items()}
+	return {f"w:{name}": torch.tensor(values, dtype=torch.float32, device=device) for name, values in weights.items() if name in measured}, var, weights
+
+
+def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, share, targets_t, share_valid, growth_t, growth_valid, end_t, end_valid, head_w, prefetch, model_inputs, device, head_scale=None):
 	"""The separate critic's steps an update (config.critic_net): one pass over its rows of this update (one decision drawn
 	per player-day) and the NK2 pool's (crit["pool"], at most config.critic_pool_share of its positions), in minibatches
 	of config.critic_batch, alternating; each row's rivals' states and Phi as the update started (no gradient through
@@ -1247,14 +1264,14 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 	own_chunks = [order[i : i + size] for i in range(0, len(order), size)]
 	pool = crit.get("pool")
 	pool_iter, pool_chunks, pool_t = iter(()), [], None
-	stats = {"critic_rows_own": int(len(order)), "critic_rows_pool": 0}
+	stats = {"critic_rows_own": int(len(order)), "critic_rows_pool": 0} if len(order) else {"critic_rows_pool": 0}
 	heldout = crit.get("pool_heldout")
 	free = card_free_gb(device)
 	stats["card_free_gb"] = free
 	thin = free == free and free < CARD_FREE_THIN_GB  # (the held-out passes 128 rows a call, no after-read)
 	def read_heldout(held, suffix, heads_name):
 		"""A held-out block's readings before the steps (the critic never trains on it): unexplained, each head's, the loss;
-		the visible head's the same; under critic_*_pool_heldout<suffix> (the pool's "", the fresh NK2 games' "_fresh")."""
+		the visible head's the same; under critic_*_pool_heldout<suffix> (the NK2 stream's held-out: "")."""
 		h_t, h_hidden, h_phi, _, h_m, h_players = pool_states(cm, held, device, config, oom=crit.get("oom"), players=True, chunk=128 if thin else 256)
 		h_out = critic_outputs(cm, h_hidden, h_phi, h_t["rivals"], h_t["mask"], h_t["share_logit"].float())
 		h_rows = torch.arange(h_m, device=device)
@@ -1272,11 +1289,6 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 				stats[f"critic_loss_visible_pool_heldout{suffix}"] = float(critic_loss(h_free, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight, share_now=h_sl))
 		stats[f"critic_rows_pool_heldout{suffix}"] = int(h_m)
 
-	if heldout is not None and len(heldout["decisions"]):  # (e5, 2026-11-18: the pool's fit on games the critic never trains on)
-		read_heldout(heldout, "", "heldout")
-	fresh_held = crit.get("pool_heldout_fresh")  # (the fresh NK2 games' own held-out, e5 for the user 2026-11-18: never joined to the pool's)
-	if fresh_held is not None and len(fresh_held["decisions"]):
-		read_heldout(fresh_held, "_fresh", "heldout_fresh")
 	if pool is not None and len(pool["decisions"]):
 		pool_t, p_hidden, p_phi, decode_pool, m = pool_states(cm, pool, device, config, oom=crit.get("oom"))
 		p_out = critic_outputs(cm, p_hidden, p_phi, pool_t["rivals"], pool_t["mask"], pool_t["share_logit"].float())
@@ -1284,25 +1296,23 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		if hasattr(cm, "free"):
 			with torch.no_grad():
 				stats["critic_unexplained_visible_pool"] = critic_unexplained(cm.free(p_hidden), torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
-		# (the store's samples, critic_store.assemble: its rival-only rows feed states only, never a step)
+		# (the NK2 stream's groups, critic_store.assemble: their rival-only rows feed states only, never a step)
 		trained = np.asarray(pool["train"], dtype=np.int64) if pool.get("train") is not None else np.arange(m)
 		perm = np.random.permutation(trained)
 		pool_chunks = [perm[i : i + size] for i in range(0, len(perm), size)]
 		pool_iter = _prefetched(pool_chunks, decode_pool, device, threads=config.decode_threads)
 		stats["critic_rows_pool"] = int(len(trained))
-	replay = crit.get("replay")  # (our own games' replay, critic_store.add_own_block: then the own steps' rows, game-days over ~200 games)
-	replay_t = None
-	if replay is not None and len(replay.get("train", [])):
-		replay_t, r_hidden, r_phi, decode_replay, _ = pool_states(cm, replay, device, config, oom=crit.get("oom"))
-		r_perm = np.random.permutation(np.asarray(replay["train"], dtype=np.int64))
-		own_chunks = [r_perm[i : i + size] for i in range(0, len(r_perm), size)]
-		stats["critic_rows_own"] = stats["critic_rows_own_replay"] = int(len(r_perm))
+		if head_w is None and head_scale is not None:  # (campaign.stage "critic": the heads' weights from the stream's rows)
+			head_w, stats["head_var"], stats["head_weights"] = stream_head_weights(pool_t, p_phi, trained, head_scale, config, device)
+	if heldout is not None and len(heldout["decisions"]):  # (e5, 2026-11-18: the pool's fit on games the critic never trains on; after the stream's states, for its head weights)
+		read_heldout(heldout, "", "heldout")
 	cm.train()
 	losses = {name: [] for name in ("own", "pool", "visible_own", "visible_pool", "raw_own", "raw_pool")}
 	grads = {"own": [], "pool": []}  # (each step's gradient norm before the clip, by source: e5's own-rows weight question)
 	sequence = []  # ((source, its loss) of each step in order)
 	own_weight = float(crit.get("own_weight", 1.0) or 1.0)  # (learner.balance_critic_own's)
-	stats["critic_own_weight"] = own_weight
+	if len(order):  # (no own rows, campaign.stage "critic": no own readings at all)
+		stats["critic_own_weight"] = own_weight
 	oom = crit.get("oom") if isinstance(crit.get("oom"), dict) else {"retries": 0}
 
 	def step_rows(name, idx, x):
@@ -1310,17 +1320,16 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		down to 64 (e5, 2026-11-18: a size constant degrades, never drops an update)."""
 		try:
 			_, h, p = cm.trunk(x)
-			if name == "own" and replay_t is None:
+			if name == "own":
 				r, mk, sl = rivals[idx], mask[idx], share[idx]
 				raw = cm.head(h, hidden_all[r], mk, sl, rival_extra(p.detach().float(), phi_all[r], mk))
 				t, sv = targets_t[idx], share_valid[idx]
 				g, gv = (growth_t[idx], growth_valid[idx]) if growth_t is not None else (None, None)
 				e, ev = (end_t[idx], end_valid[idx]) if end_t is not None else (None, None)
-			else:  # (the store's rows, or the replay's as our own)
-				src_t, src_hidden, src_phi = (replay_t, r_hidden, r_phi) if name == "own" else (pool_t, p_hidden, p_phi)
-				r, mk, sl = src_t["rivals"][idx], src_t["mask"][idx], src_t["share_logit"][idx].float()
-				raw = cm.head(h, src_hidden[r], mk, sl, rival_extra(p.detach().float(), src_phi[r], mk))
-				t, sv, g, gv, e, ev = src_t["targets"][idx], src_t["share_valid"][idx], src_t["growth"][idx], src_t["growth_valid"][idx], src_t["end"][idx], src_t["end_valid"][idx]
+			else:  # (the NK2 stream's rows)
+				r, mk, sl = pool_t["rivals"][idx], pool_t["mask"][idx], pool_t["share_logit"][idx].float()
+				raw = cm.head(h, p_hidden[r], mk, sl, rival_extra(p.detach().float(), p_phi[r], mk))
+				t, sv, g, gv, e, ev = pool_t["targets"][idx], pool_t["share_valid"][idx], pool_t["growth"][idx], pool_t["growth_valid"][idx], pool_t["end"][idx], pool_t["end_valid"][idx]
 			out_p = cm.outputs(raw.float(), sl)
 			loss = critic_loss(out_p, p, t, sv, g, gv, e, ev, head_w, config.growth_weight)
 			with torch.no_grad():  # (the raw cross-entropy, logged for one restart so the series join: progress.csv)
@@ -1350,7 +1359,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			half = len(idx) // 2
 			step_rows(name, idx[:half], {k: v[:half] for k, v in x.items()})
 			step_rows(name, idx[half:], {k: v[half:] for k, v in x.items()})
-	own_iter = _prefetched(own_chunks, decode_replay, device, threads=config.decode_threads) if replay_t is not None else prefetch(own_chunks)
+	own_iter = prefetch(own_chunks)
 	sources = [("own", own_iter, len(own_chunks)), ("pool", pool_iter, len(pool_chunks))]
 	left = {name: count for name, _, count in sources}
 	while any(left.values()):
@@ -1360,7 +1369,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			left[name] -= 1
 			rows, inputs = next(it)
 			idx = torch.as_tensor(np.asarray(rows), device=device)
-			step_rows(name, idx, model_inputs(inputs) if name == "own" and replay_t is None else inputs)
+			step_rows(name, idx, model_inputs(inputs) if name == "own" else inputs)
 	cm.eval()
 	for it in (own_iter, pool_iter):  # (their decode threads ended)
 		if hasattr(it, "close"):

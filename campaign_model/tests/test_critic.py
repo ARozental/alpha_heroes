@@ -688,10 +688,9 @@ def test_the_representative_twelve_are_balanced_and_charted_on_one_basis(tmp_pat
 	assert tracked("campaign_eval_rep12/phi_own") is None
 
 
-def test_the_fresh_held_out_is_read_apart_from_the_pools_and_never_trained_on():
-	"""(e5 for the user, 2026-11-18) crit["pool_heldout_fresh"]: the same readings as the pool's held-out under
-	*_pool_heldout_fresh (unexplained, the loss, each head's, the visible head's), never joined to the pool's, its rows
-	never in a step."""
+def test_the_held_out_is_read_every_update_and_never_trained_on():
+	"""(e5 for the user, 2026-11-18/19) crit["pool_heldout"], the NK2 stream's fixed held-out: its readings under
+	*_pool_heldout (unexplained, the loss, each head's, the visible head's), its rows never in a step."""
 	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=17)
 	n = len(decisions)
 	held = {"decisions": decisions, "decode": decode, **{k: v.copy() for k, v in none.items()}, "targets": targets, "growth": np.full((n, c.N_VALUE_OFFSETS), np.nan, np.float32), "end": np.full(n, 0.3, np.float32)}
@@ -701,18 +700,18 @@ def test_the_fresh_held_out_is_read_apart_from_the_pools_and_never_trained_on():
 		torch.manual_seed(9)
 		np.random.seed(9)
 		optimizer = torch.optim.Adam(policy_.parameters(), lr=1e-3)
-		crit = {"module": critic_, "optimizer": critic_optimizer(critic_, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None, "pool_heldout": None, "pool_heldout_fresh": fresh}
+		crit = {"module": critic_, "optimizer": critic_optimizer(critic_, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None, "pool_heldout": fresh}
 		metrics, _ = ppo_update(policy_, optimizer, decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, n).astype(np.float32), critic=crit)
 		return metrics
 
 	m = run(policy, critic, held)
-	for key in ("critic_unexplained_pool_heldout_fresh", "critic_loss_pool_heldout_fresh", "critic_unexplained_visible_pool_heldout_fresh", "critic_loss_visible_pool_heldout_fresh"):
+	for key in ("critic_unexplained_pool_heldout", "critic_loss_pool_heldout", "critic_unexplained_visible_pool_heldout", "critic_loss_visible_pool_heldout"):
 		assert np.isfinite(m[key]), key
-	assert m["critic_rows_pool_heldout_fresh"] == n and "critic_unexplained_pool_heldout" not in m  # (not the pool's)
-	assert any(k.startswith("critic_heads/unexplained_") and k.endswith("_heldout_fresh") for k in m)
-	assert any(k.startswith("critic_heads/unexplained_visible_") and k.endswith("_heldout_fresh") for k in m)
+	assert m["critic_rows_pool_heldout"] == n
+	assert any(k.startswith("critic_heads/unexplained_") and k.endswith("_heldout") for k in m)
+	assert any(k.startswith("critic_heads/unexplained_visible_") and k.endswith("_heldout") for k in m)
 	without = run(p0, c0, None)
-	assert "critic_unexplained_pool_heldout_fresh" not in without
+	assert "critic_unexplained_pool_heldout" not in without
 	for (name, a), (_, b) in zip(critic.named_parameters(), c0.named_parameters()):
 		assert torch.equal(a, b), name
 
@@ -727,3 +726,25 @@ def test_the_own_weights_cap_is_a_setting():
 		one = SimpleNamespace(config=CampaignConfig(critic_own_balance=True, critic_own_cap=cap), critic_own_weight=start)
 		balance_critic_own(one, {"critic_grad_own": 0.1, "critic_grad_pool": 1.0})  # (own far under parity: up)
 		assert one.critic_own_weight == pytest.approx(want), (cap, start)
+
+
+def test_one_init_the_critics_body_is_the_policys_tensor_for_tensor():
+	"""(the user, 2026-11-19: "on batch 0 I expect the shared layer to be identical") learner.body_from_policy: every one
+	of the critic body's tensors the policy's at construction, at the small dims and the run's own (the defaults), copies
+	(a critic step leaves the policy as it is)."""
+	from campaign_model.learner import body_from_policy
+
+	for cfg in (CampaignConfig(**SMALL, critic_net=True), CampaignConfig(model_architecture="v2", share_target="change", critic_net=True)):
+		torch.manual_seed(7)
+		policy = build_model(model_kwargs(cfg))
+		critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+		theirs = policy.state_dict()
+		assert any(not torch.equal(v, theirs[k]) for k, v in critic.body.state_dict().items() if v.is_floating_point())  # (two inits before)
+		n = body_from_policy(critic, policy)
+		ours = critic.body.state_dict()
+		assert n == len(ours) and all(torch.equal(v, theirs[k]) for k, v in ours.items())
+		first = next(name for name, p in critic.body.named_parameters() if p.requires_grad)
+		before = theirs[first].clone()
+		with torch.no_grad():
+			dict(critic.body.named_parameters())[first].add_(1.0)
+		assert torch.equal(policy.state_dict()[first], before)

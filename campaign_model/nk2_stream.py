@@ -71,6 +71,7 @@ class NK2Stream:
 		self.rng = np.random.default_rng(seed)
 		self.lock = threading.Lock()
 		self.buffer, self.in_buffer = [], Counter()  # groups; groups of each game still in the buffer
+		self.buffer_rows = 0  # (the buffer's trained rows: room_rows)
 		self.pending, self.heldout = {}, None  # the held-out's games while it fills; its groups once fixed
 		self.games_seen, self.group_counts = 0, []  # (games put; groups a game, for the floor in groups)
 		self.counts = Counter()  # since the last reading: games in, dropped by the history check, held out
@@ -94,6 +95,7 @@ class NK2Stream:
 					self._fix_heldout()
 				return
 			self.buffer.extend(groups)
+			self.buffer_rows += sum(int(g["trained"]) for g in groups)
 			self.in_buffer[key] += len(groups)
 			self.counts["games_in"] += 1
 
@@ -120,6 +122,16 @@ class NK2Stream:
 				pickle.dump(chosen, f, protocol=pickle.HIGHEST_PROTOCOL)
 			part.rename(self.heldout_path)
 
+	def room_rows(self):
+		"""About the trained rows a take may have now: the buffer's above its floor (floor_games' groups at the mean
+		groups a game, each at the buffer's mean trained rows a group)."""
+		with self.lock:
+			if not self.buffer:
+				return 0
+			per_game = float(np.mean(self.group_counts)) if self.group_counts else 0.0
+			room = len(self.buffer) - int(round(self.floor_games * per_game))
+			return int(max(0, room) * self.buffer_rows / len(self.buffer))
+
 	def buffer_games(self):
 		with self.lock:
 			return len(self.in_buffer)
@@ -140,6 +152,7 @@ class NK2Stream:
 					chosen.append(self.buffer[i])
 					keep[i] = False
 					taken += self.buffer[i]["trained"]
+			self.buffer_rows -= taken
 			for g in chosen:
 				self.in_buffer[g["game"]] -= 1
 				if self.in_buffer[g["game"]] <= 0:

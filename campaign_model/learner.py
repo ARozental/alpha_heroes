@@ -33,7 +33,6 @@ import shutil
 import threading
 import time
 import traceback
-import zlib
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -258,6 +257,46 @@ def value_shared_now(config, version):
 
 CRITIC_OWN_STEP = 1.25  # the own rows' weight moves at most this factor an update (the loss shares' step)
 CRITIC_OWN_CAP = 32.0  # (the default of config.critic_own_cap)
+CRITIC_KEEP_EVERY = 20  # (campaign.stage "critic": a checkpoint_<v> kept every this many updates, the critic's readings at 20, 40, 80, 160)
+CRITIC_PROGRESS = (  # (critic_progress.csv's columns, campaign.stage "critic": the stop rule's and the reports' readings)
+	"critic_rows_pool", "critic_steps_pool", "critic_loss_pool_mean", "critic_loss_visible_pool_mean", "critic_loss_pool_heldout", "critic_loss_visible_pool_heldout",
+	"critic_loss_pool_first", "critic_loss_pool_last", "critic_unexplained_pool", "critic_unexplained_pool_heldout", "critic_unexplained_visible_pool_heldout",
+	"critic_unexplained_pool_heldout_after", "critic_grad_pool", "critic_clipped_pool", "critic_oom_retries", "card_free_gb", "host_available_gb",
+	"nk2_games_in", "nk2_dropped", "nk2_held_out", "nk2_games_per_minute", "nk2_buffer_before", "nk2_buffer_after", "nk2_rows_taken", "nk2_rows_wanted",
+)
+
+
+def body_from_policy(critic, policy):
+	"""The critic's body (a CampaignModelV2 at the policy's dims) set to the policy's own tensors, key for key: one init
+	for the shared layers (the user, 2026-11-19: "on batch 0 I expect the shared layer to be identical"). Every body key
+	must be the policy's at its shape (else ValueError: two nets that cannot be identical). Returns the tensors copied."""
+	theirs, ours = policy.state_dict(), critic.body.state_dict()
+	wrong = [k for k, v in ours.items() if k not in theirs or theirs[k].shape != v.shape or theirs[k].dtype != v.dtype]
+	if wrong:
+		raise ValueError(f"the critic's body is not the policy's: {len(wrong)} tensors differ ({wrong[:4]})")
+	with torch.no_grad():  # (in place, past load_state_dict's hooks: a load with the reset markers at 0 re-draws buy_item)
+		for k, v in ours.items():
+			v.copy_(theirs[k])
+	after = critic.body.state_dict()
+	unequal = [k for k in ours if not torch.equal(after[k], theirs[k])]
+	if unequal:
+		raise ValueError(f"the critic's body differs from the policy's after the copy: {unequal[:4]}")
+	return len(ours)
+
+
+def write_critic_progress(learner, metrics, seconds):
+	"""campaign.stage "critic": one row of run/campaign/critic_progress.csv an update (version, time, seconds and
+	CRITIC_PROGRESS's readings; nan where missing). A reading: its error a line, never the run's end."""
+	try:
+		path = learner.out / "critic_progress.csv"
+		new = not path.exists()
+		with open(path, "a") as f:
+			if new:
+				f.write(",".join(("version", "time", "seconds") + CRITIC_PROGRESS) + "\n")
+			values = [float(metrics[k]) if isinstance(metrics.get(k), (int, float, bool, np.floating, np.integer)) else float("nan") for k in CRITIC_PROGRESS]
+			f.write(",".join([str(learner.version), f"{time.time():.0f}", f"{seconds:.1f}"] + [f"{v:.6g}" for v in values]) + "\n")
+	except Exception as error:  # noqa: BLE001
+		print(f"campaign: critic_progress.csv not written ({type(error).__name__}: {str(error)[:120]})", flush=True)
 
 
 def balance_critic_own(learner, metrics):
@@ -314,87 +353,6 @@ def host_available_gb():
 	except OSError:
 		pass
 	return float("nan")
-
-
-REPLAY_UPDATES = 10  # the own replay's updates kept by default (config.critic_replay_updates)
-REPLAY_MIN_BLOCKS = 2  # the replay used from this many updates' blocks (before: this update's own rows, as without it)
-
-
-def feed_critic_replay(learner, played):
-	"""config.critic_replay: this update's own games as a replay block (critic_store.add_own_block: two choices a
-	player-day, real-outcome labels), the newest config.critic_replay_updates kept. Never the run's end."""
-	folder = getattr(learner.config, "critic_replay", "") if getattr(learner, "critic", None) is not None else ""
-	if not folder or not played:
-		return None
-	try:
-		from .critic_store import add_own_block
-
-		done = add_own_block(folder, [(f"v{learner.version}g{i}", game) for i, game in enumerate(played)], learner.version, learner.config, learner.empire, getattr(learner, "labels", None), keep_updates=int(getattr(learner.config, "critic_replay_updates", REPLAY_UPDATES) or REPLAY_UPDATES))
-		print(f"campaign critic replay: {done['games']} games, {done['game_days']} game-days as block v{learner.version}; {done['blocks']} blocks kept", flush=True)
-		return done
-	except Exception as error:  # noqa: BLE001 (a diagnostic part: the critic trains on this update's rows without it)
-		print(f"campaign: FAILURE: the critic replay's block failed ({type(error).__name__}: {str(error)[:200]})", flush=True)
-		return None
-
-
-def critic_replay_store(learner):
-	"""The replay's CriticStore once REPLAY_MIN_BLOCKS blocks exist (made once, it reads new blocks as they come)."""
-	folder = getattr(learner.config, "critic_replay", "") if getattr(learner, "critic", None) is not None else ""
-	if not folder:
-		return None
-	if getattr(learner, "_critic_replay", None) is None:
-		if len(list(Path(folder).glob("block_*.pkl"))) < REPLAY_MIN_BLOCKS:
-			return None
-		from .critic_store import CriticStore
-
-		learner._critic_replay = CriticStore(folder)
-	return learner._critic_replay
-
-
-def feed_critic_store(learner):
-	"""config.critic_incoming: the NK2 games arrived as a fresh block of the critic store (critic_store.ingest_incoming,
-	at this update's empire, its oldest training block retired); none for an hour: one line. Never the run's end."""
-	incoming = getattr(learner.config, "critic_incoming", "")
-	store = getattr(learner.config, "critic_store", "")
-	if not incoming or not store or getattr(learner, "critic_store", None) is None:
-		return None
-	try:
-		from .critic_store import ingest_incoming
-
-		done = ingest_incoming(incoming, store, learner.config, learner.empire, getattr(learner, "labels", None))
-	except Exception as error:  # noqa: BLE001
-		print(f"campaign: FAILURE: the critic store's intake failed ({type(error).__name__}: {str(error)[:200]})", flush=True)
-		return None
-	now = time.time()
-	if done.get("games"):
-		learner._store_fed = now
-		print(f"campaign critic store: {done['games']} NK2 games in, {done['game_days']} game-days as block {done['block']}; retired {done['retired']}"
-			+ (f"; the store {done['store_game_days']} game-days in {done['store_blocks']} blocks" if "store_game_days" in done else "")
-			+ (f"; {done['heldout_fresh_set_aside']} set aside for the fresh held-out" if done.get("heldout_fresh_set_aside") else ""), flush=True)
-	if done.get("heldout_fresh_written"):  # (the fresh held-out complete: read from the next update on, fixed)
-		try:
-			from .critic_store import assemble, read_block
-
-			block = read_block(Path(store) / "heldout_fresh.pkl")
-			learner.critic_store_heldout_fresh = assemble(block)
-			print(f"campaign critic store: the fresh held-out written: {len(block)} game-days, {sum(g['trained'] for g in block)} trained rows, {len({g['game'] for g in block})} games; read every update from now on", flush=True)
-		except Exception as error:  # noqa: BLE001
-			print(f"campaign: FAILURE: the fresh held-out did not read ({type(error).__name__}: {str(error)[:200]})", flush=True)
-	elif now - getattr(learner, "_store_fed", now) > 3600 and now - getattr(learner, "_store_quiet_said", 0) > 3600:
-		learner._store_quiet_said = now
-		print("campaign critic store: no NK2 games in for an hour: the store cycles what it has", flush=True)
-	if not hasattr(learner, "_store_fed"):
-		learner._store_fed = now
-	return done
-
-
-def store_empire_matches(meta, empire):
-	"""The critic store's labels (meta.json's empire, critic_store.py) were built at this empire."""
-	import dataclasses
-
-	if not meta or "empire" not in meta:
-		return False
-	return json.loads(json.dumps(dataclasses.asdict(empire), default=str)) == json.loads(json.dumps(meta["empire"], default=str))
 
 
 def mirror_empire(critic_body, model):
@@ -647,19 +605,16 @@ class CampaignLearner:
 		# The separate critic (config.critic_net, critic.py): its own network and optimizer, saved beside the policy's in
 		# the checkpoint ("critic", "critic_optimizer"), never served; the policy's link_map trains toward its states
 		self.critic = self.critic_optimizer = None
-		self.critic_pool_files, self.critic_pool_heldout = [], []
-		self.critic_store = self.critic_store_heldout = self.critic_store_meta = None
-		if getattr(config, "critic_net", False) and getattr(config, "critic_store", ""):  # (critic_store.py: game-days over every game)
-			from .critic_store import CriticStore, assemble, read_block
+		# The critic's Nullkiller2 games, made on the fly by supply.Games' kind "nk2", each used once (nk2_stream.py; the
+		# user, 2026-11-19): its held-out fixed from the first games and saved beside the checkpoints (a restart reads it)
+		self.nk2_stream = self.nk2_heldout_batch = None
+		if getattr(config, "stage", "joint") == "critic" and not (getattr(config, "critic_net", False) and getattr(config, "nk2_stream", False) and int(getattr(config, "nk2_rows", 0)) > 0):
+			raise ValueError("campaign.stage critic needs campaign.critic_net, campaign.nk2_stream and campaign.nk2_rows > 0")
+		if getattr(config, "critic_net", False) and getattr(config, "nk2_stream", False):
+			from .nk2_stream import NK2Stream
 
-			folder = Path(config.critic_store)
-			self.critic_store_meta = json.loads((folder / "meta.json").read_text())
-			self.critic_store = CriticStore(folder)
-			held = folder / "heldout.pkl"
-			self.critic_store_heldout = assemble(read_block(held)) if held.exists() else None
-			fresh = folder / "heldout_fresh.pkl"  # (the fresh NK2 games' held-out, once it is written: critic_store._set_aside)
-			self.critic_store_heldout_fresh = assemble(read_block(fresh)) if fresh.exists() else None
-			print(f"campaign: the critic store {folder}: {self.critic_store_meta.get('train')}; held out {self.critic_store_meta.get('heldout')}", flush=True)
+			self.nk2_stream = NK2Stream(config.nk2_heldout_games, config.nk2_heldout_rows, config.nk2_floor_games, heldout_path=self.out / "nk2_heldout.pkl")
+			print(f"campaign: the critic's NK2 stream: {config.nk2_games} games at once here, {config.nk2_remote} loader workers for remote slots, {config.nk2_days} days a game; an update takes {config.nk2_rows or 'by critic_pool_share'} rows leaving {config.nk2_floor_games} games in the buffer, no game starts past {config.nk2_buffer_cap_games}; the held-out {'read from ' + str(self.out / 'nk2_heldout.pkl') if self.nk2_stream.heldout is not None else f'the first {config.nk2_heldout_games} games ({config.nk2_heldout_rows} rows)'}", flush=True)
 		if getattr(config, "critic_net", False):
 			from .critic import Critic, critic_kwargs, critic_optimizer, load_critic
 
@@ -669,21 +624,20 @@ class CampaignLearner:
 			set_advice_prior(self.critic.body, config, self.version)
 			mirror_empire(self.critic.body, self.model)
 			self.critic_optimizer = critic_optimizer(self.critic, config)
+			resumed_critic = False
 			if resume and latest.exists():
 				saved = torch.load(latest, map_location=device, weights_only=False)
+				resumed_critic = "critic" in saved
 				if "critic" in saved:
 					self.critic, self.critic_optimizer, added = load_critic(self.critic, config, saved["critic"], saved["critic_optimizer"])
 					self.critic_own_weight = min(float(saved.get("critic_own_weight", 1.0)), float(getattr(config, "critic_own_cap", CRITIC_OWN_CAP)))  # (a lowered cap from the first update)
 					print(f"campaign: the critic resumed ({sum(p.numel() for p in self.critic.parameters())} parameters){f'; new, from 0: {len(added)} tensors ({added[0].split(chr(46))[0]}), its own optimizer group' if added else ''}", flush=True)
 				del saved
 			self.model.link_outputs = True
-			if getattr(config, "critic_pool", ""):
-				files = sorted(Path(config.critic_pool).glob("slim_*.pkl"))
-				# (e5, 2026-11-18: a tenth of the pool's games held out, never trained on, by their names: the pool's
-				# fit measured on them, critic_unexplained_pool_heldout; the trained pool's reading is not held out)
-				self.critic_pool_heldout = [p for p in files if zlib.crc32(p.name.encode()) % 10 == 0]
-				self.critic_pool_files = [p for p in files if zlib.crc32(p.name.encode()) % 10 != 0]
-			print(f"campaign: the critic network: {self.critic_kwargs}, {sum(p.numel() for p in self.critic.parameters())} parameters; the NK2 pool {len(self.critic_pool_files)} games trained on, {len(self.critic_pool_heldout)} held out ({getattr(config, 'critic_pool', '') or 'none'})", flush=True)
+			if getattr(config, "critic_body_from_policy", False) and not resumed_critic:  # (one init: the user, 2026-11-19)
+				copied = body_from_policy(self.critic, self.model)
+				print(f"campaign: the critic's body set to the policy's shared layers, {copied} tensors (one init: identical at batch 0)", flush=True)
+			print(f"campaign: the critic network: {self.critic_kwargs}, {sum(p.numel() for p in self.critic.parameters())} parameters", flush=True)
 		if getattr(config, "nk2_inputs", False) or config.nk2_prior or config.nk2_prior_fallback or config.nk2_label_prior or config.nk2_follow or not getattr(config, "nk2_teacher", True):
 			print(f"campaign: schema 19: Nullkiller2's view as inputs {'on' if getattr(config, 'nk2_inputs', False) else 'off'} (off in {getattr(config, 'nk2_input_dropout', 0.0):g} of the training games), its own choice followed at a chance of {config.nk2_follow:g}, the prior on it {config.nk2_label_prior:g}, on its best candidate {config.nk2_prior:g} (fallback {config.nk2_prior_fallback:g}), the teacher's loss {'on' if getattr(config, 'nk2_teacher', True) else 'OFF'}", flush=True)
 		if stale_clips(self.grad_clips, config.grad_clip_since):  # (a recalibration: config.grad_clip_since)
@@ -935,7 +889,9 @@ class CampaignLearner:
 			return len(self.finished)
 
 	def ready(self):
-		"""Whether an update's games are in (what _take would take)."""
+		"""Whether an update's games are in (what _take would take); campaign.stage "critic": the NK2 stream's take."""
+		if getattr(self.config, "stage", "joint") == "critic":
+			return CampaignLearner.critic_ready(self)
 		with self.lock:
 			return take_count(self.finished, self.config) is not None
 
@@ -1045,6 +1001,8 @@ class CampaignLearner:
 
 	def _step(self, epoch):
 		"""One update if its games are in (the battle learner calls this between its updates); True if it ran."""
+		if getattr(self.config, "stage", "joint") == "critic":  # (the critic alone on the NK2 stream: _critic_step)
+			return CampaignLearner._critic_step(self, epoch)
 		games = self._take()
 		if games is None:
 			return False
@@ -1298,7 +1256,6 @@ class CampaignLearner:
 		self._relabel_waiting()
 		memory.append(("updated", rss_gb()))
 		marks.append(("updated", time.perf_counter()))
-		feed_critic_replay(self, played)  # (config.critic_replay: before the trim strips the games' inputs)
 		features = getattr(self.model, "features", None)
 		if features is not None and hasattr(features, "correction_values"):  # (2026-11-15: the new bounded corrections, each update)
 			values = features.correction_values()
@@ -1323,6 +1280,12 @@ class CampaignLearner:
 		if all(value == value for _, value in memory):
 			print("campaign memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
 		print("campaign stages (seconds): " + "  ".join(f"{b[0]} {b[1] - a[1]:.1f}" for a, b in zip(marks, marks[1:])), flush=True)
+		CampaignLearner._report_critic(self, metrics)
+		return True
+
+	def _report_critic(self, metrics):
+		"""Each update's critic report (an update of either stage): the per-step charts, the critic's per-head charts and
+		its critic/ set, the "campaign critic:" line, the NK2 stream's line and nk2/ charts, the GPU's memory."""
 		if isinstance(metrics, dict):
 			write_step_losses(self, metrics)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: the per-head charts, critic_heads/)
@@ -1342,10 +1305,16 @@ class CampaignLearner:
 			print("campaign critic: " + "  ".join(f"{k} {float(metrics[k]):.4g}" for k in keys if k in metrics), flush=True)
 			if "critic_pass_pool" in metrics or "critic_pass_own" in metrics:  # (each minibatch's loss in order, e5's question of 2026-11-18)
 				print(f"campaign critic pass (each minibatch's loss): own {metrics.get('critic_pass_own')}  pool {metrics.get('critic_pass_pool')}", flush=True)
+		if getattr(self, "nk2_stream", None) is not None:  # (the NK2 stream since the last update: "each game once" as it holds; e5 2026-11-19)
+			r = self.nk2_stream.reading()
+			if isinstance(metrics, dict):
+				metrics.update(r)  # (critic_progress.csv's, after this report)
+			print(f"campaign nk2 stream: {r['nk2_games_in']} games in ({r['nk2_games_per_minute']:.1f} a minute), {r['nk2_dropped']} dropped by the history check, {r['nk2_held_out']} to the held-out ({'fixed' if r['nk2_heldout_ready'] else str(r['nk2_heldout_games_pending']) + ' of ' + str(self.config.nk2_heldout_games)}); the buffer {r['nk2_buffer_before']} -> {r['nk2_buffer_after']} games; rows taken {r['nk2_rows_taken']} of {r['nk2_rows_wanted']} wanted", flush=True)
+			for key, value in r.items():
+				self.writer.add_scalar(f"nk2_stream/{key[len('nk2_'):]}", float(value), self.version)
 		if self.device.type == "cuda":  # (the allocator's live tensors and its reserve, and what the card has left)
 			free, total = torch.cuda.mem_get_info(self.device)
 			print(f"campaign gpu memory (GB): allocated {torch.cuda.memory_allocated(self.device) / 2**30:.1f}  reserved {torch.cuda.memory_reserved(self.device) / 2**30:.1f}  card free {free / 2**30:.1f} of {total / 2**30:.1f}", flush=True)
-		return True
 
 	def _note_segments(self, decisions, surprises, players, hidden=None):
 		"""config.credit_segments: each segment's surprise (ppo_update's, [n, 3]) into its evidence (labels.credit_evidence:
@@ -1699,69 +1668,122 @@ class CampaignLearner:
 
 	def _critic_batch(self, parts, rows):
 		"""ppo_update's critic: the network, its optimizer, every row's rivals (privileged_rivals'), its rows (one decision
-		drawn per player-day of this update's games) and the NK2 pool's rows for it alone (_critic_pool)."""
+		drawn per player-day of this update's games) and the NK2 stream's rows for it alone: config.nk2_rows trained rows
+		(0: critic_pool_share of the update's), taken once and never again, leaving nk2_floor_games games in the buffer;
+		its held-out, fixed, read every update once it is complete."""
 		batch = {"module": self.critic, "optimizer": self.critic_optimizer, "rows": np.asarray(rows, dtype=np.int64)}
 		batch["own_weight"] = float(getattr(self, "critic_own_weight", 1.0)) if getattr(self.config, "critic_own_balance", False) else 1.0
 		batch.update({name: np.concatenate([part[name] for part in parts]) for name in ("rivals", "present", "share_logit")})
-		share = float(getattr(self.config, "critic_pool_share", 0.5))
-		store = getattr(self, "critic_store", None)
-		feed_critic_store(self)  # (config.critic_incoming: the NK2 games arrived since, as a fresh block)
-		replay = critic_replay_store(self)
-		if replay is not None:  # (our own rows by game-days over the newest updates' games, about this update's count)
-			from .critic_store import assemble
-
-			batch["replay"] = assemble(replay.take(len(rows)), rng=np.random.default_rng())
-		want = int(round(len(rows) * share / max(1e-6, 1.0 - share))) if (self.critic_pool_files or store is not None) and share > 0 else 0
-		if store is not None:  # (whole game-day groups up to the share; the rest of a block opens the next update)
-			from .critic_store import assemble
-
-			if not store_empire_matches(self.critic_store_meta, self.empire):
-				if not getattr(self, "_store_mismatch_said", False):
-					self._store_mismatch_said = True
-					print("campaign: FAILURE: the critic store's labels were built at another empire than this update's: the critic trains on our rows alone until the store is rebuilt", flush=True)
-				batch["pool"] = batch["pool_heldout"] = batch["pool_heldout_fresh"] = None
-				return batch
-			batch["pool"] = assemble(store.take(want)) if want > 0 else None
-			batch["pool_heldout"] = getattr(self, "critic_store_heldout", None)
-			batch["pool_heldout_fresh"] = getattr(self, "critic_store_heldout_fresh", None)
+		batch["pool"] = batch["pool_heldout"] = None
+		stream = getattr(self, "nk2_stream", None)
+		if stream is None:
 			return batch
-		batch["pool"] = self._critic_pool(want) if want > 0 else None
-		held = getattr(self, "critic_pool_heldout", [])
-		batch["pool_heldout"] = self._critic_pool(CRITIC_HELDOUT_ROWS, held) if held else None
+		from .critic_store import assemble
+
+		share = float(getattr(self.config, "critic_pool_share", 0.5))
+		want = int(self.config.nk2_rows) if getattr(self.config, "nk2_rows", 0) else int(round(len(rows) * share / max(1e-6, 1.0 - share)))
+		groups = stream.take(want, keep_floor=True)
+		batch["pool"] = assemble(groups) if groups else None
+		if stream.heldout is not None and self.nk2_heldout_batch is None:  # (assembled once: the same rows every update)
+			self.nk2_heldout_batch = assemble(stream.heldout, rng=np.random.default_rng(0))
+		batch["pool_heldout"] = self.nk2_heldout_batch
 		return batch
 
-	def _critic_pool(self, want, files=None):
-		"""About `want` rows of the NK2 pool (config.critic_pool: all-NK2 games, slim_*.pkl, their rows drawn within each
-		player-day), whole games drawn at random: their decisions, rivals (privileged_rivals' on the pool game's rows), and
-		targets from the real outcomes alone (no forecast of ours on them: ladder_targets' and end_targets' trust 0)."""
-		out = {"decisions": [], "rivals": [], "present": [], "share_logit": [], "targets": [], "growth": [], "end": []}
-		files = self.critic_pool_files if files is None else files
-		taken, tries = 0, 0
-		while taken < want and tries < 4 * len(files):
-			tries += 1
-			path = files[np.random.randint(len(files))]
+	# ---- the critic's NK2 stream (supply.Supply routes its games here) ----
+
+	def nk2_arrived(self, item):
+		"""An NK2 game from supply.Games' kind "nk2" (slim, its history checked): labelled at this learner's empire, one
+		group a game-day (critic_store.game_groups), into the stream. A game that does not label is dropped and said."""
+		if getattr(self, "nk2_stream", None) is None:
+			return
+		from .critic_store import game_groups
+
+		try:
+			groups = game_groups(item["game"], item["key"], self.config, self.empire, getattr(self, "labels", None), np.random.default_rng())
+		except Exception as error:  # noqa: BLE001 (one game: never the run's end)
+			print(f"campaign: FAILURE: the NK2 game {item.get('key')} did not label ({type(error).__name__}: {str(error)[:200]})", flush=True)
+			return
+		if groups:
+			self.nk2_stream.put(item["key"], groups)
+		keep = int(getattr(self.config, "nk2_keep_games", 0))
+		if keep and self.nk2_stream.games_seen <= keep:  # (config.nk2_keep_games: the first games' slim pickles, a ridge's rows)
 			try:
-				with open(path, "rb") as f:
-					game = pickle.load(f)
-				game = game[0] if isinstance(game, tuple) else game
-				if not game.decisions or not game.ledgers:
-					continue
-				t = share_change_labels(game, self.empire) if self.config.share_target == "change" else label(game, self.labels, self.empire)[0]
-				z, real = growth_labels(game, self.empire), end_labels(game, self.empire)
-				graded, grown = ladder_targets(game, t, z, {}, {}, self.config.outcome_share_min)
-				ends = end_targets(game, real, {}, 0.0, self.config.outcome_share_min)
-				every = np.ones(len(game.decisions), dtype=bool)
-				rivals = privileged_rivals(game, every, len(out["decisions"]), self.empire)
-			except Exception as error:  # noqa: BLE001 (a pool game that does not read: the next)
-				print(f"campaign: the NK2 pool's {path.name} skipped ({type(error).__name__}: {str(error)[:120]})", flush=True)
-				continue
-			out["decisions"] += list(game.decisions)
-			for name, value in (("rivals", rivals["rivals"]), ("present", rivals["present"]), ("share_logit", rivals["share_logit"]), ("targets", graded), ("growth", grown), ("end", ends)):
-				out[name].append(np.asarray(value))
-			taken += len(game.decisions)
-		if not out["decisions"]:
-			return None
-		return {"decisions": out["decisions"], **{name: np.concatenate(parts) for name, parts in out.items() if name != "decisions"}}
+				folder = self.out / "nk2_kept"
+				folder.mkdir(parents=True, exist_ok=True)
+				with open(folder / f"slim_{item['key']}.pkl", "wb") as f:
+					pickle.dump(item["game"], f, protocol=pickle.HIGHEST_PROTOCOL)
+			except Exception as error:  # noqa: BLE001 (a reading's rows: never the run's end)
+				print(f"campaign: an NK2 game not kept ({type(error).__name__}: {str(error)[:120]})", flush=True)
+
+	def nk2_failed(self, item):
+		"""An NK2 game that failed: the history check's refusals counted in the stream's reading; the others said."""
+		if getattr(self, "nk2_stream", None) is not None and item.get("check"):
+			self.nk2_stream.dropped(item.get("message", ""))
+		else:
+			print(f"campaign: an NK2 game failed: {str(item.get('message', ''))[:300]}", flush=True)
+
+	def critic_ready(self):
+		"""campaign.stage "critic": the held-out fixed and a whole take (config.nk2_rows trained rows) above the floor."""
+		stream = getattr(self, "nk2_stream", None)
+		return stream is not None and stream.heldout is not None and stream.room_rows() >= int(self.config.nk2_rows)
+
+	def _critic_step(self, epoch):
+		"""campaign.stage "critic" (e5 for the user, 2026-11-19, stage A): one update of the critic alone on the NK2
+		stream: config.nk2_rows trained rows taken once (train_critic's pool, no own rows), the heads' weights from those
+		rows' targets, the fixed held-out read before the steps; the policy, its optimizer and the link untouched.
+		The version counts these updates; checkpoint_latest after each, checkpoint_<v> every CRITIC_KEEP_EVERY."""
+		if not CampaignLearner.critic_ready(self):
+			return False
+		from .critic_store import assemble
+		from .train import HEAD_SCALE_RAMP, train_critic
+
+		started = time.time()
+		set_advice_prior(self.critic.body, self.config, self.version)
+		mirror_empire(self.critic.body, self.model)
+		groups = self.nk2_stream.take(int(self.config.nk2_rows), keep_floor=True)
+		pool = assemble(groups) if groups else None
+		if pool is None:
+			return False
+		if self.nk2_heldout_batch is None and self.nk2_stream.heldout:
+			self.nk2_heldout_batch = assemble(self.nk2_stream.heldout, rng=np.random.default_rng(0))
+		self.critic_oom = getattr(self, "critic_oom", None) or {"retries": 0}
+		crit = {"module": self.critic, "optimizer": self.critic_optimizer, "pool": pool, "pool_heldout": self.nk2_heldout_batch, "oom": self.critic_oom}
+		updates = getattr(self, "head_scale_updates", 0)
+		scale = None
+		if getattr(self.config, "head_scale", False):
+			scale = {"var": getattr(self, "head_var", None), "ramp": min(1.0, updates / HEAD_SCALE_RAMP)}
+			if getattr(self, "head_weights_frozen", None) is not None:
+				scale["frozen"] = self.head_weights_frozen
+		none = torch.zeros(0, dtype=torch.long, device=self.device)
+		try:
+			metrics = train_critic(self.critic, crit, self.config, none, *([None] * 12), lambda chunks: iter(()), None, self.device, head_scale=scale)
+		except torch.OutOfMemoryError as error:  # (its rows were taken: used once, never again)
+			torch.cuda.empty_cache()
+			print(f"campaign critic update {self.version + 1}: out of GPU memory, its {len(groups)} game-days dropped: {str(error)[:300]}", flush=True)
+			return False
+		self.version += 1
+		if metrics.get("head_var") is not None:
+			self.head_var, self.head_scale_updates = metrics.pop("head_var"), updates + 1
+			weights = metrics.pop("head_weights", None) or {}
+			print("campaign value heads' weights (ramp %.2f, the stream's rows): " % min(1.0, self.head_scale_updates / HEAD_SCALE_RAMP) + "  ".join(f"{name} " + "/".join(f"{w:.2f}" for w in values) for name, values in weights.items()), flush=True)
+		with self.model_lock:
+			self._save(self.out / "checkpoint_latest.pt")
+			if self.version % CRITIC_KEEP_EVERY == 0:
+				self._save(self.out / f"checkpoint_{self.version:05d}.pt")
+		seconds = time.time() - started
+		metrics["host_available_gb"] = host_available_gb()
+		print(f"campaign critic update {self.version}: {len(groups)} game-days, {metrics.get('critic_rows_pool', 0)} rows, {metrics.get('critic_steps_pool', 0)} steps, {seconds:.0f} s", flush=True)
+		self.writer.add_scalar("campaign/update_seconds", seconds, self.version)
+		CampaignLearner._report_critic(self, metrics)
+		write_critic_progress(self, metrics, seconds)
+		return True
+
+	def nk2_room(self):
+		"""Whether an NK2 game may be handed in now: the buffer under config.nk2_buffer_cap_games, or the held-out filling."""
+		stream = getattr(self, "nk2_stream", None)
+		if stream is None:
+			return False
+		return stream.heldout is None or stream.buffer_games() < int(getattr(self.config, "nk2_buffer_cap_games", 300))
 
 	def _save(self, path):
 		from battle_model.train import save_atomically  # (whole or not at all: the run resumes from it)
@@ -2216,12 +2238,10 @@ CRITIC_CHARTS = (
 	("unexplained_own", "critic_unexplained_own"), ("unexplained_own_med5", "critic_unexplained_own_med5"), ("unexplained_pool_heldout", "critic_unexplained_pool_heldout"),
 	("unexplained_pool_heldout_after", "critic_unexplained_pool_heldout_after"),
 	("unexplained_visible_own", "critic_unexplained_visible_own"), ("unexplained_visible_pool_heldout", "critic_unexplained_visible_pool_heldout"),
-	# (the fresh NK2 games' held-out, apart from the pool's: never joined)
-	("unexplained_pool_heldout_fresh", "critic_unexplained_pool_heldout_fresh"), ("unexplained_visible_pool_heldout_fresh", "critic_unexplained_visible_pool_heldout_fresh"),
-	("loss_pool_heldout_fresh", "critic_loss_pool_heldout_fresh"), ("loss_visible_pool_heldout_fresh", "critic_loss_visible_pool_heldout_fresh"),
 	# (the critic's loss: each head's cross-entropy less its targets' own entropy, 0 a perfect critic (train.critic_loss);
 	# ours: the pass's mean, the held-out tenth's before the steps)
 	("loss_own", "critic_loss_own_mean"), ("loss_pool_heldout", "critic_loss_pool_heldout"),
+	("loss_pool", "critic_loss_pool_mean"), ("loss_visible_pool", "critic_loss_visible_pool_mean"),  # (the NK2 stream's rows, each seen once: read before its step)
 	("loss_visible_own", "critic_loss_visible_own_mean"), ("loss_visible_pool_heldout", "critic_loss_visible_pool_heldout"),
 	("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool"), ("own_weight", "critic_own_weight"),
 )
@@ -2231,8 +2251,7 @@ CRITIC_LINE = (  # (the log's "campaign critic:" line; _raw: the cross-entropy b
 	"critic_loss_own_first", "critic_loss_own_last", "critic_loss_own_mean", "critic_loss_raw_own_mean",
 	"critic_loss_pool_first", "critic_loss_pool_last", "critic_loss_pool_mean", "critic_loss_raw_pool_mean", "critic_loss_pool_heldout",
 	"critic_loss_visible_own_mean", "critic_loss_visible_pool_mean", "critic_loss_visible_pool_heldout",
-	"critic_unexplained_pool_heldout_fresh", "critic_unexplained_visible_pool_heldout_fresh", "critic_loss_pool_heldout_fresh", "critic_loss_visible_pool_heldout_fresh", "critic_rows_pool_heldout_fresh",
-	"critic_rows_own", "critic_rows_own_replay", "critic_rows_pool", "critic_rows_pool_heldout", "critic_steps_own", "critic_steps_pool", "critic_oom_retries",
+	"critic_rows_own", "critic_rows_pool", "critic_rows_pool_heldout", "critic_steps_own", "critic_steps_pool", "critic_oom_retries",
 	"critic_grad_own", "critic_grad_pool", "critic_clipped_own", "critic_clipped_pool", "critic_own_weight", "card_free_gb", "host_available_gb",
 	"link_loss", "policy", "last_kl", "kl_target",
 )
