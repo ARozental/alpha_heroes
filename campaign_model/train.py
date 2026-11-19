@@ -127,7 +127,7 @@ def explained(target, predicted, rows):
 	"""1 - var(target - predicted) / var(target) over rows (bool), nan with fewer than 2."""
 	if int(rows.sum()) < 2:
 		return float("nan")
-	t, p = target[rows].double(), predicted[rows].double()
+	t, p = target[rows].detach().cpu().double(), predicted[rows].detach().cpu().double()  # (on the host: Apple's MPS has no float64; the smoke of 2026-11-19)
 	spread = float(t.var())
 	return 1.0 - float((t - p).var()) / spread if spread > 0 else float("nan")
 
