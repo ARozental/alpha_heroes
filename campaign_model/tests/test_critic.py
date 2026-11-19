@@ -730,11 +730,11 @@ def test_the_own_weights_cap_is_a_setting():
 
 def test_one_init_the_critics_body_is_the_policys_tensor_for_tensor():
 	"""(the user, 2026-11-19: "on batch 0 I expect the shared layer to be identical") learner.body_from_policy: every one
-	of the critic body's tensors the policy's at construction, at the small dims and the run's own (the defaults), copies
+	of the critic body's tensors the policy's at construction, at the small dims and joint10's (128, 16), copies
 	(a critic step leaves the policy as it is)."""
 	from campaign_model.learner import body_from_policy
 
-	for cfg in (CampaignConfig(**SMALL, critic_net=True), CampaignConfig(model_architecture="v2", share_target="change", critic_net=True)):
+	for cfg in (CampaignConfig(**SMALL, critic_net=True), CampaignConfig(model_architecture="v2", model_dim=128, model_cell_dim=16, share_target="change", critic_net=True)):  # (joint10's dims)
 		torch.manual_seed(7)
 		policy = build_model(model_kwargs(cfg))
 		critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))

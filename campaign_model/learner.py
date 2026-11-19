@@ -634,9 +634,7 @@ class CampaignLearner:
 					print(f"campaign: the critic resumed ({sum(p.numel() for p in self.critic.parameters())} parameters){f'; new, from 0: {len(added)} tensors ({added[0].split(chr(46))[0]}), its own optimizer group' if added else ''}", flush=True)
 				del saved
 			self.model.link_outputs = True
-			if getattr(config, "critic_body_from_policy", False) and not resumed_critic:  # (one init: the user, 2026-11-19)
-				copied = body_from_policy(self.critic, self.model)
-				print(f"campaign: the critic's body set to the policy's shared layers, {copied} tensors (one init: identical at batch 0)", flush=True)
+			self._resumed_critic = resumed_critic
 			print(f"campaign: the critic network: {self.critic_kwargs}, {sum(p.numel() for p in self.critic.parameters())} parameters", flush=True)
 		if getattr(config, "nk2_inputs", False) or config.nk2_prior or config.nk2_prior_fallback or config.nk2_label_prior or config.nk2_follow or not getattr(config, "nk2_teacher", True):
 			print(f"campaign: schema 19: Nullkiller2's view as inputs {'on' if getattr(config, 'nk2_inputs', False) else 'off'} (off in {getattr(config, 'nk2_input_dropout', 0.0):g} of the training games), its own choice followed at a chance of {config.nk2_follow:g}, the prior on it {config.nk2_label_prior:g}, on its best candidate {config.nk2_prior:g} (fallback {config.nk2_prior_fallback:g}), the teacher's loss {'on' if getattr(config, 'nk2_teacher', True) else 'OFF'}", flush=True)
@@ -665,6 +663,11 @@ class CampaignLearner:
 		self._ramp_no_town()  # (B2's factor at the resume version: the labels' and the model's)
 		self._ramp_phi()  # (Φ's hero base, armyless share and lead weight at the resume version, the same way)
 		self._unit_rule()  # (the upgrade rule, config.unit_own_form)
+		if getattr(self, "critic", None) is not None and getattr(config, "critic_body_from_policy", False) and not self._resumed_critic:
+			# (one init, the user 2026-11-19: "on batch 0 I expect the shared layer to be identical"; after the ramps, so
+			# the empire's buffers are the policy's as it will be served)
+			copied = body_from_policy(self.critic, self.model)
+			print(f"campaign: the critic's body set to the policy's, {copied} tensors (one init: identical at batch 0)", flush=True)
 		self.labeler = Labeler(self.labels, self.empire, foresight=self.kwargs.get("architecture") == "v2", share_target=config.share_target)
 		if config.credit == "schedule" and config.share_target != "change":
 			raise SystemExit("campaign.credit 'schedule' reads the share heads as changes: it needs campaign.share_target 'change'")
@@ -1738,6 +1741,9 @@ class CampaignLearner:
 		from .train import HEAD_SCALE_RAMP, train_critic
 
 		started = time.time()
+		CampaignLearner._ramp_no_town(self)  # (the empire at this version, as _step: constant from v0 on joint10's line)
+		CampaignLearner._ramp_phi(self)
+		CampaignLearner._unit_rule(self)
 		set_advice_prior(self.critic.body, self.config, self.version)
 		mirror_empire(self.critic.body, self.model)
 		groups = self.nk2_stream.take(int(self.config.nk2_rows), keep_floor=True)
@@ -1751,9 +1757,7 @@ class CampaignLearner:
 		updates = getattr(self, "head_scale_updates", 0)
 		scale = None
 		if getattr(self.config, "head_scale", False):
-			scale = {"var": getattr(self, "head_var", None), "ramp": min(1.0, updates / HEAD_SCALE_RAMP)}
-			if getattr(self, "head_weights_frozen", None) is not None:
-				scale["frozen"] = self.head_weights_frozen
+			scale = {"var": getattr(self, "head_var", None), "ramp": min(1.0, updates / HEAD_SCALE_RAMP)}  # (measured on the stream's rows, never held: e5 2026-11-19)
 		none = torch.zeros(0, dtype=torch.long, device=self.device)
 		try:
 			metrics = train_critic(self.critic, crit, self.config, none, *([None] * 12), lambda chunks: iter(()), None, self.device, head_scale=scale)
