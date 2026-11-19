@@ -610,3 +610,28 @@ def test_each_micro_batch_and_critic_step_has_its_loss_for_the_per_step_charts()
 	write_step_losses(one, {"policy_step_losses": [[0.1, 0.2], [0.3, 0.4]], "critic_step_sequence": [("own", 0.01), ("pool", 0.02)]})
 	assert one.writer.points == [("policy_steps/policy_loss", 11), ("policy_steps/link_loss", 11), ("policy_steps/policy_loss", 12), ("policy_steps/link_loss", 12), ("critic_steps/loss_own", 4), ("critic_steps/loss_pool", 5)]
 	assert one.step_counts == {"policy": 12, "critic": 5}
+
+
+def test_the_own_fit_median_of_five_starts_from_the_runs_line_in_progress_csv(tmp_path):
+	"""(e5, 2026-11-18) critic_unexplained_own_med5: the median of the last five updates' own readings; after a start its
+	memory is progress.csv's rows after the last roll-back."""
+	from types import SimpleNamespace
+
+	from campaign_model.learner import note_own_fit
+	from campaign_model.tb_filter import tracked
+
+	progress = tmp_path / "progress.csv"
+	progress.write_text("version,critic_unexplained_own\n40,9.0\n41,9.0\n39,0.90\n40,0.86\n41,1.50\n42,\n43,1.00\n")  # (a roll-back after v41: its rows not read)
+	one = SimpleNamespace(progress=progress)
+	m = {"critic_unexplained_own": 0.91}
+	note_own_fit(one, m)
+	assert m["critic_unexplained_own_med5"] == pytest.approx(np.median([0.90, 0.86, 1.50, 1.00, 0.91]))
+	for value in (1.69, 0.84, 0.85):
+		m = {"critic_unexplained_own": value}
+		note_own_fit(one, m)
+	assert m["critic_unexplained_own_med5"] == pytest.approx(np.median([1.00, 0.91, 1.69, 0.84, 0.85])) and len(one.own_fit_history) == 5
+	fresh = SimpleNamespace(progress=tmp_path / "missing.csv")
+	m = {"critic_unexplained_own": 1.2}
+	note_own_fit(fresh, m)
+	assert m["critic_unexplained_own_med5"] == 1.2
+	assert tracked("critic/unexplained_own_med5") == "critic_fit/unexplained_own_med5"

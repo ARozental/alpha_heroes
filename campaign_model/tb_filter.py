@@ -13,7 +13,7 @@ WHITELIST = {
 	# the counts and the own weight (runtime/tb_relay.py's names: the relay a pass-through on them)
 	**{f"critic/{name}": f"critic/{name}" for name in ("loss_own", "loss_pool_heldout", "loss_visible_own", "loss_visible_pool_heldout", "link_loss")},
 	**{f"critic/{name}": f"critic_fit/{name}" for name in (
-		"unexplained_own", "unexplained_pool_heldout", "unexplained_pool_heldout_after", "unexplained_visible_own", "unexplained_visible_pool_heldout",
+		"unexplained_own", "unexplained_own_med5", "unexplained_pool_heldout", "unexplained_pool_heldout_after", "unexplained_visible_own", "unexplained_visible_pool_heldout",
 	)},
 	**{f"critic/{name}": f"critic_info/{name}" for name in ("rows_own", "rows_pool", "own_weight")},
 	# policy/

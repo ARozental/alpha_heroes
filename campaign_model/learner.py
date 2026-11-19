@@ -152,7 +152,7 @@ LOSS_SCALE_MEMORY = 0.9  # (each term's log gradient norm, averaged over ~10 upd
 VALUE_SHARE_CAP = 3.0
 CRITIC_COLUMNS = (  # (progress.csv's critic columns: the loss and its raw cross-entropy side by side for a restart, e5 2026-11-18)
 	"critic_loss_own_mean", "critic_loss_raw_own_mean", "critic_loss_pool_mean", "critic_loss_raw_pool_mean", "critic_loss_pool_heldout",
-	"critic_unexplained_own", "critic_unexplained_pool_heldout",
+	"critic_unexplained_own", "critic_unexplained_pool_heldout", "critic_unexplained_own_med5",
 )
 COLUMNS = [
 	"version", "epoch", "games", "decisions", "dropped_old", "unsound", "credited", "days", "players", "phi_end", "heroes", "label_mean", "price_mean",
@@ -272,6 +272,36 @@ def balance_critic_own(learner, metrics):
 		target = weight * pool / own
 		weight = float(np.clip(np.clip(target, weight / CRITIC_OWN_STEP, weight * CRITIC_OWN_STEP), 1.0, CRITIC_OWN_CAP))
 	learner.critic_own_weight = weight
+
+
+OWN_FIT_WINDOW = 5  # (e5, 2026-11-18: one update's own reading is ~20 games' luck, single spikes of 1.5-1.7)
+
+
+def note_own_fit(learner, metrics):
+	"""critic_unexplained_own_med5: the median of the last OWN_FIT_WINDOW updates' critic_unexplained_own, the reading the
+	own balance and the replay are judged by (e5, 2026-11-18: v42's 1.50 and v45's 1.69 were single spikes; never two in
+	a row in v34-v47); its memory from progress.csv's rows of the run's line at the first update after a start."""
+	if not isinstance(metrics, dict) or not metrics.get("critic_unexplained_own", float("nan")) == metrics.get("critic_unexplained_own", float("nan")):
+		return
+	seen = getattr(learner, "own_fit_history", None)
+	if seen is None:
+		seen = []
+		try:
+			with open(learner.progress, newline="") as f:
+				rows = list(csv.DictReader(f))
+			versions = [float(row.get("version") or 0) for row in rows]
+			start = max((i for i in range(1, len(versions)) if versions[i] < versions[i - 1]), default=0)  # (the run's line: after the last roll-back)
+			for row in rows[start:]:
+				try:
+					value = float(row.get("critic_unexplained_own") or "nan")
+				except ValueError:
+					continue
+				if value == value:
+					seen.append(value)
+		except (OSError, AttributeError, TypeError, csv.Error):
+			pass
+	seen = learner.own_fit_history = (seen + [float(metrics["critic_unexplained_own"])])[-OWN_FIT_WINDOW:]
+	metrics["critic_unexplained_own_med5"] = float(np.median(seen))
 
 
 def host_available_gb():
@@ -1215,6 +1245,7 @@ class CampaignLearner:
 				self.teacher_weight = adapted_teacher_weight(self.teacher_weight, metrics.get("teacher_kl"), self.config.teacher_kl_target)
 				self._note_gradients(metrics)
 				balance_critic_own(self, metrics)
+				note_own_fit(self, metrics)
 				self._calibrate_clips(metrics)
 				if metrics.get("head_residual") is not None:  # (config.head_scale_by "residual": for the next update; its ramp goes on)
 					self.head_residual, self.head_var_slow, self.head_residual_updates = metrics["head_residual"], metrics["head_var_slow"], self.head_residual_updates + 1
@@ -2168,7 +2199,7 @@ def gpu_mode(path=None):
 # pool's unexplained on its held-out tenth only (its trained rows' reading is in the log line, not charted); _after: the
 # held-out tenth again after the pass's steps
 CRITIC_CHARTS = (
-	("unexplained_own", "critic_unexplained_own"), ("unexplained_pool_heldout", "critic_unexplained_pool_heldout"),
+	("unexplained_own", "critic_unexplained_own"), ("unexplained_own_med5", "critic_unexplained_own_med5"), ("unexplained_pool_heldout", "critic_unexplained_pool_heldout"),
 	("unexplained_pool_heldout_after", "critic_unexplained_pool_heldout_after"),
 	("unexplained_visible_own", "critic_unexplained_visible_own"), ("unexplained_visible_pool_heldout", "critic_unexplained_visible_pool_heldout"),
 	# (the critic's loss: each head's cross-entropy less its targets' own entropy, 0 a perfect critic (train.critic_loss);
@@ -2178,7 +2209,7 @@ CRITIC_CHARTS = (
 	("link_loss", "link_loss"), ("rows_own", "critic_rows_own"), ("rows_pool", "critic_rows_pool"), ("own_weight", "critic_own_weight"),
 )
 CRITIC_LINE = (  # (the log's "campaign critic:" line; _raw: the cross-entropy before the floor came off, for one restart)
-	"critic_unexplained_own", "critic_unexplained_pool", "critic_unexplained_pool_heldout", "critic_unexplained_pool_heldout_after",
+	"critic_unexplained_own", "critic_unexplained_own_med5", "critic_unexplained_pool", "critic_unexplained_pool_heldout", "critic_unexplained_pool_heldout_after",
 	"critic_unexplained_visible_own", "critic_unexplained_visible_pool", "critic_unexplained_visible_pool_heldout",
 	"critic_loss_own_first", "critic_loss_own_last", "critic_loss_own_mean", "critic_loss_raw_own_mean",
 	"critic_loss_pool_first", "critic_loss_pool_last", "critic_loss_pool_mean", "critic_loss_raw_pool_mean", "critic_loss_pool_heldout",
