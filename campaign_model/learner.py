@@ -2036,7 +2036,10 @@ class CampaignLearner:
 		if self.config.teacher_mix == "score" and (self.teacher is not None or self.config.nk2_advice > 0) and np.isfinite(score):
 			self.teacher_weight = teacher_weight_for(score)  # (config.teacher_mix: the teacher's share by our strength)
 			self.teacher_share = teacher_share_for(score)  # (config.loss_shares: its share of the gradient)
-			print(f"campaign: the teacher's weight {self.teacher_weight:.2f} (its share of the loss {self.teacher_weight / (1 + self.teacher_weight):.2f}) for an eval score of {score:.3f}", flush=True)
+			if getattr(self.config, "nk2_teacher", True):
+				print(f"campaign: the teacher's weight {self.teacher_weight:.2f} (its share of the loss {self.teacher_weight / (1 + self.teacher_weight):.2f}) for an eval score of {score:.3f}", flush=True)
+			else:  # (e5, 2026-11-19: the weight above read as live on the user's screen; loss_weights gives the teacher 0)
+				print(f"campaign: the teacher's loss is OFF (campaign.nk2_teacher false: its weight in the loss 0); the score-based weight it would have, {self.teacher_weight:.2f}, is unused", flush=True)
 		return row
 
 	def start_eval(self, epoch):
