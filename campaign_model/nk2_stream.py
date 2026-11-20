@@ -6,6 +6,7 @@ empire (critic_store.game_groups: one game-day a group) and puts its groups into
 exactly once (take: a group leaves the buffer as it is taken; a buffer under its floor gives a short take, never a repeat).
 The first heldout_games games are set aside, never trained on, sampled once to heldout_rows trained rows and saved, so a
 restart reads the same held-out (its chart one line on one basis)."""
+import os
 import pickle
 import threading
 import time
@@ -58,6 +59,12 @@ def history_problem(game):
 		if v.size and (v.min() < low or v.max() > high):
 			return f"{name} outside [{low}, {high}] ({v.min():g}..{v.max():g})"
 	return None
+
+
+# (config.nk2_buffer_carry) set by joint.py's SIGINT / SIGTERM handler: a planned stop, after which the NK2 buffer may be
+# carried over the restart. Never after a crash: a record that crashed the trainer would come back at every restart
+PLANNED_STOP = threading.Event()
+CARRY_FILE = "nk2_buffer_carry.pkl"  # (in the run's campaign folder)
 
 
 class NK2Stream:
@@ -113,6 +120,41 @@ class NK2Stream:
 			self.buffer_rows += sum(int(g["trained"]) for g in groups)
 			self.in_buffer[key] += len(groups)
 			self.counts["games_in"] += 1
+
+	def save_buffer(self, path, version):
+		"""(config.nk2_buffer_carry; the user, 2026-11-20: NK2 games only, never our own) the buffer's games-days written
+		to `path` whole or not at all (a .tmp renamed): what a planned stop leaves untrained, for the next start to take
+		once. (games, groups) written."""
+		path = Path(path)
+		with self.lock:
+			state = {"buffer": list(self.buffer), "in_buffer": dict(self.in_buffer), "buffer_rows": int(self.buffer_rows), "group_counts": list(self.group_counts),
+				"version": int(version), "written": time.time()}
+		tmp = path.with_name(path.name + ".tmp")
+		with open(tmp, "wb") as f:
+			pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
+		os.replace(tmp, path)
+		return len(state["in_buffer"]), len(state["buffer"])
+
+	def load_buffer(self, path):
+		"""The carried buffer back, AT MOST ONCE: the file is renamed (claimed) before it is read, so a crash from then on
+		loses its games and never replays them; it is deleted once read. None without a file, else (games, groups, the
+		version it followed)."""
+		path = Path(path)
+		if not path.exists():
+			return None
+		claimed = path.with_name(f"{path.name}.read-{time.time_ns()}")
+		os.replace(path, claimed)
+		try:
+			with open(claimed, "rb") as f:
+				state = pickle.load(f)
+		finally:
+			claimed.unlink(missing_ok=True)
+		with self.lock:
+			self.buffer.extend(state["buffer"])
+			self.buffer_rows += int(state["buffer_rows"])
+			self.in_buffer.update(state["in_buffer"])
+			self.group_counts = (list(state["group_counts"]) + self.group_counts)[-200:]
+		return len(state["in_buffer"]), len(state["buffer"]), int(state.get("version", -1))
 
 	def over_memory(self, message):
 		"""A game ended over its memory cap (supply.Runner.nk2; counted, never trained on)."""

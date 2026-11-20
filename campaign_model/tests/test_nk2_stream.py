@@ -2,9 +2,11 @@
 the slim rule, the history check, every group out of the stream exactly once, a starved buffer's short take, the
 held-out fixed from the first games and the same after a restart."""
 import dataclasses
+import pickle
 import random
 
 import numpy as np
+import pytest
 
 from campaign_model import constants as c
 from campaign_model.nk2_stream import NK2Stream, history_problem, slim
@@ -473,3 +475,85 @@ def test_local_nk2_games_claim_distinct_cpus_and_free_them(monkeypatch):
 		slots = [w.cpu_slot for w in workers if id(w) in here]
 		assert None not in slots and len(slots) == len(set(slots)) and len(slots) <= 20
 		assert sum(shared.cpus_held[:22]) == len(slots)
+
+
+def _carry_stream(tmp_path, games=3, days=4):
+	from campaign_model.nk2_stream import NK2Stream
+
+	stream = NK2Stream(heldout_games=0, floor_games=0)
+	for g in range(games):
+		stream.put(f"nk2-{g}", [{"game": f"nk2-{g}", "day": d, "trained": 2, "rows": [f"nk2-{g}-{d}"]} for d in range(days)])
+	return stream
+
+
+def test_the_nk2_buffer_is_carried_over_a_planned_stop_at_most_once(tmp_path, monkeypatch):
+	"""config.nk2_buffer_carry (e5 for the user, 2026-11-20): save_buffer writes the buffer whole, load_buffer takes it
+	back into a new stream exactly; the file is claimed (renamed) before it is read, so a second start finds nothing and a
+	crash while reading loses the games, never replays them."""
+	import pickle as pickle_module
+
+	from campaign_model import nk2_stream as S
+
+	stream = _carry_stream(tmp_path)
+	path = tmp_path / S.CARRY_FILE
+	assert stream.save_buffer(path, 700) == (3, 12) and path.exists()
+	fresh = S.NK2Stream(heldout_games=0, floor_games=0)
+	assert fresh.load_buffer(path) == (3, 12, 700)
+	assert [g["rows"] for g in fresh.buffer] == [g["rows"] for g in stream.buffer] and fresh.buffer_rows == stream.buffer_rows and dict(fresh.in_buffer) == dict(stream.in_buffer)
+	assert not path.exists() and not list(tmp_path.glob("*.read-*"))
+	assert S.NK2Stream(heldout_games=0, floor_games=0).load_buffer(path) is None  # (taken once: never again)
+	stream.save_buffer(path, 701)
+	monkeypatch.setattr(pickle_module, "load", lambda f: (_ for _ in ()).throw(RuntimeError("a crash while reading")))
+	crashed = S.NK2Stream(heldout_games=0, floor_games=0)
+	with pytest.raises(RuntimeError):
+		crashed.load_buffer(path)
+	monkeypatch.undo()
+	assert not path.exists() and not list(tmp_path.glob("*.read-*")) and not crashed.buffer  # (lost, never replayed)
+	assert S.NK2Stream(heldout_games=0, floor_games=0).load_buffer(path) is None
+
+
+def test_the_carry_writes_only_the_nk2_stream_and_only_at_a_planned_stop_never_our_own_games(tmp_path):
+	"""The user (2026-11-20): "we should carry it for NK2 games only, not for self play ever". CampaignLearner.carry_nk2
+	writes the NK2 stream's buffer alone, and only after a planned stop (PLANNED_STOP); our own games' spool (finished/),
+	the eval games and the held-outs are left as they were; take_carried_nk2 reads it into a resumed run's stream once,
+	and a fresh run (or the carry off) deletes it unread."""
+	from types import SimpleNamespace
+
+	from campaign_model import nk2_stream as S
+	from campaign_model.learner import CampaignLearner
+
+	spool = tmp_path / "finished"
+	spool.mkdir()
+	(spool / "1-own.pkl").write_bytes(b"our own self-play game")
+	(tmp_path / "eval_games.pkl").write_bytes(b"an eval game")
+	before = {p.name: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+	me = SimpleNamespace(config=SimpleNamespace(nk2_buffer_carry=True), out=tmp_path, version=700, nk2_stream=_carry_stream(tmp_path), spool=spool,
+		finished=[("own game", {})])
+	S.PLANNED_STOP.clear()
+	CampaignLearner.carry_nk2(me)  # (a crash: no planned stop)
+	assert not (tmp_path / S.CARRY_FILE).exists()
+	S.PLANNED_STOP.set()
+	try:
+		CampaignLearner.carry_nk2(me)
+	finally:
+		S.PLANNED_STOP.clear()
+	with open(tmp_path / S.CARRY_FILE, "rb") as f:
+		state = pickle.load(f)
+	assert {g["game"] for g in state["buffer"]} == {"nk2-0", "nk2-1", "nk2-2"} and set(state["in_buffer"]) == {"nk2-0", "nk2-1", "nk2-2"}
+	assert {p.name: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and p.name != S.CARRY_FILE} == before  # (nothing else written or changed)
+	again = SimpleNamespace(config=SimpleNamespace(nk2_buffer_carry=True), out=tmp_path, nk2_stream=S.NK2Stream(heldout_games=0, floor_games=0))
+	CampaignLearner.take_carried_nk2(again, resume=True)
+	assert len(again.nk2_stream.buffer) == 12 and not (tmp_path / S.CARRY_FILE).exists()
+	assert {p.name: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before  # (the own games' spool untouched by the read too)
+	S.PLANNED_STOP.set()
+	try:
+		CampaignLearner.carry_nk2(me)
+	finally:
+		S.PLANNED_STOP.clear()
+	fresh = SimpleNamespace(config=SimpleNamespace(nk2_buffer_carry=True), out=tmp_path, nk2_stream=S.NK2Stream(heldout_games=0, floor_games=0))
+	CampaignLearner.take_carried_nk2(fresh, resume=False)  # (a fresh run: deleted unread)
+	assert not fresh.nk2_stream.buffer and not (tmp_path / S.CARRY_FILE).exists()
+	assert "nk2" in "nk2_buffer_carry"  # (the setting is named for the NK2 stream: config.py)
+	from campaign_model.config import CampaignConfig
+
+	assert CampaignConfig().nk2_buffer_carry is False

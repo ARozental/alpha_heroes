@@ -353,6 +353,11 @@ class CampaignConfig:
 	nk2_days: int = 56
 	nk2_rows: int = 0
 	nk2_floor_games: int = 125
+	# (e5 for the user, 2026-11-20: "we should carry it for NK2 games only, not for self play ever") the NK2 stream's
+	# buffer written at a PLANNED stop (SIGINT / SIGTERM, never a crash) and taken back once at the next start
+	# (NK2Stream.save_buffer / load_buffer: the file claimed before it is read, so a game is used at most once). Our own
+	# games never: this touches the NK2 stream alone
+	nk2_buffer_carry: bool = False
 	nk2_heldout_games: int = 150
 	nk2_heldout_rows: int = 5000
 	nk2_buffer_cap_games: int = 300

@@ -735,6 +735,7 @@ class CampaignLearner:
 
 			self.nk2_stream = NK2Stream(config.nk2_heldout_games, config.nk2_heldout_rows, config.nk2_floor_games, heldout_path=self.out / "nk2_heldout.pkl",
 				daily_heldout_path=(self.out / "nk2_heldout_daily.pkl") if int(getattr(config, "critic_days", 0) or 0) > 0 else None)
+			CampaignLearner.take_carried_nk2(self, resume)
 			print(f"campaign: the critic's NK2 stream: {config.nk2_games} games at once here, {config.nk2_remote} loader workers for remote slots, {config.nk2_days} days a game; an update takes {config.nk2_rows or 'by critic_pool_share'} rows leaving {config.nk2_floor_games} games in the buffer, no game starts past {config.nk2_buffer_cap_games}; the held-out {'read from ' + str(self.out / 'nk2_heldout.pkl') if self.nk2_stream.heldout is not None else f'the first {config.nk2_heldout_games} games ({config.nk2_heldout_rows} rows)'}", flush=True)
 		if getattr(config, "critic_net", False):
 			from .critic import Critic, critic_kwargs, critic_optimizer, load_critic
@@ -940,6 +941,7 @@ class CampaignLearner:
 			self.lock.notify_all()
 		for thread in self.threads:
 			thread.join(timeout=150)
+		CampaignLearner.carry_nk2(self)  # (the update thread done: no take after this)
 		if self.evaluation is not None:
 			self.evaluation.join(timeout=600)
 		if getattr(self, "labeler", None):
@@ -949,6 +951,35 @@ class CampaignLearner:
 		if self.own_server:
 			self.server.close()
 		self.writer.close()
+
+	def carry_nk2(self):
+		"""(config.nk2_buffer_carry, a planned stop only) the NK2 stream's buffer written for the next start. The NK2 stream
+		alone (the user: never our own games): the own games' spool, the eval games and the held-outs are not touched."""
+		from .nk2_stream import CARRY_FILE, PLANNED_STOP
+
+		stream = getattr(self, "nk2_stream", None)
+		if stream is None or not getattr(self.config, "nk2_buffer_carry", False) or not PLANNED_STOP.is_set():
+			return
+		try:
+			games, groups = stream.save_buffer(self.out / CARRY_FILE, self.version)
+			print(f"campaign nk2 stream: the buffer kept for the next start: {games} games, {groups} game-days (after v{self.version})", flush=True)
+		except Exception as error:  # noqa: BLE001 (a stop never fails on it: the games are then lost, as before)
+			print(f"campaign nk2 stream: FAILURE: the buffer not kept: {str(error)[:200]}", flush=True)
+
+	def take_carried_nk2(self, resume):
+		"""(config.nk2_buffer_carry) the buffer a planned stop kept, back into the NK2 stream once (a resumed run only); a
+		file the run will not read (a fresh run, the carry off) is deleted, so it can never come back later."""
+		from .nk2_stream import CARRY_FILE
+
+		path = self.out / CARRY_FILE
+		if not (resume and getattr(self.config, "nk2_buffer_carry", False)):
+			if path.exists():
+				path.unlink()
+				print(f"campaign nk2 stream: a kept buffer not taken (fresh run or carry off): deleted", flush=True)
+			return
+		got = self.nk2_stream.load_buffer(path)
+		if got:
+			print(f"campaign nk2 stream: the buffer kept by the last stop taken back: {got[0]} games, {got[1]} game-days (written after v{got[2]})", flush=True)
 
 	def note_epoch(self, epoch):
 		"""The battle learner's latest update, for the logs (learner "thread")."""
