@@ -376,6 +376,9 @@ class CampaignConfig:
 	# The critic path's decode (e5's profile, 2026-11-20): on CUDA the decisions' bytes as recorded to the card and cut and
 	# converted there (train.wire_for + records.inputs_on_device, as ppo_update's), not the numpy decode on CPU threads
 	critic_wire_decode: bool = False
+	# The update's take: its rows' states from the critic's trunk this many rows a call (e5's profile, 2026-11-20: 256 a
+	# call ~1,250 rows/s, 1,024 ~2,900: the eager overhead); 256 as before
+	critic_take_chunk: int = 256
 	belly_start: float = 3.0
 	# The policy's credit at the same B (e5, 2026-11-20 07:04): Poisson day weights over our rows' daily gains less the
 	# critic's daily baselines, the end share on the week of V_end, one standardization (train.belly_credit); in place of

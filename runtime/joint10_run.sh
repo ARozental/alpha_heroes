@@ -26,7 +26,7 @@ exec .venv/bin/python -m campaign_model.joint --run joint10 --hours 100000000 $r
 	--battle-from runtime/saved/battle_joint7_frozen.pt \
 	--set remote_port=7700 campaign.model_architecture=v2 campaign.model_cell_dim=16 campaign.model_dim=128 \
 		campaign.share_target=change campaign.init_from= battle_frozen=true generated_actors=0 \
-		campaign.stage=critic campaign.critic_days=28 campaign.critic_wire_decode=true campaign.critic_heldout_after=false campaign.critic_heldout_chunk=1024 campaign.critic_net=true campaign.critic_body_from_policy=true campaign.critic_lr=2e-5 campaign.critic_batch=256 campaign.head_scale=true \
+		campaign.stage=critic campaign.critic_days=28 campaign.critic_wire_decode=true campaign.critic_heldout_after=false campaign.critic_heldout_chunk=1024 campaign.critic_take_chunk=1024 campaign.critic_net=true campaign.critic_body_from_policy=true campaign.critic_lr=2e-5 campaign.critic_batch=256 campaign.head_scale=true \
 		campaign.nk2_stream=true campaign.nk2_games=16 campaign.nk2_remote=10 campaign.nk2_days=56 campaign.nk2_rows=12000 campaign.nk2_floor_games=125 campaign.nk2_buffer_cap_games=300 \
 		campaign.nk2_heldout_games=150 campaign.nk2_heldout_rows=5000 campaign.nk2_keep_games=300 \
 		campaign.learning_rate=1e-5 campaign.link_weight=0.02 campaign.link_balanced=false \

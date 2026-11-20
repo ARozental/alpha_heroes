@@ -1561,7 +1561,8 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		stats[f"critic_rows_pool_heldout{suffix}"] = int(h_m)
 
 	if pool is not None and len(pool["decisions"]):
-		pool_t, p_hidden, p_phi, decode_pool, m = pool_states(cm, pool, device, config, oom=crit.get("oom"))
+		take_chunk = int(getattr(config, "critic_take_chunk", 256) or 256)  # (a card short of memory: no more than today's 256)
+		pool_t, p_hidden, p_phi, decode_pool, m = pool_states(cm, pool, device, config, oom=crit.get("oom"), chunk=min(256, take_chunk) if thin else take_chunk)
 		p_out = critic_outputs(cm, p_hidden, p_phi, pool_t["rivals"], pool_t["mask"], pool_t["share_logit"].float())
 		stats["critic_unexplained_pool"] = critic_unexplained(p_out, torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
 		if hasattr(cm, "free"):
