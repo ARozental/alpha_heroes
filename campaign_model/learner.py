@@ -577,11 +577,12 @@ class CardSampler:
 		import subprocess
 
 		self.device, self.process = device, None
-		if getattr(device, "type", None) != "cuda" or shutil.which("nvidia-smi") is None:
+		smi = shutil.which("nvidia-smi") or next((p for p in ("/usr/lib/wsl/lib/nvidia-smi", "/usr/bin/nvidia-smi") if Path(p).exists()), None)  # (a systemd unit's PATH lacks WSL's)
+		if getattr(device, "type", None) != "cuda" or smi is None:
 			return
 		try:
 			torch.cuda.reset_peak_memory_stats(device)
-			self.process = subprocess.Popen(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits", "-l", "1"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+			self.process = subprocess.Popen([smi, "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits", "-l", "1"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
 		except Exception:  # noqa: BLE001
 			self.process = None
 
