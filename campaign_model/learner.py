@@ -2090,6 +2090,13 @@ class CampaignLearner:
 		if not last or last[0][0] <= 0 or last[2] <= 0:
 			return None
 		(rate, games), work, points = last
+		# Only while the trainer waits for games: the last take left the buffer at its floor. With games waiting (the
+		# trainer the wall) the stream's rate is held down by the buffer's cap, and pacing on it would hold the trainer
+		# to the throttle it causes (17:00 2026-11-20, after L2: updates 104-136 s, the buffer 214 -> 288 before a take)
+		reading = getattr(self, "nk2_last_reading", None) or {}
+		floor = float(getattr(self.config, "nk2_floor_games", 0) or 0)
+		if floor > 0 and float(reading.get("nk2_buffer_after", 0.0)) > floor + 0.1 * games:
+			return None
 		target = 0.9 * games / rate * 60.0
 		if target - work <= 0.0:
 			return None

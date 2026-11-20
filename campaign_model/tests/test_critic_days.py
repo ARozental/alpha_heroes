@@ -488,5 +488,11 @@ def test_pacing_sleeps_only_with_slack_and_spreads_it_evenly(monkeypatch):
 	pace = L.CampaignLearner.pacer(me)
 	pace()
 	assert slept == [L.PACE_MOST_S]
+	me.config = CampaignConfig(critic_pace=True, nk2_floor_games=125)
+	me.pace_last = ((60.0, 90.0), 41.0, 100)
+	me.nk2_last_reading = {"nk2_buffer_before": 215.0, "nk2_buffer_after": 126.0}  # (the take left the buffer at its floor: the trainer waits)
+	assert L.CampaignLearner.pacer(me) is not None
+	me.nk2_last_reading = {"nk2_buffer_before": 288.0, "nk2_buffer_after": 201.0}  # (games waiting: the trainer the wall, no pacing)
+	assert L.CampaignLearner.pacer(me) is None
 	me.config = CampaignConfig()
 	assert L.CampaignLearner.pacer(me) is None
