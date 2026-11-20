@@ -453,3 +453,25 @@ def test_the_card_cache_reads_and_trains_as_the_decoded_rows(monkeypatch):
 	assert m_on.get("critic_card_take") == 1.0 and "critic_card_take" not in m_off
 	for (name, a), (_, b) in zip(off.state_dict().items(), on.state_dict().items()):
 		assert torch.allclose(a, b, atol=1e-6), name
+
+
+def test_pacing_sleeps_only_with_slack_and_spreads_it_evenly(monkeypatch):
+	"""config.critic_pace (S4): no pacer without a reading or with no slack; with slack, each point sleeps (0.9 x the
+	games' period - the work) / points, and the pacer counts what it slept."""
+	from types import SimpleNamespace
+
+	from campaign_model import learner as L
+
+	slept = []
+	monkeypatch.setattr(L.time, "sleep", lambda s: slept.append(s))
+	me = SimpleNamespace(config=CampaignConfig(critic_pace=True))
+	assert L.CampaignLearner.pacer(me) is None
+	me.pace_last = ((60.0, 90.0), 100.0, 100)  # (60 games a minute, 90 an update: 90 s a cycle; 100 s of work: no slack)
+	assert L.CampaignLearner.pacer(me) is None
+	me.pace_last = ((60.0, 90.0), 41.0, 100)  # (0.9 x 90 - 41 = 40 s over 100 points)
+	pace = L.CampaignLearner.pacer(me)
+	for _ in range(3):
+		pace()
+	assert slept == [pytest.approx(0.4)] * 3 and pace.points == 3 and pace.slept == pytest.approx(1.2)
+	me.config = CampaignConfig()
+	assert L.CampaignLearner.pacer(me) is None

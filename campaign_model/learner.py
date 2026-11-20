@@ -567,6 +567,39 @@ def game_problem(game, players):
 	return None
 
 
+class CardSampler:
+	"""The card over a critic update (e5 for the user, 2026-11-20, S5): nvidia-smi sampled every second in the background
+	(utilization %, memory used GB), torch's peak reserved; stop() gives card_util_mean / card_util_max /
+	card_used_max_gb / card_reserved_peak_gb ({} off CUDA or without nvidia-smi). Never the run's end."""
+
+	def __init__(self, device):
+		import shutil
+		import subprocess
+
+		self.device, self.process = device, None
+		if getattr(device, "type", None) != "cuda" or shutil.which("nvidia-smi") is None:
+			return
+		try:
+			torch.cuda.reset_peak_memory_stats(device)
+			self.process = subprocess.Popen(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits", "-l", "1"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+		except Exception:  # noqa: BLE001
+			self.process = None
+
+	def stop(self):
+		if self.process is None:
+			return {}
+		try:
+			self.process.terminate()
+			out = self.process.communicate(timeout=5)[0]
+			pairs = [tuple(float(v) for v in line.split(",")[:2]) for line in out.splitlines() if line.count(",") >= 1 and line.split(",")[0].strip().replace(".", "").isdigit()]
+			if not pairs:
+				return {}
+			util = [u for u, _ in pairs]
+			return {"card_util_mean": sum(util) / len(util), "card_util_max": max(util), "card_used_max_gb": max(m for _, m in pairs) / 1024.0, "card_reserved_peak_gb": torch.cuda.max_memory_reserved(self.device) / 2**30}
+		except Exception:  # noqa: BLE001
+			return {}
+
+
 class CampaignLearner:
 	def __init__(self, config, out, device, battle, resume=False, server=None):
 		"""out: the run's folder; battle: the battle learner's actors (actors.ActorPool: the evaluation's battle settings);
@@ -1085,8 +1118,11 @@ class CampaignLearner:
 				except Exception as error:  # noqa: BLE001 (a diagnostic never ends the run)
 					print(f"campaign: the gpu mode's wait failed ({type(error).__name__}: {str(error)[:120]})", flush=True)
 		# The GPU's cache emptied after every update, done or not, in both modes (e5, 2026-11-18: joint9's second update
-		# after each restart ran out of memory, eight times, with 23.4 GB reserved between updates)
-		if getattr(getattr(self, "device", None), "type", None) == "cuda":
+		# after each restart ran out of memory, eight times, with 23.4 GB reserved between updates). config.critic_keep_cache
+		# (the critic stage only; e5 for the user, 2026-11-20: the card's memory flat, not 1 -> 20 GB an update) keeps it,
+		# under cuda_memory_fraction's cap
+		keep = getattr(self.config, "critic_keep_cache", False) and getattr(self.config, "stage", "joint") == "critic"
+		if getattr(getattr(self, "device", None), "type", None) == "cuda" and not keep:
 			try:
 				torch.cuda.empty_cache()
 			except Exception as error:  # noqa: BLE001
@@ -1442,6 +1478,7 @@ class CampaignLearner:
 				print(f"campaign critic pass (each minibatch's loss): own {metrics.get('critic_pass_own')}  pool {metrics.get('critic_pass_pool')}", flush=True)
 		if getattr(self, "nk2_stream", None) is not None:  # (the NK2 stream since the last update: "each game once" as it holds; e5 2026-11-19)
 			r = self.nk2_stream.reading()
+			self.nk2_last_reading = r  # (config.critic_pace: the stream's rate and games an update)
 			if isinstance(metrics, dict):
 				metrics.update(r)  # (critic_progress.csv's, after this report)
 			hosts, self.nk2_hosts = dict(getattr(self, "nk2_hosts", None) or {}), Counter()
@@ -1451,7 +1488,8 @@ class CampaignLearner:
 				print("campaign nk2 stream by machine: " + "  ".join(f"{host} {n} games ({rate * n / total:.1f} a minute)" for host, n in sorted(hosts.items())), flush=True)
 			print(f"campaign nk2 stream: {r['nk2_games_in']} games in ({r['nk2_games_per_minute']:.1f} a minute), {r['nk2_dropped']} dropped by the history check, {r['nk2_over_memory']} ended over their memory cap, {r['nk2_held_out']} to the held-out ({'fixed' if r['nk2_heldout_ready'] else str(r['nk2_heldout_games_pending']) + ' of ' + str(self.config.nk2_heldout_games)}); the buffer {r['nk2_buffer_before']} -> {r['nk2_buffer_after']} games (groups over the mean a game); rows taken {r['nk2_rows_taken']} of {r['nk2_rows_wanted']} wanted", flush=True)
 			if getattr(self.config, "nk2_narrow", False):  # (the narrow row's fallbacks: 0 expected, a climbing count is a bound wrong)
-				print(f"campaign nk2 stream: {getattr(self, 'nk2_wide_rows', 0)} records stayed wide (a value outside the narrow row's types)", flush=True)
+				rows_in = max(1, int(r.get("nk2_rows_taken", 0) or 0))
+				print(f"campaign nk2 stream: {getattr(self, 'nk2_wide_rows', 0)} records stayed wide (a value outside the narrow row's types), {1000.0 * getattr(self, 'nk2_wide_rows', 0) / rows_in:.2f} per 1,000 rows", flush=True)
 				self.writer.add_scalar("nk2_stream/wide_rows", float(getattr(self, "nk2_wide_rows", 0)), self.version)
 				self.nk2_wide_rows = 0
 			for reason in getattr(self.nk2_stream, "reasons_read", None) or []:  # (each game the history check refused since the last line, why)
@@ -1917,8 +1955,9 @@ class CampaignLearner:
 			self.nk2_heldout_batch = assemble(self.nk2_stream.heldout, rng=np.random.default_rng(0))
 		self.critic_oom = getattr(self, "critic_oom", None) or {"retries": 0}
 		due = CampaignLearner.heldout_due(self)  # (config.critic_heldout_old_every: the OLD held-out read every Nth update; the daily one, the rule's, every update)
+		pace = CampaignLearner.pacer(self)  # (config.critic_pace: None, or a short sleep after each read chunk and each step)
 		every = max(1, int(getattr(self.config, "critic_stream_reading_every", 1) or 1))
-		crit = {"stream_reading": (self.version + 1) % every == 0,  # (config.critic_stream_reading_every: the stream's before-step reading this update)
+		crit = {"pace": pace, "stream_reading": (self.version + 1) % every == 0,  # (config.critic_stream_reading_every: the stream's before-step reading this update)
 			"module": self.critic, "optimizer": self.critic_optimizer, "pool": pool, "pool_heldout": self.nk2_heldout_batch if due else None,
 			"pool_heldout_daily": CampaignLearner.daily_heldout_batch(self), "oom": self.critic_oom, **CampaignLearner.belly_inputs(self)}
 		updates = getattr(self, "head_scale_updates", 0)
@@ -1927,6 +1966,7 @@ class CampaignLearner:
 			scale = {"var": getattr(self, "head_var", None), "ramp": min(1.0, updates / HEAD_SCALE_RAMP)}  # (measured on the stream's rows, never held: e5 2026-11-19)
 		none = torch.zeros(0, dtype=torch.long, device=self.device)
 		memory = [("taken", rss_gb())]  # (the update's memory by stage, this process's RSS: e5's question of 2026-11-19)
+		card = CardSampler(self.device)  # (the card's utilization and memory over the update: e5 for the user, 2026-11-20)
 		clock = [("start", started), ("taken", time.time())]  # (the update's seconds by stage: e5's split, 2026-11-20)
 
 		def mark(stage):
@@ -1936,12 +1976,15 @@ class CampaignLearner:
 		try:
 			metrics = train_critic(self.critic, crit, self.config, none, *([None] * 12), lambda chunks: iter(()), None, self.device, head_scale=scale, marks=mark)
 		except torch.OutOfMemoryError as error:  # (its rows were taken: used once, never again)
+			card.stop()
 			torch.cuda.empty_cache()
 			print(f"campaign critic update {self.version + 1}: out of GPU memory, its {len(groups)} game-days dropped: {str(error)[:300]}", flush=True)
 			return False
 		self.version += 1
 		CampaignLearner.keep_ridge(self, metrics)
 		CampaignLearner.belly_observe(self, metrics)
+		if pace is not None:  # (the update's work without its sleeps, the next pacing's estimate)
+			metrics["critic_paced_s"], metrics["critic_pace_points"] = pace.slept, pace.points
 		if metrics.get("head_var") is not None:
 			self.head_var, self.head_scale_updates = metrics.pop("head_var"), updates + 1
 			weights = metrics.pop("head_weights", None) or {}
@@ -1952,6 +1995,8 @@ class CampaignLearner:
 			if self.version % CRITIC_KEEP_EVERY == 0:
 				self._save(self.out / f"checkpoint_{self.version:05d}.pt")
 		clock.append(("saved", time.time()))
+		card_stats = card.stop()
+		metrics.update(card_stats)
 		seconds = time.time() - started
 		metrics["host_available_gb"] = host_available_gb()
 		n_groups = len(groups)
@@ -1962,10 +2007,19 @@ class CampaignLearner:
 			print("campaign critic memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
 		print(f"campaign critic update {self.version}: {n_groups} game-days, {metrics.get('critic_rows_pool', 0)} rows, {metrics.get('critic_steps_pool', 0)} steps, {seconds:.0f} s", flush=True)
 		print("campaign critic seconds: " + "  ".join(f"{stage} {now - before:.1f}" for (_, before), (stage, now) in zip(clock, clock[1:])), flush=True)
+		if card_stats:
+			print("campaign card: " + "  ".join(f"{k[len('card_'):]} {v:.1f}" for k, v in card_stats.items()), flush=True)
+			for k, v in card_stats.items():
+				self.writer.add_scalar(f"critic/{k}", float(v), self.version)
 		read_counts = self.critic.__dict__.pop("_read_counts", None)  # (config.critic_graphs: how the update's reads went)
 		if read_counts:
 			print(f"campaign critic graphs: {read_counts['budget']} chunks at the window budget, {read_counts['every_slot']} at every slot (over the budget), {read_counts['eager']} eager (partial)", flush=True)  # (taken: the take and its labels' assembly; states: the take's forward; heldout: both reads; steps; saved: rule, charts, checkpoint)
 		self.writer.add_scalar("campaign/update_seconds", seconds, self.version)
+		reading = getattr(self, "nk2_last_reading", None)  # (config.critic_pace: what the next update's pacing reads)
+		if reading:
+			games = max(0.0, float(reading.get("nk2_buffer_before", 0)) - float(reading.get("nk2_buffer_after", 0)))
+			points = int(metrics.get("critic_pace_points", 0)) or int(metrics.get("critic_steps_pool", 0) or 0) + int(metrics.get("critic_rows_pool", 0) or 0) // max(1, int(getattr(self.config, "critic_take_chunk", 256) or 256))
+			self.pace_last = ((float(reading.get("nk2_games_per_minute", 0)), games), seconds - float(metrics.get("critic_paced_s", 0.0)), max(1, points))
 		CampaignLearner._report_critic(self, metrics)
 		write_critic_progress(self, metrics, seconds)
 		return True
@@ -1991,6 +2045,30 @@ class CampaignLearner:
 			if path.exists():
 				self.ridge_daily = json.loads(path.read_text())
 		return {"belly": belly_weights(rule.belly, rule.days, rule.end_share), "belly_value": rule.belly, "ridge_daily": getattr(self, "ridge_daily", None)}
+
+	def pacer(self):
+		"""(config.critic_pace; e5 for the user, 2026-11-20, S4) the update's work spread over the games' cycle: a sleep after
+		each read chunk and each step so that the update ends at ~90% of the time the stream takes to bring an update's
+		games (the last reading's games taken / games a minute); None with no slack, no reading yet, or off. The same
+		rows in the same order: only the time between them changes."""
+		if not getattr(self.config, "critic_pace", False):
+			return None
+		last = getattr(self, "pace_last", None)  # ((the stream's games a minute, games an update), the update's unpaced seconds, its points)
+		if not last or last[0][0] <= 0 or last[2] <= 0:
+			return None
+		(rate, games), work, points = last
+		target = 0.9 * games / rate * 60.0
+		each = max(0.0, target - work) / points
+		if each <= 0.0:
+			return None
+
+		def pace():
+			time.sleep(each)
+			pace.slept += each
+			pace.points += 1
+
+		pace.slept, pace.points = 0.0, 0
+		return pace
 
 	def keep_ridge(self, metrics):
 		"""The skill reading's ridge a critic update fitted (its first daily held-out read): kept, and saved beside the

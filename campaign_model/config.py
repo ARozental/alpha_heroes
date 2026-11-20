@@ -398,6 +398,13 @@ class CampaignConfig:
 	# (with nk2_narrow) the update's trained rows kept narrow on the card from the states pass to the end of the steps (no
 	# second decode), and the daily held-out narrowed once and kept on the card (no decode, no copy for its reads)
 	critic_card_cache: bool = False
+	# (campaign.stage "critic" only) the card's cache kept between updates, not emptied after each (learner.py: it made
+	# the card's memory go ~1 -> 20 GB every update); with cuda_memory_fraction's cap and expandable_segments
+	critic_keep_cache: bool = False
+	# (campaign.stage "critic") the update's work spread over the games' cycle when the trainer waits for games (e5 for the
+	# user, 2026-11-20: a smoother card): a short sleep after each read chunk and each step so the update ends at ~90% of
+	# the time the stream takes to bring an update's games; the same rows in the same order; nothing with no slack
+	critic_pace: bool = False
 	belly_start: float = 3.0
 	# The policy's credit at the same B (e5, 2026-11-20 07:04): Poisson day weights over our rows' daily gains less the
 	# critic's daily baselines, the end share on the week of V_end, one standardization (train.belly_credit); in place of

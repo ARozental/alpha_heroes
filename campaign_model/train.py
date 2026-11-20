@@ -1450,7 +1450,7 @@ def phi_only(cm, inputs):
 	return b.domain_knowledge(b.read_inputs(inputs)).phi_total
 
 
-def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256, full=None, keep=None):
+def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256, full=None, keep=None, pace=None):
 	"""An NK2 pool sample's tensors on the device (rivals, mask, share logit, targets with their valid masks), its rows'
 	states and Phi from the critic's trunk (no gradient, 256 rows a call, halved on running out of memory), its decoder
 	and its row count."""
@@ -1526,6 +1526,8 @@ def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256, fu
 				_, h, p = trunk_in_halves(cm, inputs, oom)
 				players_ = inputs["g_players"]
 			p_hidden[rows], p_phi[rows], p_players[rows] = h.float(), p.float(), players_.float()
+			if pace is not None:  # (config.critic_pace: the update's work spread over the games' cycle)
+				pace()
 		for rows, inputs in chunks_of([light[i : i + chunk] for i in range(0, len(light), chunk)]):
 			if raw:
 				inputs = inputs_on_device(inputs["wire"])
@@ -1640,7 +1642,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 	def read_heldout(held, suffix, heads_name):
 		"""A held-out block's readings before the steps (the critic never trains on it): unexplained, each head's, the loss;
 		the visible head's the same; under critic_*_pool_heldout<suffix> (the NK2 stream's held-out: "")."""
-		h_t, h_hidden, h_phi, _, h_m, h_players = pool_states(cm, held, device, config, oom=crit.get("oom"), players=True, chunk=128 if thin else int(getattr(config, "critic_heldout_chunk", 256) or 256))
+		h_t, h_hidden, h_phi, _, h_m, h_players = pool_states(cm, held, device, config, oom=crit.get("oom"), players=True, chunk=128 if thin else int(getattr(config, "critic_heldout_chunk", 256) or 256), pace=crit.get("pace"))
 		h_out = critic_outputs(cm, h_hidden, h_phi, h_t["rivals"], h_t["mask"], h_t["share_logit"].float())
 		h_rows = torch.arange(h_m, device=device)
 		stats[f"critic_unexplained_pool_heldout{suffix}"] = critic_unexplained(h_out, h_rows, h_t["targets"], h_t["share_valid"])
@@ -1691,7 +1693,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		if getattr(config, "critic_card_cache", False) and pool.get("train") is not None:  # (the trained rows' narrow bytes kept on the card for the steps)
 			keep = np.zeros(len(pool["decisions"]), dtype=bool)
 			keep[np.asarray(pool["train"], dtype=np.int64)] = True
-		pool_t, p_hidden, p_phi, decode_pool, m = pool_states(cm, pool, device, config, oom=crit.get("oom"), chunk=min(256, take_chunk) if thin else take_chunk, full=full, keep=keep)
+		pool_t, p_hidden, p_phi, decode_pool, m = pool_states(cm, pool, device, config, oom=crit.get("oom"), chunk=min(256, take_chunk) if thin else take_chunk, full=full, keep=keep, pace=crit.get("pace"))
 		if keep is not None:
 			stats["critic_card_take"] = 1.0 if pool_t.get("card_rows") is not None else 0.0
 		if full is not None:
@@ -1804,6 +1806,8 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			rows, inputs = next(it)
 			idx = torch.as_tensor(np.asarray(rows), device=device)
 			step_rows(name, idx, model_inputs(inputs) if name == "own" else inputs)
+			if crit.get("pace") is not None:  # (config.critic_pace)
+				crit["pace"]()
 	cm.eval()
 	if marks is not None:
 		marks("steps")
