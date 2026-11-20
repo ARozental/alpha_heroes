@@ -1450,6 +1450,8 @@ class CampaignLearner:
 				rate = r["nk2_games_per_minute"] * total / max(1, r["nk2_games_in"] + r["nk2_held_out"] + r["nk2_dropped"])
 				print("campaign nk2 stream by machine: " + "  ".join(f"{host} {n} games ({rate * n / total:.1f} a minute)" for host, n in sorted(hosts.items())), flush=True)
 			print(f"campaign nk2 stream: {r['nk2_games_in']} games in ({r['nk2_games_per_minute']:.1f} a minute), {r['nk2_dropped']} dropped by the history check, {r['nk2_over_memory']} ended over their memory cap, {r['nk2_held_out']} to the held-out ({'fixed' if r['nk2_heldout_ready'] else str(r['nk2_heldout_games_pending']) + ' of ' + str(self.config.nk2_heldout_games)}); the buffer {r['nk2_buffer_before']} -> {r['nk2_buffer_after']} games (groups over the mean a game); rows taken {r['nk2_rows_taken']} of {r['nk2_rows_wanted']} wanted", flush=True)
+			for reason in getattr(self.nk2_stream, "reasons_read", None) or []:  # (each game the history check refused since the last line, why)
+				print(f"campaign nk2 stream: dropped by the history check: {reason}", flush=True)
 			for key, value in r.items():
 				self.writer.add_scalar(f"nk2_stream/{key[len('nk2_'):]}", float(value), self.version)
 		if self.device.type == "cuda":  # (the allocator's live tensors and its reserve, and what the card has left)

@@ -100,7 +100,8 @@ def test_the_held_out_is_fixed_from_the_first_games_saved_and_the_same_after_a_r
 	again.put("g4", groups_of("g4", 8))  # (a restart's first game goes to the buffer: the held-out is never drawn again)
 	assert again.buffer_games() == 1 and [g["id"] for g in again.heldout] == [g["id"] for g in stream.heldout]
 	stream.dropped("g_last_index constant (7)")
-	assert stream.reading()["nk2_dropped"] == 1
+	assert stream.reading()["nk2_dropped"] == 1 and stream.reasons_read == ["g_last_index constant (7)"]  # (the line says why, e5 2026-11-20)
+	assert stream.reading()["nk2_dropped"] == 0 and stream.reasons_read == []
 
 
 def nk2_runner(tmp_path, monkeypatch, game, status="stopped at day 56"):

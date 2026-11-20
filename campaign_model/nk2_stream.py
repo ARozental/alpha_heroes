@@ -125,6 +125,7 @@ class NK2Stream:
 		with self.lock:
 			self.counts["dropped"] += 1
 			self.last["dropped_reason"] = str(reason)[:120]
+			self.window_reasons = (getattr(self, "window_reasons", []) + [str(reason)[:160]])[-10:]  # (since the last reading: the stream line says them, e5 2026-11-20)
 
 	def _fix_heldout(self):
 		"""The held-out from the pending games: whole groups drawn until heldout_rows trained rows, saved (whole or not at
@@ -211,4 +212,5 @@ class NK2Stream:
 				"nk2_heldout_ready": self.heldout is not None, "nk2_heldout_games_pending": len(self.pending),
 			}
 			self.counts, self.read_at = Counter(), now
+			self.reasons_read, self.window_reasons = getattr(self, "window_reasons", []), []  # (the reading's drops, their reasons: not charted)
 			return out
