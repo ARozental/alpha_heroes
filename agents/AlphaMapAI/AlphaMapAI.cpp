@@ -810,7 +810,8 @@ std::string AlphaMapAI::teacherJson() const
 	std::string unmatched;
 	for(const auto & [kind, count] : teacherUnmatched)
 		unmatched += (unmatched.empty() ? "\"" : ", \"") + kind + "\": " + std::to_string(count);
-	const auto keep = teacherKeep > 0 ? ", \"keep\": {\"r\": " + std::to_string(teacherKeep) + ", \"days\": " + std::to_string(keepDays) + ", \"seen\": " + std::to_string(keepSeenAll) + ", \"kept\": " + std::to_string(keepKeptAll) + "}" : std::string();
+	const auto keep = teacherKeep > 0 ? ", \"keep\": {\"r\": " + std::to_string(teacherKeep) + ", \"days\": " + std::to_string(keepDays) + ", \"seen\": " + std::to_string(keepSeenAll) + ", \"kept\": " + std::to_string(keepKeptAll)
+		+ ", \"light\": " + (teacherLight ? "true" : "false") + ", \"light_checked\": " + std::to_string(lightChecked) + ", \"light_mismatch\": " + std::to_string(lightMismatch) + "}" : std::string();
 	return ", \"teacher\": {\"matched\": " + std::to_string(teacherMatched) + ", \"approximate\": " + std::to_string(teacherApproximate) + ", \"unmatched\": {" + unmatched + "}" + keep + "}";
 }
 

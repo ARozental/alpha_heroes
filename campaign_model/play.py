@@ -45,7 +45,8 @@ def teacher_keep_settings(config, seed):
 	r = int(getattr(config, "nk2_teacher_keep", 0) or 0)
 	if r <= 0:
 		return ()
-	return (("ALPHA_MAP_TEACHER_KEEP", str(r)), ("ALPHA_MAP_TEACHER_SEED", str(int(seed) * 7919 + 23)), ("ALPHA_MAP_TEACHER_SHADOW", "1" if getattr(config, "nk2_teacher_shadow", False) else "0"))
+	return (("ALPHA_MAP_TEACHER_KEEP", str(r)), ("ALPHA_MAP_TEACHER_SEED", str(int(seed) * 7919 + 23)), ("ALPHA_MAP_TEACHER_SHADOW", "1" if getattr(config, "nk2_teacher_shadow", False) else "0"),
+		("ALPHA_MAP_TEACHER_LIGHT", "1" if getattr(config, "nk2_teacher_light", False) else "0"))
 
 
 def nk2_settings(config, seed=None):

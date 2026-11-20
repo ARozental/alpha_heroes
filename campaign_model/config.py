@@ -407,6 +407,10 @@ class CampaignConfig:
 	# (records.Game.shadow), so one game gives both paths
 	nk2_teacher_keep: int = 0
 	nk2_teacher_shadow: bool = False
+	# (step 2, with nk2_teacher_keep) the client matches each request on a light encode (only what matching needs) and
+	# encodes in full only the records its draw keeps (today's encode, so their inputs are today's); with the shadow on,
+	# every request's light match is compared with the full one's (the summary's keep.light_mismatch, 0 expected)
+	nk2_teacher_light: bool = False
 	# The run's stage (e5 for the user, 2026-11-19): "critic", the critic alone on the NK2 stream (no own games, no policy
 	# step, no link; an update when the stream holds a take above its floor); "policy", the policy alone on our games, the
 	# critic frozen; "critic_own", the critic alone on our policy's games (the policy plays, frozen: no policy step);

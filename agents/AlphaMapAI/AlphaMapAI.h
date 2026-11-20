@@ -192,6 +192,12 @@ class AlphaMapAI : public CAdventureAI
 	// with their serials a day ("keep"), so one game gives both paths (campaign_model/tests: the training rows equal)
 	int teacherKeep = 0;
 	bool keepShadow = false;
+	// ALPHA_MAP_TEACHER_LIGHT (with teacherKeep; step 2): each request matched on a light encode (encode's `light`), the
+	// full encode made only for a record the day's draw keeps. With the shadow on, every request is also encoded in full
+	// and its match compared with the light one's (the summary's keep.light_checked / light_mismatch: 0 expected)
+	bool teacherLight = false;
+	int64_t lightChecked = 0;
+	int64_t lightMismatch = 0;
 	std::mt19937_64 keepRng;
 	int keepDay = -1;
 	int keepSeen = 0;
@@ -209,6 +215,10 @@ class AlphaMapAI : public CAdventureAI
 	/// Under recordsMutex: a matched record of the teacher's (its serial set) placed: the draw's slot and, when every record
 	/// goes, records; its inputs copied (wire) only where it goes
 	void keepTeacherRecord(Record && entry, const Inputs & inputs);
+	/// The same with the record's wire made only if the record goes (ALPHA_MAP_TEACHER_LIGHT: its decision encoded in full)
+	void keepTeacherWire(Record && entry, const std::function<std::string()> & wire);
+	/// (step 2's shadow) today's match of a request (its full encode) against the light one's: lightChecked, lightMismatch
+	void compareLightMatch(const CPackForServer * pack, const Decision & lightDecision, const Choice & choice, bool exact, const std::string & unmatched, ObjectInstanceID first, ObjectInstanceID second);
 	// The battles our heroes fight, for the trainer's foresight labels (campaign_model/records.py): at battleStart both
 	// sides' armies and heroes, keyed to the decision that led there (the record serial before it); at battleEnd the
 	// outcome and casualties; sent with the records
@@ -484,11 +494,14 @@ private:
 	void rawRequest(const CPackForServer * pack, uint64_t serial, const Choice * choice, const std::string & unmatched, bool byPlayer = true);
 
 	// Inputs and legality (Encoder.cpp)
-	Decision encode(MapSchema::DecisionKind kind, ObjectInstanceID exchangeFirst = {}, ObjectInstanceID exchangeSecond = {});
+	// light (the teacher's records, ALPHA_MAP_TEACHER_LIGHT): only what matching a request needs (the token slots, the
+	// paths, the windows' places and MOVE's mask, the action entries); the rest of the inputs are left 0. Recorded
+	// decisions are encoded again in full (today's encode), so a light decision is never recorded
+	Decision encode(MapSchema::DecisionKind kind, ObjectInstanceID exchangeFirst = {}, ObjectInstanceID exchangeSecond = {}, bool light = false);
 	void encodeGlobal(Decision & decision);
 	void encodeHeroes(Decision & decision, PathfinderCache & paths);
 	void encodeTowns(Decision & decision);
-	void encodeWindows(Decision & decision, PathfinderCache & paths);
+	void encodeWindows(Decision & decision, PathfinderCache & paths, bool light = false);
 	/// A teleporter's entrance none of whose exits we have seen (TILE_UNSEEN_EXIT, OBJECT_UNSEEN_EXIT)
 	bool unseenExit(const CGObjectInstance * obj) const;
 	/// A visit by this hero that would give nothing, by what we know (B1b: TILE_EMPTY_FOR_HERO, m_empty)

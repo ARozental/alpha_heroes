@@ -446,7 +446,7 @@ int AlphaMapAI::owner(PlayerColor color) const
 	return OWNER_SELF + 1 + (color.getNum() - playerID.getNum() - 1 + PlayerColor::PLAYER_LIMIT_I) % PlayerColor::PLAYER_LIMIT_I;
 }
 
-Decision AlphaMapAI::encode(DecisionKind kind, ObjectInstanceID exchangeFirst, ObjectInstanceID exchangeSecond)
+Decision AlphaMapAI::encode(DecisionKind kind, ObjectInstanceID exchangeFirst, ObjectInstanceID exchangeSecond, bool light)
 {
 	Decision decision;
 	decision.kind = kind;
@@ -499,12 +499,18 @@ Decision AlphaMapAI::encode(DecisionKind kind, ObjectInstanceID exchangeFirst, O
 
 	PathfinderCache paths(cb.get(), PathfinderOptions(*cb));
 	revealChecked.clear();
-	encodeGlobal(decision);
-	encodeTowns(decision);
-	encodeHeroes(decision, paths);
-	encodeWindows(decision, paths);
-	encodeMap(decision, ours);
-	encodeTiles(decision);
+	if(!light) // (a light decision: only what matching needs, AlphaMapAI.h encode)
+	{
+		encodeGlobal(decision);
+		encodeTowns(decision);
+		encodeHeroes(decision, paths);
+	}
+	encodeWindows(decision, paths, light);
+	if(!light)
+	{
+		encodeMap(decision, ours);
+		encodeTiles(decision);
+	}
 	if(kind == DecisionKind::TURN)
 	{
 		encodeTurnActions(decision, paths);
@@ -857,7 +863,7 @@ void AlphaMapAI::encodeHeroes(Decision & decision, PathfinderCache & paths)
 	}
 }
 
-void AlphaMapAI::encodeWindows(Decision & decision, PathfinderCache & paths)
+void AlphaMapAI::encodeWindows(Decision & decision, PathfinderCache & paths, bool light)
 {
 	auto & in = decision.inputs;
 	const bool turn = decision.kind == DecisionKind::TURN;
@@ -881,10 +887,24 @@ void AlphaMapAI::encodeWindows(Decision & decision, PathfinderCache & paths)
 				int64_t flags = TILE_ON_MAP;
 				if(!cb->isVisible(pos))
 				{
-					in.at(In::w_flags, slot, row, column) = flags;
+					if(!light)
+						in.at(In::w_flags, slot, row, column) = flags;
 					continue;
 				}
 				flags |= TILE_REVEALED;
+				const auto * node = info.getPathInfo(pos);
+				if(light) // (MOVE's mask alone: the matching's; encode's light)
+				{
+					if(node && node->reachable())
+					{
+						if(canMove && pos == standing && revisitUseful(h))
+							in.at(In::move_mask, slot, row, column) = 1;
+						if(canMove && node->turns == 0 && pos != standing && node->action != EPathNodeAction::UNKNOWN
+							&& std::none_of(earlier.begin(), earlier.end(), [&](const int3 & c) { return inside(pos, c); }))
+							in.at(In::move_mask, slot, row, column) = 1;
+					}
+					continue;
+				}
 				const auto * tile = cb->getTile(pos, false);
 				in.at(In::w_terrain, slot, row, column) = tile->getTerrainID().getNum();
 				in.at(In::w_road, slot, row, column) = tile->getRoadID().getNum();
@@ -918,7 +938,6 @@ void AlphaMapAI::encodeWindows(Decision & decision, PathfinderCache & paths)
 						}
 				}
 				in.at(In::w_flags, slot, row, column) = flags;
-				const auto * node = info.getPathInfo(pos);
 				if(node && node->reachable())
 				{
 					in.at(In::w_turns, slot, row, column) = node->turns;

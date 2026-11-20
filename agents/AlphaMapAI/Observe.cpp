@@ -43,7 +43,8 @@ void AlphaMapAI::initTeacher(std::shared_ptr<Environment> environmentPtr, std::s
 	teacherKeep = std::max(0, std::stoi(environment("ALPHA_MAP_TEACHER_KEEP", "0")));
 	keepShadow = teacherKeep > 0 && environment("ALPHA_MAP_TEACHER_SHADOW", "0") == "1";
 	keepRng.seed(std::stoull(environment("ALPHA_MAP_TEACHER_SEED", "0")) * 1000003ULL + static_cast<uint64_t>(playerID.getNum()));
-	logAi->info("AlphaMapAI %s: recording Nullkiller2 as the teacher, day cap %d, records kept a day %d%s", playerID.toString(), dayCap, teacherKeep, keepShadow ? " (shadow: every record too)" : "");
+	teacherLight = teacherKeep > 0 && environment("ALPHA_MAP_TEACHER_LIGHT", "0") == "1";
+	logAi->info("AlphaMapAI %s: recording Nullkiller2 as the teacher, day cap %d, records kept a day %d%s%s", playerID.toString(), dayCap, teacherKeep, teacherLight ? ", matched on light encodes" : "", keepShadow ? " (shadow: every record too)" : "");
 }
 
 int AlphaMapAI::keepSlot(int today)
@@ -85,11 +86,16 @@ void AlphaMapAI::closeKeepDay()
 
 void AlphaMapAI::keepTeacherRecord(Record && entry, const Inputs & inputs)
 {
+	keepTeacherWire(std::move(entry), [&inputs]() { return inputs.wire(); });
+}
+
+void AlphaMapAI::keepTeacherWire(Record && entry, const std::function<std::string()> & wire)
+{
 	const int slot = keepSlot(entry.day);
 	const bool every = slot == -2 || keepShadow;
 	if(!every && slot < 0)
-		return; // (not drawn: never copied, compressed or sent)
-	entry.inputs = inputs.wire();
+		return; // (not drawn: never copied, compressed or sent; with ALPHA_MAP_TEACHER_LIGHT never encoded in full)
+	entry.inputs = wire();
 	if(slot >= 0)
 	{
 		Record kept;
@@ -215,7 +221,8 @@ void AlphaMapAI::observe(const CPackForServer * pack, bool byPlayer)
 	}
 	try
 	{
-		auto decision = encode(DecisionKind::TURN);
+		const bool light = teacherLight; // (step 2: matched on a light encode, the full one made only for a record kept)
+		auto decision = encode(DecisionKind::TURN, {}, {}, light);
 		Choice choice;
 		bool exact = true;
 		std::string unmatched; // the request's kind, when it has no equal
@@ -231,13 +238,15 @@ void AlphaMapAI::observe(const CPackForServer * pack, bool byPlayer)
 			std::tie(first, second) = std::tuple(p->src.artHolder, p->dst.artHolder);
 		if(choice.type < 0 && first != ObjectInstanceID() && cb->getObj(first, false) && cb->getObj(second, false))
 		{
-			auto exchange = encode(DecisionKind::EXCHANGE, first, second);
+			auto exchange = encode(DecisionKind::EXCHANGE, first, second, light);
 			Choice met;
 			bool metExact = true;
 			std::string why;
 			if(matchRequest(exchange, pack, met, metExact, why))
 				std::tie(decision, choice, exact) = std::tuple(std::move(exchange), met, metExact);
 		}
+		if(light && keepShadow) // (the shadow test of step 2: the same request matched on today's full encode, compared)
+			compareLightMatch(pack, decision, choice, exact, unmatched, first, second);
 		if(choice.type < 0)
 		{
 			const auto kind = unmatched.empty() ? std::string(typeid(*pack).name()) : unmatched;
@@ -260,7 +269,13 @@ void AlphaMapAI::observe(const CPackForServer * pack, bool byPlayer)
 			entry.serial = choice.record = ++recordSerial;
 			entry.choice.record = entry.serial;
 			serial = entry.serial;
-			keepTeacherRecord(std::move(entry), decision.inputs); // (every record, or the day's draw: ALPHA_MAP_TEACHER_KEEP)
+			if(light) // (the record's inputs from today's full encode of its decision, made only if it is kept)
+			{
+				const auto kind = decision.kind;
+				keepTeacherWire(std::move(entry), [&]() { return kind == DecisionKind::EXCHANGE ? encode(kind, first, second).inputs.wire() : encode(kind).inputs.wire(); });
+			}
+			else
+				keepTeacherRecord(std::move(entry), decision.inputs); // (every record, or the day's draw: ALPHA_MAP_TEACHER_KEEP)
 			++teacherMatched;
 			teacherApproximate += exact ? 0 : 1;
 		}
@@ -281,6 +296,32 @@ void AlphaMapAI::observe(const CPackForServer * pack, bool byPlayer)
 		rawRequest(pack, 0, nullptr, std::string("not encoded: ") + e.what());
 		++errors;
 	}
+}
+
+void AlphaMapAI::compareLightMatch(const CPackForServer * pack, const Decision & lightDecision, const Choice & choice, bool exact, const std::string & unmatched, ObjectInstanceID first, ObjectInstanceID second)
+{
+	// Today's path: the full encode, its match, the exchange's when the turn has none
+	auto full = encode(DecisionKind::TURN);
+	Choice fullChoice;
+	bool fullExact = true;
+	std::string fullUnmatched;
+	matchRequest(full, pack, fullChoice, fullExact, fullUnmatched);
+	if(fullChoice.type < 0 && first != ObjectInstanceID() && cb->getObj(first, false) && cb->getObj(second, false))
+	{
+		auto exchange = encode(DecisionKind::EXCHANGE, first, second);
+		Choice met;
+		bool metExact = true;
+		std::string why;
+		if(matchRequest(exchange, pack, met, metExact, why))
+			std::tie(full, fullChoice, fullExact) = std::tuple(std::move(exchange), met, metExact);
+	}
+	const bool same = fullChoice.type == choice.type && fullChoice.index == choice.index && fullChoice.cell == choice.cell && fullExact == exact && full.kind == lightDecision.kind
+		&& (choice.type >= 0 || fullUnmatched == unmatched) && (choice.type < 0 || full.echoIndex(choice.type, choice.index) == lightDecision.echoIndex(choice.type, choice.index));
+	std::scoped_lock lock(recordsMutex);
+	++lightChecked;
+	if(!same && ++lightMismatch <= 5)
+		logAi->error("AlphaMapAI %s: a light match differs from the full one: light (kind %d, type %d, index %d, cell %d, exact %d, %s) full (kind %d, type %d, index %d, cell %d, exact %d, %s)", playerID.toString(),
+			static_cast<int>(lightDecision.kind), choice.type, choice.index, choice.cell, exact ? 1 : 0, unmatched, static_cast<int>(full.kind), fullChoice.type, fullChoice.index, fullChoice.cell, fullExact ? 1 : 0, fullUnmatched);
 }
 
 void AlphaMapAI::initHuman(std::shared_ptr<Environment> environmentPtr, std::shared_ptr<CCallback> callback)
