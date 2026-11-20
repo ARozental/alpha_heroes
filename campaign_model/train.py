@@ -1450,7 +1450,7 @@ def phi_only(cm, inputs):
 	return b.domain_knowledge(b.read_inputs(inputs)).phi_total
 
 
-def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256, full=None):
+def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256, full=None, keep=None):
 	"""An NK2 pool sample's tensors on the device (rivals, mask, share logit, targets with their valid masks), its rows'
 	states and Phi from the critic's trunk (no gradient, 256 rows a call, halved on running out of memory), its decoder
 	and its row count."""
@@ -1479,10 +1479,36 @@ def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256, fu
 	everything = np.arange(m) if full is None else np.flatnonzero(full)
 	light = np.zeros(0, dtype=np.int64) if full is None else np.flatnonzero(~np.asarray(full, dtype=bool))
 	graphs = read_graphs(cm, config, device, decode_pool)  # (config.critic_graphs: a whole chunk's read through a recorded graph)
+	card = pool.get("card_wire")  # (config.critic_card_cache: the pool's narrow rows already on the card: no decode, no copy)
+	raw = graphs is not None or keep is not None or card is not None  # (the chunks' bytes as they are, converted here)
+
+	def chunks_of(rows_list):
+		"""(rows, inputs): the card's rows sliced (card), else decoded ahead (the bytes as sent when raw)."""
+		if card is not None:
+			for rows in rows_list:
+				yield rows, {"wire": card[torch.as_tensor(rows, device=card.device)]}
+			return
+		yield from _prefetched(rows_list, decode_pool, device, convert=None if raw else getattr(decode_pool, "convert", None), threads=config.decode_threads)
+
+	if keep is not None:  # (config.critic_card_cache: these rows' narrow bytes kept on the card for the steps)
+		kept_rows = np.flatnonzero(np.asarray(keep, dtype=bool))
+		position = np.full(m, -1, dtype=np.int64)
+		position[kept_rows] = np.arange(len(kept_rows))
+		kept = torch.empty((len(kept_rows), NARROW_BYTES), dtype=torch.uint8, device=device) if all(is_narrow(pool["decisions"][i]) for i in kept_rows) else None
+		pool_t["card_rows"] = kept  # (None: a kept row is wide, no cache this time)
+		pool_t["card_position"] = torch.as_tensor(position, device=device)
 	with torch.no_grad():  # (the pool's states for its rows' rivals, and its fit before the steps)
-		for rows, inputs in _prefetched([everything[i : i + chunk] for i in range(0, len(everything), chunk)], decode_pool, device, convert=None if graphs is not None else getattr(decode_pool, "convert", None), threads=config.decode_threads):
-			if graphs is not None:  # (the bytes as sent: the graph converts them; the last, partial chunk eager)
+		for rows, inputs in chunks_of([everything[i : i + chunk] for i in range(0, len(everything), chunk)]):
+			if raw:
 				wire = inputs["wire"]
+				if keep is not None and pool_t["card_rows"] is not None and wire.shape[1] != NARROW_BYTES:
+					pool_t["card_rows"] = None  # (a chunk with a wide record: no cache this time, the steps decode as before)
+				if keep is not None and pool_t["card_rows"] is not None:
+					here = position[np.asarray(rows)]
+					mine = here >= 0
+					if mine.any():
+						pool_t["card_rows"][torch.as_tensor(here[mine], device=device)] = wire[torch.as_tensor(np.flatnonzero(mine), device=wire.device)].to(device)
+			if graphs is not None:  # (the graph converts the bytes; the last, partial chunk eager)
 				counts = cm.__dict__.setdefault("_read_counts", Counter())  # (the update line's: chunks at the budget, at every slot, eager)
 				if len(rows) == chunk:
 					budget = windows_for(len(rows), chunk_windows(wire), config)
@@ -1495,10 +1521,14 @@ def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256, fu
 					_, h, p = trunk_in_halves(cm, inputs, oom)
 					players_ = inputs["g_players"]
 			else:
+				if raw:
+					inputs = inputs_on_device(wire)
 				_, h, p = trunk_in_halves(cm, inputs, oom)
 				players_ = inputs["g_players"]
 			p_hidden[rows], p_phi[rows], p_players[rows] = h.float(), p.float(), players_.float()
-		for rows, inputs in _prefetched([light[i : i + chunk] for i in range(0, len(light), chunk)], decode_pool, device, convert=getattr(decode_pool, "convert", None), threads=config.decode_threads):
+		for rows, inputs in chunks_of([light[i : i + chunk] for i in range(0, len(light), chunk)]):
+			if raw:
+				inputs = inputs_on_device(inputs["wire"])
 			p_phi[rows], p_players[rows] = phi_only(cm, inputs).float(), inputs["g_players"].float()
 	if players:  # (each row's g_players: the free head's share prior)
 		return pool_t, p_hidden, p_phi, decode_pool, m, p_players
@@ -1657,7 +1687,13 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			full = np.zeros(len(pool["decisions"]), dtype=bool)
 			referenced = np.asarray(pool["rivals"])[np.asarray(pool["train"], dtype=np.int64)]
 			full[referenced[referenced >= 0]] = True
-		pool_t, p_hidden, p_phi, decode_pool, m = pool_states(cm, pool, device, config, oom=crit.get("oom"), chunk=min(256, take_chunk) if thin else take_chunk, full=full)
+		keep = None
+		if getattr(config, "critic_card_cache", False) and pool.get("train") is not None:  # (the trained rows' narrow bytes kept on the card for the steps)
+			keep = np.zeros(len(pool["decisions"]), dtype=bool)
+			keep[np.asarray(pool["train"], dtype=np.int64)] = True
+		pool_t, p_hidden, p_phi, decode_pool, m = pool_states(cm, pool, device, config, oom=crit.get("oom"), chunk=min(256, take_chunk) if thin else take_chunk, full=full, keep=keep)
+		if keep is not None:
+			stats["critic_card_take"] = 1.0 if pool_t.get("card_rows") is not None else 0.0
 		if full is not None:
 			stats["critic_rows_pool_states"] = int(full.sum())
 		else:
@@ -1670,7 +1706,11 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		trained = np.asarray(pool["train"], dtype=np.int64) if pool.get("train") is not None else np.arange(m)
 		perm = np.random.permutation(trained)
 		pool_chunks = [perm[i : i + size] for i in range(0, len(perm), size)]
-		pool_iter = _prefetched(pool_chunks, decode_pool, device, convert=getattr(decode_pool, "convert", None), threads=config.decode_threads)
+		if pool_t.get("card_rows") is not None:  # (config.critic_card_cache: each minibatch's rows taken from the card, converted there)
+			card_rows, card_position = pool_t["card_rows"], pool_t["card_position"]
+			pool_iter = ((rows, inputs_on_device(card_rows[card_position[torch.as_tensor(np.asarray(rows), device=device)]])) for rows in pool_chunks)
+		else:
+			pool_iter = _prefetched(pool_chunks, decode_pool, device, convert=getattr(decode_pool, "convert", None), threads=config.decode_threads)
 		stats["critic_rows_pool"] = int(len(trained))
 		if head_w is None and head_scale is not None:  # (campaign.stage "critic": the heads' weights from the stream's rows)
 			head_w, stats["head_var"], stats["head_weights"] = stream_head_weights(pool_t, p_phi, trained, head_scale, config, device)

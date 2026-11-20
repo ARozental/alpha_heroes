@@ -2031,7 +2031,32 @@ class CampaignLearner:
 		stream = getattr(self, "nk2_stream", None)
 		if getattr(self, "nk2_heldout_daily_batch", None) is None and stream is not None and getattr(stream, "daily_heldout", None):
 			self.nk2_heldout_daily_batch = assemble(stream.daily_heldout, rng=np.random.default_rng(0))
+			if getattr(self.config, "critic_card_cache", False) and getattr(self.device, "type", "cpu") == "cuda":
+				CampaignLearner.cache_on_card(self, self.nk2_heldout_daily_batch, "the daily held-out")
 		return getattr(self, "nk2_heldout_daily_batch", None)
+
+	def cache_on_card(self, pool, what):
+		"""(config.critic_card_cache) a fixed pool's records narrowed (records.narrow_record) and its narrow rows kept on
+		the card as one tensor (pool["card_wire"]): its reads then slice it, with no decode and no copy. A record that does
+		not fit keeps the pool as it was (said)."""
+		import dataclasses
+
+		import torch
+
+		from .records import NARROW_BYTES, decode_wire_narrow, narrow_record
+
+		decisions = []
+		for d in pool["decisions"]:
+			blob, ok = narrow_record(d.inputs)
+			if not ok:
+				print(f"campaign: {what} not cached on the card: a record outside the narrow row's types", flush=True)
+				return
+			decisions.append(d if blob is d.inputs else dataclasses.replace(d, inputs=blob))
+		card = torch.empty((len(decisions), NARROW_BYTES), dtype=torch.uint8, device=self.device)
+		for i in range(0, len(decisions), 1024):
+			card[i : i + 1024] = torch.from_numpy(decode_wire_narrow(decisions[i : i + 1024])).to(self.device)
+		pool["decisions"], pool["card_wire"] = decisions, card
+		print(f"campaign: {what} cached on the card, narrow: {len(decisions)} rows, {card.numel() / 1e9:.2f} GB", flush=True)
 
 	def nk2_room(self):
 		"""Whether an NK2 game may be handed in now: the held-out filling, the buffer (in games: its groups over the mean

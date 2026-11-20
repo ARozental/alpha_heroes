@@ -412,3 +412,44 @@ def test_the_critic_reads_a_narrowed_pool_as_the_wide_one(monkeypatch):
 	wide = train.pool_states(critic, pool, torch.device("cpu"), cfg)
 	thin = train.pool_states(critic, narrow, torch.device("cpu"), cfg)
 	assert torch.equal(wide[1], thin[1]) and torch.equal(wide[2], thin[2])
+
+
+def test_the_card_cache_reads_and_trains_as_the_decoded_rows(monkeypatch):
+	"""config.critic_card_cache (with nk2_narrow): a pool read from its rows on the card (pool["card_wire"]) gives the
+	decoded read's states; an update whose steps take the trained rows kept on the card from the states pass moves the
+	critic as one that decodes them again, from the same pool and seeds."""
+	from campaign_model import train
+	from campaign_model.belly import belly_weights
+	from campaign_model.critic_store import assemble, game_groups
+	from campaign_model.records import decode_wire_narrow, narrow_record
+	from campaign_model.tests.test_critic_store import CHANGE, small_game
+	from campaign_model.tests.test_model import encoded
+
+	x = rich_inputs(8, seed=5)
+	for name in x:
+		if np.asarray(x[name]).dtype.kind in "iu":
+			x[name] = np.clip(np.asarray(x[name]), -1, 3)
+	cfg = CampaignConfig(**SMALL, critic_net=True, critic_batch=4, critic_days=DAYS, critic_wire_decode=True, nk2_narrow=True)
+	torch.manual_seed(2)
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	groups = [g for i in range(3) for g in game_groups(small_game(days=8, inputs=[encoded(x, b) for b in range(8)]), f"g{i}", dataclasses.replace(CHANGE, critic_days=DAYS), rng=np.random.default_rng(i))]
+	pool = assemble(groups, rng=np.random.default_rng(0))
+	pool["decisions"] = [dataclasses.replace(d, inputs=narrow_record(d.inputs)[0]) for d in pool["decisions"]]
+	monkeypatch.setattr(train, "converts_on_device", lambda device: True)
+	critic.eval()
+	plain = train.pool_states(critic, pool, torch.device("cpu"), cfg)
+	carded = dict(pool, card_wire=torch.from_numpy(decode_wire_narrow(pool["decisions"])))
+	cached = train.pool_states(critic, carded, torch.device("cpu"), cfg)
+	assert torch.equal(plain[1], cached[1]) and torch.equal(plain[2], cached[2])
+	results = []
+	for cache in (False, True):
+		cm = copy.deepcopy(critic)
+		crit = {"module": cm, "optimizer": critic_optimizer(cm, cfg), "pool": pool, "pool_heldout": None, "pool_heldout_daily": None, "oom": {"retries": 0}, "belly": belly_weights(3.0, DAYS, 0.10), "belly_value": 3.0}
+		torch.manual_seed(11)
+		np.random.seed(11)
+		metrics = train.train_critic(cm, crit, dataclasses.replace(cfg, critic_card_cache=cache), torch.zeros(0, dtype=torch.long), *([None] * 12), lambda chunks: iter(()), None, torch.device("cpu"), head_scale={"var": None, "ramp": 1.0})
+		results.append((cm, metrics))
+	(off, m_off), (on, m_on) = results
+	assert m_on.get("critic_card_take") == 1.0 and "critic_card_take" not in m_off
+	for (name, a), (_, b) in zip(off.state_dict().items(), on.state_dict().items()):
+		assert torch.allclose(a, b, atol=1e-6), name

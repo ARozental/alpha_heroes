@@ -395,6 +395,9 @@ class CampaignConfig:
 	# (records.narrow_record, narrow_types.py: ~33% of the bytes, the same values), where the game played; the trainer's
 	# chunks of narrow records copied and converted narrow. A record that does not fit stays wide (counted on the line)
 	nk2_narrow: bool = False
+	# (with nk2_narrow) the update's trained rows kept narrow on the card from the states pass to the end of the steps (no
+	# second decode), and the daily held-out narrowed once and kept on the card (no decode, no copy for its reads)
+	critic_card_cache: bool = False
 	belly_start: float = 3.0
 	# The policy's credit at the same B (e5, 2026-11-20 07:04): Poisson day weights over our rows' daily gains less the
 	# critic's daily baselines, the end share on the week of V_end, one standardization (train.belly_credit); in place of
