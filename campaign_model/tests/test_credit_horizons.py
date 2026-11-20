@@ -160,3 +160,59 @@ def test_the_gate_reads_the_share_terms_at_the_trust_the_run_will_use(capsys):
 	with pytest.raises(CreditGateError, match=r"share5 \(ratio 1.96\)"):
 		credit_gate_check(stats, calibrated=False, share_trust=0.0, trust_floor=0.4)
 	credit_gate_check(stats, calibrated=True, share_trust=0.0, trust_floor=0.4)  # (calibrated: no trust in it, no stop)
+
+
+def test_credit_calibrated_is_a_mode_and_the_staged_lines_words_still_parse():
+	"""(e5 for the user, 2026-11-19 19:11) "none", "growth", "all"; the earlier flag's true/false read as all/none, so a
+	staged line's campaign.credit_calibrated=false still parses (with_overrides of a str field keeps the word)."""
+	from battle_model.train import TrainConfig, with_overrides
+	from campaign_model.train import calibration_mode
+
+	assert [calibration_mode(v) for v in (False, True, None, "false", "TRUE", "none", "growth", "All", "0", "1")] == ["none", "all", "none", "none", "all", "none", "growth", "all", "none", "all"]
+	with pytest.raises(ValueError, match="credit_calibrated"):
+		calibration_mode("growht")
+	assert CampaignConfig().credit_calibrated == "none"
+	for word, mode in (("false", "none"), ("true", "all"), ("growth", "growth")):
+		config = with_overrides(TrainConfig(), [f"campaign.credit_calibrated={word}"])
+		assert calibration_mode(config.campaign.credit_calibrated) == mode
+
+
+def test_mode_growth_fits_the_growth_terms_only_and_every_mode_reads_the_fit():
+	"""Mode "growth": the growth terms by calibrated_baseline (beta in [0, 1], ratio at most 1), the share terms on the
+	trust as in "none". In every mode each term reads fit_beta and fit_ratio on its own rows: the fit's 1 - rho^2 when
+	beta is inside [0, 1], and equal to the run's own beta and ratio where the mode fits that term."""
+	n = 400
+	targets, growth = labels(n, seed=5)
+	g = torch.Generator().manual_seed(4)
+	value_k, growth_k = torch.randn(n, c.N_VALUE_OFFSETS, generator=g), torch.randn(n, c.N_VALUE_OFFSETS, generator=g) * 3.0
+	log_phi = torch.zeros(n)
+	runs = {mode: horizon_terms(targets, growth, value_k, growth_k, log_phi, 0.4, calibrated=mode) for mode in ("none", "growth", "all")}
+	for h in (2, 5, 7):
+		none, grow_only, every = (runs[m][2] for m in ("none", "growth", "all"))
+		for stats in (none, grow_only, every):  # (the fit's readings whatever the mode, the same rows: the same numbers)
+			for t in ("share", "growth"):
+				assert stats[f"credit_{t}{h}_fit_beta"] == pytest.approx(none[f"credit_{t}{h}_fit_beta"])
+				assert stats[f"credit_{t}{h}_fit_ratio"] == pytest.approx(none[f"credit_{t}{h}_fit_ratio"], abs=1e-6)
+				assert stats[f"credit_{t}{h}_fit_ratio"] <= 1.0 + 1e-5
+		assert grow_only[f"credit_share{h}_beta"] == 0.4 and grow_only[f"credit_share{h}_var_ratio"] == pytest.approx(none[f"credit_share{h}_var_ratio"])
+		assert grow_only[f"credit_growth{h}_beta"] == pytest.approx(none[f"credit_growth{h}_fit_beta"]) and none[f"credit_growth{h}_beta"] == 1.0
+		assert grow_only[f"credit_growth{h}_var_ratio"] == pytest.approx(none[f"credit_growth{h}_fit_ratio"], abs=1e-5)
+		assert every[f"credit_share{h}_var_ratio"] == pytest.approx(none[f"credit_share{h}_fit_ratio"], abs=1e-5)
+		rho, beta = none[f"credit_growth{h}_rho"], none[f"credit_growth{h}_fit_beta"]
+		if 0.0 < beta < 1.0:
+			assert none[f"credit_growth{h}_fit_ratio"] == pytest.approx(1.0 - rho * rho, abs=0.01)
+	assert torch.equal(torch.isfinite(runs["growth"][0]), torch.isfinite(runs["none"][0])) and torch.allclose(runs["growth"][0].nan_to_num(), runs["none"][0].nan_to_num())
+
+
+def test_the_gate_in_mode_growth_gates_the_share_terms_and_prints_the_fit(capsys):
+	"""Mode "growth": the share terms gated at max(trust, floor) as in "none"; every term printed with its fit."""
+	from campaign_model.train import CreditGateError, credit_gate_check
+
+	stats = {f"credit_{t}{h}_{w}": v for t in ("share", "growth") for h in (2, 5, 7) for w, v in (("rho", 0.3), ("s", 0.4), ("var_ratio", 0.9), ("beta", 1.0), ("fit_beta", 0.75), ("fit_ratio", 0.91))}
+	credit_gate_check(stats, calibrated="growth", share_trust=0.0, trust_floor=0.4)
+	out = capsys.readouterr().out
+	assert "the growth terms calibrated" in out and out.count("(if fitted: beta 0.75 ratio 0.91)") == 6 and "(at trust 0.40: 0.93)" in out
+	stats["credit_share5_rho"], stats["credit_share5_s"] = 0.2, 3.0
+	with pytest.raises(CreditGateError, match=r"share5 \(ratio 1.96\).*credit_calibrated=growth"):
+		credit_gate_check(stats, calibrated="growth", share_trust=0.0, trust_floor=0.4)
+	credit_gate_check(stats, calibrated="all", share_trust=0.0, trust_floor=0.4)  # (all six fitted: printed, never stopped)

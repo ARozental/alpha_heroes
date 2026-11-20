@@ -1553,12 +1553,31 @@ def calibrated_baseline(real, forecast):
 	return alpha + beta * forecast, alpha, beta
 
 
+CALIBRATION_MODES = ("none", "growth", "all")
+
+
+def calibration_mode(value):
+	"""config.credit_calibrated as one of CALIBRATION_MODES (e5 for the user, 2026-11-19 19:11): "none" today's forms,
+	"growth" the three growth terms fitted (calibrated_baseline) with the share terms on the trust, "all" the six fitted;
+	a bool or "true"/"false" (the earlier flag, a staged line's words) read as all/none."""
+	if isinstance(value, bool) or value is None:
+		return "all" if value else "none"
+	text = str(value).strip().lower()
+	mode = {"true": "all", "1": "all", "yes": "all", "false": "none", "0": "none", "no": "none", "": "none"}.get(text, text)
+	if mode not in CALIBRATION_MODES:
+		raise ValueError(f"campaign.credit_calibrated: {value!r} is none of {CALIBRATION_MODES} (or true/false)")
+	return mode
+
+
 def horizon_terms(targets, growth_real, value_k, growth_k, log_phi, share_trust, calibrated=False):
 	"""The credit's two terms at each horizon of HORIZONS, [n, K] each, nan where the label is unknown: the share's real
 	change less its baseline (trust x V_k + (1 - trust) x the batch's mean, share_baseline's; calibrated: alpha + beta x
 	V_k) and the real log growth less its baseline (G_k's forecast whole; calibrated: alpha + beta x G_k). value_k,
 	growth_k: the heads' logits [n, K]. Readings for each term and horizon (rows where known): alpha, beta, the variance
-	ratio var(term) / var(real), rho (forecast against real) and s (the forecast's spread over the real's)."""
+	ratio var(term) / var(real), rho (forecast against real) and s (the forecast's spread over the real's). calibrated:
+	calibration_mode's word ("growth": the growth terms fitted, the share terms on the trust). Whatever the mode, each
+	term also reads what the fit would give on the same rows (e5, 2026-11-19): fit_beta and fit_ratio."""
+	mode = calibration_mode(calibrated)
 	device = value_k.device
 	real = torch.from_numpy(np.asarray(targets, dtype=np.float32)).to(device) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP
 	predicted = torch.sigmoid(value_k.float()) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP
@@ -1567,8 +1586,9 @@ def horizon_terms(targets, growth_real, value_k, growth_k, log_phi, share_trust,
 	share, growth, stats = torch.empty_like(real), torch.empty_like(grown), {}
 	for k, h in enumerate(HORIZONS):
 		for name, x, f, out in (("share", real[:, k], predicted[:, k], share), ("growth", grown[:, k], forecast[:, k], growth)):
-			if calibrated:
-				b, alpha, beta = calibrated_baseline(x, f)
+			fitted = calibrated_baseline(x, f)
+			if mode == "all" or (mode == "growth" and name == "growth"):
+				b, alpha, beta = fitted
 			elif name == "share":
 				b, beta = share_baseline(x, f, share_trust), float(share_trust)
 				known = torch.isfinite(x)
@@ -1586,6 +1606,8 @@ def horizon_terms(targets, growth_real, value_k, growth_k, log_phi, share_trust,
 				stats[f"{tag}_var_ratio"] = float(rs.var() / xs.var().clamp(min=1e-12))
 				stats[f"{tag}_rho"] = float(((xs - xs.mean()) * (fs - fs.mean())).mean() / max(sx * sf, 1e-12))
 				stats[f"{tag}_s"] = sf / max(sx, 1e-12)
+				stats[f"{tag}_fit_beta"] = fitted[2]  # (if fitted: the readings beside the run's own, on the same rows)
+				stats[f"{tag}_fit_ratio"] = float((xs - fitted[0][known]).var() / xs.var().clamp(min=1e-12))
 	return share, growth, stats
 
 
@@ -1600,22 +1622,28 @@ def credit_gate_check(stats, calibrated, ratio_max=1.2, share_trust=0.0, trust_f
 	baseline at all. The share terms' baseline is trust x V_k + (1 - trust) x the batch's mean, and at the first update the
 	trust is 0 (nothing measured yet): their measured ratio is 1 by construction. So for them the gate also reads the ratio
 	the run WILL use from its second update, at t = max(share_trust, trust_floor): 1 - 2 t rho s + t^2 s^2 (e5's review,
-	item 1), and gates on the larger of the two. The growth terms take their forecast whole: their measured ratio."""
+	item 1), and gates on the larger of the two. The growth terms take their forecast whole: their measured ratio.
+	calibrated (calibration_mode): "all" prints and never stops (a fitted ratio is at most 1); "growth" gates the share
+	terms as above (the growth terms fitted cannot pass 1). Each term also prints what the fit would give (fit_beta,
+	fit_ratio), whatever the mode."""
+	mode = calibration_mode(calibrated)
 	t = max(float(share_trust), float(trust_floor))
 	rows = []
 	for name in ("share", "growth"):
 		for h in HORIZONS:
 			tag = f"credit_{name}{h}"
 			rho, s_, ratio, beta = (stats.get(f"{tag}_{k}", float("nan")) for k in ("rho", "s", "var_ratio", "beta"))
-			at = 1.0 - 2.0 * t * rho * s_ + t * t * s_ * s_ if name == "share" and not calibrated else float("nan")
-			rows.append((f"{name}{h}", rho, s_, ratio, beta, at, int(stats.get(f"{tag}_n", 0))))
+			at = 1.0 - 2.0 * t * rho * s_ + t * t * s_ * s_ if name == "share" and mode != "all" else float("nan")
+			fit = (stats.get(f"{tag}_fit_beta", float("nan")), stats.get(f"{tag}_fit_ratio", float("nan")))
+			rows.append((f"{name}{h}", rho, s_, ratio, beta, at, int(stats.get(f"{tag}_n", 0)), fit))
 			if at == at:
 				stats[f"{tag}_var_ratio_at_trust"] = at
-	print("campaign credit gate (the policy's first update, before any step; " + ("calibrated" if calibrated else "uncalibrated") + f"; the share terms also at trust {t:.2f}): "
-		+ "  ".join(f"{n} rho {r:+.3f} s {sp:.2f} ratio {v:.2f}" + (f" (at trust {t:.2f}: {a:.2f})" if a == a else "") + f" beta {b:.2f} n {k}" for n, r, sp, v, b, a, k in rows), flush=True)
-	bad = [(n, max(v, a if a == a else v)) for n, _, _, v, _, a, _ in rows if (v == v and v > ratio_max) or (a == a and a > ratio_max)]
-	if bad and not calibrated:
-		raise CreditGateError(f"THE CREDIT GATE: the baselines add variance on {', '.join(f'{n} (ratio {v:.2f})' for n, v in bad)} (over {ratio_max}): stopped before the policy's first step; campaign.credit_calibrated or the user's word")
+	label = {"none": "uncalibrated", "growth": "the growth terms calibrated", "all": "calibrated"}[mode]
+	print(f"campaign credit gate (the policy's first update, before any step; {label}; the share terms also at trust {t:.2f}): "
+		+ "  ".join(f"{n} rho {r:+.3f} s {sp:.2f} ratio {v:.2f}" + (f" (at trust {t:.2f}: {a:.2f})" if a == a else "") + f" beta {b:.2f} n {k} (if fitted: beta {fb:.2f} ratio {fr:.2f})" for n, r, sp, v, b, a, k, (fb, fr) in rows), flush=True)
+	bad = [(n, max(v, a if a == a else v)) for n, _, _, v, _, a, _, _ in rows if (v == v and v > ratio_max) or (a == a and a > ratio_max)]
+	if bad and mode != "all":
+		raise CreditGateError(f"THE CREDIT GATE: the baselines add variance on {', '.join(f'{n} (ratio {v:.2f})' for n, v in bad)} (over {ratio_max}): stopped before the policy's first step; campaign.credit_calibrated=growth (or all) or the user's word")
 
 
 def four_point(parts, end_part, weights):

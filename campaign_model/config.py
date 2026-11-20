@@ -373,7 +373,9 @@ class CampaignConfig:
 	credit_horizon_weights: tuple = (0.25, 0.25, 0.25, 0.25)  # (2, 5, 7 days, the end)
 	# The baselines fitted each update (train.calibrated_baseline): b = alpha + beta x the forecast, beta in [0, 1], per
 	# term and horizon, in place of the trust (share) and the whole forecast (growth). Off: today's forms at each horizon
-	credit_calibrated: bool = False
+	# A mode (e5 for the user, 2026-11-19 19:11): "none" (today's forms), "growth" (the three growth terms fitted, the share
+	# terms on the trust), "all" (all six fitted); true/false read as all/none (train.calibration_mode)
+	credit_calibrated: str = "none"
 	credit_gate_ratio: float = 1.2  # (the policy's first update: an uncalibrated baseline's variance ratio above this stops the run)
 	# One init (the user, 2026-11-19): a new run's critic body set to the policy's own tensors at construction
 	critic_body_from_policy: bool = False
