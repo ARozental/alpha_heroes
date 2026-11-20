@@ -256,6 +256,31 @@ def count_waiting(shared, change):
 			shared.eval_waiting.value += change
 
 
+class MemoryGuard:
+	"""An eval game's memory cap (config.eval_game_gb; play's watch): every supply.NK2_MEMORY_EVERY seconds the game's
+	process tree (supply.tree_rss_gb); over the cap, its report into its run directory (memory_trip.txt: the map, the
+	process tree, the logs' tails; supply.nk2_trip_report) and the game ended. e5, 2026-11-19 20:12: Nullkiller2's
+	ResourceTrader can loop on a trade the server rejects (~350 a second, 2.8 GB in 31 s on a stage A teacher game),
+	and an eval seat is the same AI."""
+
+	def __init__(self, cap, spec, map_name):
+		self.cap, self.spec, self.map_name, self.over, self.checked = float(cap), spec, map_name, None, time.monotonic()
+
+	def __call__(self, run):
+		if self.cap <= 0 or time.monotonic() - self.checked < supply.NK2_MEMORY_EVERY:
+			return False
+		self.checked = time.monotonic()
+		held = supply.tree_rss_gb(run.process.pid)
+		if held is None or held <= self.cap:
+			return False
+		self.over = held
+		try:
+			supply.nk2_trip_report(run, self.spec, self.map_name, held, self.cap, time.time() - getattr(run, "started", time.time()), name="memory_trip.txt")
+		except Exception as error:  # noqa: BLE001
+			print(f"campaign eval: the memory trip report failed ({type(error).__name__}: {str(error)[:160]})", flush=True)
+		return True
+
+
 def evaluate(config, server, battle, version, epoch, stop=None, model="current"):
 	"""Play the evaluation games at once; returns the eval row. server: the campaign model's inference server, model:
 	the name it serves the evaluated weights under; battle: the battle learner's actors (actors.ActorPool.eval_settings:
@@ -264,6 +289,7 @@ def evaluate(config, server, battle, version, epoch, stop=None, model="current")
 	arms = plan(config)
 	games = setups(max(config.eval_games, max(i for i, _ in arms) + 1))
 	results = [None] * len(arms)
+	memory_out = []  # (games ended over their memory cap: MemoryGuard)
 	slots = threading.Semaphore(max(1, config.eval_parallel))
 	lock, playing = threading.Lock(), [0]  # (eval games playing now)
 
@@ -298,11 +324,16 @@ def evaluate(config, server, battle, version, epoch, stop=None, model="current")
 			# (as a time limit's is), and at a resume the inference was not ready yet: four games killed in their first
 			# minute stood in at day 1-3 (scores 0.28-0.72) and lifted v229's eval from 0.219 to 0.267 (2026-10-31)
 			for attempt in range(2):
+				guard = MemoryGuard(getattr(config, "eval_game_gb", 3.0), {"key": f"e{j}", "seed": seed, "players": players, "size": config.eval_size, "days": config.eval_days}, name)
 				game, info = play(
 					server.socket_for(j), name, config.eval_days, seed, max_seconds=config.eval_seconds * time_scale(config.eval_size), battle_ai="BattleAI", game_key=f"e{j}",
 					settings=battle.eval_settings(j) + (("ALPHA_MAP_MODEL", model),) + window_settings(config) + tuple(pair for pair in nk2_settings(config) if pair[0] != "ALPHA_MAP_NK2_CHOICE" or arm != "own") + arm_settings(arm), temperature=config.eval_temperature, ours=(color,), stop=stop,
-					niceness=config.eval_niceness,
+					niceness=config.eval_niceness, watch=guard,
 				)
+				if guard.over is not None:  # (over its memory cap: left out, counted, its run directory kept; never played again)
+					memory_out.append(j)
+					print(f"campaign eval: game {j} over its memory cap ({guard.over:.1f} GB > {guard.cap:g} GB): left out of the score, its run directory kept ({info.run_dir})", flush=True)
+					return
 				if not info.status.startswith(STALLED):
 					break
 				print(f"campaign eval: game {j} {info.status[:60]}" + (": played again" if not attempt else ": left out"), flush=True)
@@ -325,6 +356,8 @@ def evaluate(config, server, battle, version, epoch, stop=None, model="current")
 		print(f"campaign eval: stopped with the run after {time.time() - started:.0f}s: no row", flush=True)
 		return None
 	played = [r for r in results if r is not None]
+	if memory_out:
+		print(f"campaign eval: {len(memory_out)} game{'s' if len(memory_out) > 1 else ''} over the memory cap left out of the score (games {', '.join(str(j) for j in sorted(memory_out))}); the score is the other {len(played)} games'", flush=True)
 	mean = lambda values: float(np.mean(values)) if len(values) else float("nan")  # noqa: E731
 	scores = [r["score"] for r in played]
 	row = {
@@ -340,6 +373,7 @@ def evaluate(config, server, battle, version, epoch, stop=None, model="current")
 		"short": sum(r["short"] for r in played),
 		"ai_errors": sum(r["ai_errors"] for r in played),
 		"failed": len(arms) - len(played),
+		"memory_out": len(memory_out),  # (of the failed: over the memory cap; not an eval.csv column, the line above says it)
 		"seconds": time.time() - started,
 		**{f"failure_{k}": v for k, v in failure_modes(counts={k: tuple(sum(r["failures"][k][j] for r in played) for j in (0, 1)) for k in FAILURES}).items()},
 		"per_game": played,  # (eval_games.jsonl)

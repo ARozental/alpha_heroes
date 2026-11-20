@@ -229,7 +229,7 @@ class GameRun:
 		return game, GameInfo(self.map_name, "", seconds, self.status, str(run), directory_mb(run), socket.gethostname())
 
 
-def play(socket_path, map_name, days, seed, max_seconds=170, max_mb=300, battle_ai="BattleAI", game_key="g0", settings=(), niceness=0, temperature=1.0, ours=None, our_battle_ai="AlphaBattleAI", stop=None, neutral_ai="BattleAI", difficulty=None, teacher=False):
+def play(socket_path, map_name, days, seed, max_seconds=170, max_mb=300, battle_ai="BattleAI", game_key="g0", settings=(), niceness=0, temperature=1.0, ours=None, our_battle_ai="AlphaBattleAI", stop=None, neutral_ai="BattleAI", difficulty=None, teacher=False, watch=None):
 	"""Play one game against the inference server at socket_path; returns (records.Game, GameInfo).
 
 	battle_ai plays the players' battles, neutral_ai the wandering monsters' (the game's AI, as in a real game; the
@@ -243,6 +243,9 @@ def play(socket_path, map_name, days, seed, max_seconds=170, max_mb=300, battle_
 	run = GameRun(socket_path, map_name, days, seed, max_seconds, max_mb, battle_ai, game_key, settings, niceness, temperature, ours, our_battle_ai, neutral_ai, difficulty, teacher)
 	while not run.poll(stop):
 		time.sleep(0.25)
+		if watch is not None and watch(run):  # (watch(run) True: the game ended now, e.g. evaluate's memory guard)
+			run.terminate()
+			break
 	return run.result()
 
 

@@ -106,3 +106,43 @@ def test_an_old_eval_csv_takes_the_new_columns(tmp_path):
 	rows = list(csv.DictReader(path.open()))
 	assert list(rows[0]) == COLUMNS and rows[0]["score_own"] == "" and float(rows[0]["score"]) == 0.75
 	assert eval_score(rows[0]) == pytest.approx(0.75) and eval_score(rows[1]) == pytest.approx(0.75)
+
+
+def test_an_eval_game_over_its_memory_cap_is_ended_left_out_counted_and_its_run_directory_kept(monkeypatch, tmp_path, capsys):
+	"""(e5, 2026-11-19 20:12) Nullkiller2's seat can loop on a rejected trade and balloon: the eval's games get the NK2
+	stream's memory guard (config.eval_game_gb): over it, the game's report written, the game ended, left out of the
+	score and counted (row["memory_out"], within "failed"), its run directory kept, and a line saying so."""
+	from battle_model import supply
+
+	runs, reports = {}, []
+
+	def play(socket, name, days, seed, settings, game_key, watch=None, **kwargs):
+		run = SimpleNamespace(process=SimpleNamespace(pid=int(game_key[1:])), started=0.0)
+		ended = watch is not None and any(watch(run) for _ in range(3))
+		runs[game_key] = tmp_path / game_key
+		runs[game_key].mkdir(exist_ok=True)
+		status = "killed: ended by its watch" if ended else "stopped at day 57"
+		return SimpleNamespace(decisions=[], done={}), SimpleNamespace(status=status, seconds=1.0, run_dir=str(runs[game_key]))
+
+	monkeypatch.setattr(evaluate, "play", play)
+	monkeypatch.setattr(evaluate, "eval_map", lambda seed, players, config: f"Maps/x{seed}")
+	monkeypatch.setattr(evaluate, "memory_allows", lambda **kwargs: True)
+	monkeypatch.setattr(supply, "NK2_MEMORY_EVERY", 0.0)
+	monkeypatch.setattr(supply, "tree_rss_gb", lambda pid: 2.8 if pid == 3 else 0.2)  # (game e3 balloons)
+	monkeypatch.setattr(supply, "nk2_trip_report", lambda game, spec, map_name, held, cap, seconds, name="": reports.append((spec["key"], round(held, 1), cap, name)))
+
+	def score(game, color, players, days, empire=None):
+		return {"score": 0.5, "score_d28": 0.5, "players": players, "share": 0.5, "phi": 1.0, "phi_nullkiller": 1.0, "heroes": 1, "heroes_nullkiller": 1.0, "eliminated": False, "won": False, "short": False,
+			"ai_errors": 0, "failures": {k: (0, 0) for k in evaluate.FAILURES}}
+
+	monkeypatch.setattr(evaluate, "score", score)
+	server = SimpleNamespace(socket_for=lambda j: f"s{j}")
+	battle = SimpleNamespace(eval_settings=lambda j: (("ALPHA_BATTLE_SLOT", str(j)),))
+	row = evaluate.evaluate(CampaignConfig(eval_games=6, eval_parallel=6, eval_game_gb=2.0), server, battle, version=7, epoch=1)
+	out = capsys.readouterr().out
+	assert row["games"] == 5 and row["failed"] == 1 and row["memory_out"] == 1 and row["score"] == 0.5
+	assert reports == [("e3", 2.8, 2.0, "memory_trip.txt")]
+	assert runs["e3"].exists() and not runs["e0"].exists()  # (the ended game's directory kept; a finished one's removed)
+	assert "game 3 over its memory cap (2.8 GB > 2 GB): left out of the score" in out and "1 game over the memory cap left out of the score (games 3)" in out
+	row = evaluate.evaluate(CampaignConfig(eval_games=6, eval_parallel=6, eval_game_gb=0.0), server, battle, version=8, epoch=1) if not runs.clear() else None
+	assert row["games"] == 6 and row["memory_out"] == 0  # (0: no cap)
