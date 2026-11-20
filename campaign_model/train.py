@@ -1196,7 +1196,41 @@ def growth_scaled(growth, phi):
 	return ((growth - now).clamp(-GROWTH_CAP, GROWTH_CAP) + GROWTH_CAP) / (2 * GROWTH_CAP)
 
 
-def critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, head_w, growth_weight, share_now=None, raw=False, daily=None):
+def belly_loss(out, phi, daily, end, end_valid, head_w, growth_weight, belly, head_loss_, share_now=None):
+	"""(config.critic_days with the belly; the user, 2026-11-19 20:42) the critic's loss over its daily heads at the belly's
+	weights (belly.belly_weights: (day weights, the end's weight), summing to 1): sum_k w_k (h_share,k L_share,k +
+	h_growth,k L_growth,k) / (1 + g) + w_end h_end L_end, each L the head's excess loss over the rows where it is known,
+	h its head_scale weight (the growth's carries g = growth_weight as today's), a day with no known row left out and the
+	days' weights renormalized to their total. A weighted mean of per-head losses whose weights sum to 1: the scale of
+	today's loss, which is the per-head mean over its 3 + 3 g + 1 weighted heads. The visible head's guess of our share
+	now (share_now) as today: FREE_SHARE_AUX_WEIGHT x the share heads' mean weight x its loss over today's head count."""
+	from .critic import FREE_SHARE_AUX_WEIGHT
+
+	days, end_w = belly
+	device = phi.device
+	w = torch.tensor(days, dtype=torch.float32, device=device)
+	g = float(growth_weight)
+	weight_of = lambda key, n, default: head_w[key].float() if head_w is not None and key in head_w else torch.full((n,), float(default), device=device)  # noqa: E731
+	share = head_loss_(out["value_daily_logit"], daily[0], daily[1])
+	grown = head_loss_(out["growth_daily_logit"], growth_scaled(daily[2], phi), daily[3])
+	total = torch.zeros((), device=device)
+	for losses, valid, h in ((share, daily[1], weight_of("w:share_daily", share.shape[0], 1.0)), (grown, daily[3], weight_of("w:growth_daily", grown.shape[0], g))):
+		known = (valid.sum(dim=0) > 0).float()[: w.shape[0]]
+		wk = w * known
+		wk = wk / wk.sum().clamp(min=1e-12) * w.sum()
+		total = total + (wk * h[: w.shape[0]] * losses[: w.shape[0]]).sum() / (1.0 + g)
+	if end is not None:
+		ended = head_loss_(out["end_logit"].unsqueeze(-1), end.unsqueeze(-1), end_valid.unsqueeze(-1))
+		total = total + float(end_w) * (ended * weight_of("w:end", 1, 1.0)).sum()
+	if share_now is not None and "share_now_logit" in out:
+		known_now = torch.isfinite(share_now).float().unsqueeze(-1)
+		truth = torch.sigmoid(share_now.float().nan_to_num(0.0).clamp(-10.0, 10.0)).unsqueeze(-1)
+		guessed = head_loss_(out["share_now_logit"].float().unsqueeze(-1), truth, known_now)
+		total = total + FREE_SHARE_AUX_WEIGHT * float(weight_of("w:share_daily", share.shape[0], 1.0).mean()) * guessed.sum() / (3.0 + 3.0 * g + 1.0)
+	return total
+
+
+def critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, head_w, growth_weight, share_now=None, raw=False, daily=None, belly=None):
 	"""The critic's loss on its rows: the share heads, the growth heads (our value's log growth on their 0..1 scale) and
 	V_end, each at the update's head weight (head_w, config.head_scale) where it has one, their mean. Each head's term is
 	its EXCESS cross-entropy (the user, 2026-11-18: "the current loss minus the 'perfect answer' ... inside the graph"):
@@ -1210,6 +1244,8 @@ def critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_v
 
 	head_loss_ = head_loss if raw else excess_head_loss
 	daily = daily if daily is not None and "value_daily_logit" in out else None
+	if daily is not None and belly is not None:  # (the belly's weights over the daily heads: belly_loss)
+		return belly_loss(out, phi, daily, end, end_valid, head_w, growth_weight, belly, head_loss_, share_now=share_now)
 	weight_of = lambda key, n, default: head_w[key] if head_w is not None and key in head_w else torch.full((n,), float(default), device=phi.device)  # noqa: E731
 	if daily is not None:
 		share = head_loss_(out["value_daily_logit"], daily[0], daily[1])
@@ -1357,6 +1393,23 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 	free = card_free_gb(device)
 	stats["card_free_gb"] = free
 	thin = free == free and free < CARD_FREE_THIN_GB  # (the held-out passes 128 rows a call, no after-read)
+	belly, belly_value = crit.get("belly"), crit.get("belly_value")  # (config.critic_days: the belly's (day weights, end weight) and B)
+
+	def belly_charts(head, fits, end_u, suffix):
+		"""(the user's three charts, 2026-11-19 20:42) on the daily held-out: critic/total_loss_<head>heldout = R(B) of each
+		output's unexplained share, critic/all_days_<head>heldout = their flat mean (days 0..D share and growth, the end);
+		the privileged head's readings kept for the belly's rule."""
+		if suffix != "_daily" or belly_value is None:
+			return
+		from .belly import ruler
+
+		readings = {"share": fits["share"], "growth": fits["growth"], "end": float(end_u)}
+		stats[f"critic_total_loss_{head}heldout"] = ruler(readings, float(belly_value), len(fits["share"]) - 1, float(getattr(config, "belly_end_share", 0.10)), config.growth_weight)
+		every = [v for v in fits["share"] + fits["growth"] + [float(end_u)] if v == v]
+		stats[f"critic_all_days_{head}heldout"] = float(np.mean(every)) if every else float("nan")
+		if not head:
+			stats["critic_belly_readings"] = readings
+
 	def read_heldout(held, suffix, heads_name):
 		"""A held-out block's readings before the steps (the critic never trains on it): unexplained, each head's, the loss;
 		the visible head's the same; under critic_*_pool_heldout<suffix> (the NK2 stream's held-out: "")."""
@@ -1365,14 +1418,16 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		h_rows = torch.arange(h_m, device=device)
 		stats[f"critic_unexplained_pool_heldout{suffix}"] = critic_unexplained(h_out, h_rows, h_t["targets"], h_t["share_valid"])
 		h_args = (h_t["growth"], h_t["growth_valid"], h_t["end"], h_t["end_valid"])
-		stats.update(head_stats(heads_name, critic_head_fit(h_out, h_rows, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w=head_w)))
+		h_daily = tuple(h_t[k] for k in ("targets_daily", "share_daily_valid", "growth_daily", "growth_daily_valid")) if "targets_daily" in h_t and "value_daily_logit" in h_out else None
+		fit = critic_head_fit(h_out, h_rows, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w=head_w)
+		stats.update(head_stats(heads_name, fit))
 		with torch.no_grad():  # (the loss on the held-out rows before the steps: 0 a perfect critic)
 			h_sl = h_t["share_logit"].float()
-			stats[f"critic_loss_pool_heldout{suffix}"] = float(critic_loss(h_out, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight))
+			stats[f"critic_loss_pool_heldout{suffix}"] = float(critic_loss(h_out, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight, daily=h_daily, belly=belly if h_daily is not None else None))
 		stats[f"critic_fixed_six_pool_heldout{suffix}"], stats[f"critic_fixed_end_pool_heldout{suffix}"] = fixed_losses(h_out, h_phi, h_t["targets"], h_t["share_valid"], *h_args, config.growth_weight)
-		h_daily = tuple(h_t[k] for k in ("targets_daily", "share_daily_valid", "growth_daily", "growth_daily_valid")) if "targets_daily" in h_t and "value_daily_logit" in h_out else None
 		if h_daily is not None:  # (each daily head's unexplained share, and their means: the fixed-ruler's daily series)
 			fits = critic_daily_fit(h_out, h_rows, h_phi, h_daily)
+			belly_charts("", fits, fit.get("Vend", float("nan")), suffix)
 			stats[f"critic_fixed_daily_pool_heldout{suffix}"] = fixed_daily(h_out, h_phi, h_daily, config.growth_weight)
 			for name, letter in (("share", "V"), ("growth", "G")):
 				kept = [v for v in fits[name] if v == v]
@@ -1382,8 +1437,11 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			with torch.no_grad():
 				h_free = cm.free(h_hidden, h_players)
 				stats[f"critic_unexplained_visible_pool_heldout{suffix}"] = critic_unexplained(h_free, h_rows, h_t["targets"], h_t["share_valid"])
-				stats.update(head_stats(heads_name, critic_head_fit(h_free, h_rows, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w=head_w), visible=True))
-				stats[f"critic_loss_visible_pool_heldout{suffix}"] = float(critic_loss(h_free, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight, share_now=h_sl))
+				free_fit = critic_head_fit(h_free, h_rows, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w=head_w)
+				stats.update(head_stats(heads_name, free_fit, visible=True))
+				stats[f"critic_loss_visible_pool_heldout{suffix}"] = float(critic_loss(h_free, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight, share_now=h_sl, daily=h_daily, belly=belly if h_daily is not None else None))
+				if h_daily is not None and "value_daily_logit" in h_free:
+					belly_charts("visible_", critic_daily_fit(h_free, h_rows, h_phi, h_daily), free_fit.get("Vend", float("nan")), suffix)
 				stats[f"critic_fixed_six_visible_pool_heldout{suffix}"], stats[f"critic_fixed_end_visible_pool_heldout{suffix}"] = fixed_losses(h_free, h_phi, h_t["targets"], h_t["share_valid"], *h_args, config.growth_weight)
 		stats[f"critic_rows_pool_heldout{suffix}"] = int(h_m)
 
@@ -1440,17 +1498,17 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 				if "targets_daily" in pool_t:
 					daily = tuple(pool_t[k][idx] for k in ("targets_daily", "share_daily_valid", "growth_daily", "growth_daily_valid"))
 			out_p = cm.outputs(raw.float(), sl)
-			loss = critic_loss(out_p, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, daily=daily)
+			loss = critic_loss(out_p, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, daily=daily, belly=belly if daily is not None else None)
 			if daily is not None:
 				fixed[f"daily_{name}"].append(fixed_daily(out_p, p, daily, config.growth_weight))
 			six, end_ = fixed_losses(out_p, p, t, sv, g, gv, e, ev, config.growth_weight)
 			fixed[f"six_{name}"].append(six)
 			fixed[f"end_{name}"].append(end_)
 			with torch.no_grad():  # (the raw cross-entropy, logged for one restart so the series join: progress.csv)
-				losses[f"raw_{name}"].append(float(critic_loss({k: v.detach() for k, v in out_p.items()}, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, raw=True, daily=daily)))
+				losses[f"raw_{name}"].append(float(critic_loss({k: v.detach() for k, v in out_p.items()}, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, raw=True, daily=daily, belly=belly if daily is not None else None)))
 			if hasattr(cm, "free"):  # (the visible head: the same rows, targets and weights, from the body's state alone)
 				free_out = cm.free(h, x.get("g_players"))
-				free_loss = critic_loss(free_out, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, share_now=sl, daily=daily)
+				free_loss = critic_loss(free_out, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, share_now=sl, daily=daily, belly=belly if daily is not None else None)
 				if daily is not None:
 					fixed[f"daily_visible_{name}"].append(fixed_daily(free_out, p, daily, config.growth_weight))
 				six, end_ = fixed_losses(free_out, p, t, sv, g, gv, e, ev, config.growth_weight)

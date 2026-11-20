@@ -179,8 +179,11 @@ def test_a_critic_only_update_with_daily_heads_trains_them_on_the_streams_daily_
 	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
 	body_from_policy(critic, policy)
 	stream = NK2Stream(1, 4, 1, heldout_path=tmp_path / "nk2_heldout.pkl", seed=1, daily_heldout_path=tmp_path / "nk2_heldout_daily.pkl")
+	from campaign_model.belly import BellyRule
+
 	learner = SimpleNamespace(config=cfg, critic=critic, critic_optimizer=critic_optimizer(critic, cfg), model=policy, version=0, device=torch.device("cpu"), model_lock=threading.Lock(),
-		out=tmp_path, writer=Recorder(), nk2_stream=stream, nk2_heldout_batch=None, nk2_heldout_daily_batch=None, empire=EmpireConfig(), labels=None)
+		out=tmp_path, writer=Recorder(), nk2_stream=stream, nk2_heldout_batch=None, nk2_heldout_daily_batch=None, empire=EmpireConfig(), labels=None,
+		belly_rule=BellyRule(belly=cfg.belly_start, days=DAYS, window=3))
 	learner._save = lambda path: None
 	x = rich_inputs(8, seed=5)
 	for i in range(5):
@@ -191,7 +194,8 @@ def test_a_critic_only_update_with_daily_heads_trains_them_on_the_streams_daily_
 	assert CampaignLearner.step(learner, 0)
 	k = DAYS + 1
 	moved = (critic.head.direct.weight.detach() - before).abs().sum(dim=1)
-	assert float(moved[[0, 1, 3, 9]].min()) > 0  # (days 0, 1, 3, 9: daily heads off the view moved)
+	assert float(moved[[0, 1, 3]].min()) > 0  # (days 0, 1, 3: daily heads off the view, inside the belly, moved)
+	assert float(moved[9]) == 0.0  # (day 9: no weight at B = 3, the belly's 90% day is 5: untrained until B reaches it)
 	assert all(torch.equal(v, p0[name]) for name, v in policy.state_dict().items())
 	assert len(learner.head_var["share_daily"]) == k and len(learner.head_var["growth_daily"]) == k
 	rows = (tmp_path / "critic_progress.csv").read_text().splitlines()
@@ -201,4 +205,12 @@ def test_a_critic_only_update_with_daily_heads_trains_them_on_the_streams_daily_
 	assert np.isfinite(float(last["critic_fixed_six_pool_heldout"]))  # (the old held-out's series goes on)
 	tags = learner.writer.tags
 	assert {"critic_days/share_heldout_daily_00", "critic_days/growth_heldout_daily_02", "critic/fixed_daily_pool", "critic/unexplained_pool_heldout_daily"} <= set(tags)
-	assert "critic_heads/unexplained_Vdays_heldout_daily" in tags and "critic_heads/unexplained_V2_heldout" in tags  # (V2..Vend by name go on)
+	assert "critic_heads/unexplained_Vdays_heldout_daily" in tags and "critic_heads/unexplained_V2_heldout" in tags
+	# (the belly: the user's charts, the rule fed, its line; through the TB filter under the same names)
+	from campaign_model.tb_filter import tracked
+
+	for name in ("poisson_parameter", "total_loss_heldout", "total_loss_visible_heldout", "all_days_heldout", "all_days_visible_heldout"):
+		assert f"critic/{name}" in tags and tracked(f"critic/{name}") == f"critic/{name}", name
+	assert tags["critic/poisson_parameter"][-1][1] == 3.0 and np.isfinite(tags["critic/total_loss_heldout"][-1][1])  # (a toy game's near-constant days: any finite value)
+	assert len(learner.belly_rule.pending["end"]) == 1 and tracked("critic_days/share_heldout_daily_03") == "critic_days/share_heldout_daily_03"
+	assert np.isfinite(float(last["critic_total_loss_heldout"])) and float(last["critic_poisson_parameter"]) == 3.0  # (V2..Vend by name go on)

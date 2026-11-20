@@ -16,6 +16,11 @@ WHITELIST = {
 		"unexplained_own", "unexplained_own_med5", "unexplained_pool_heldout", "unexplained_pool_heldout_after", "unexplained_visible_own", "unexplained_visible_pool_heldout",
 	)},
 	**{f"critic/{name}": f"critic_info/{name}" for name in ("rows_own", "rows_pool", "own_weight")},
+	# (the belly, the user 2026-11-19 20:42: "a few top level things like parameter value and total critic loss"; the
+	# daily held-out's R(B) and flat mean, both heads; the daily fixed ruler)
+	**{f"critic/{name}": f"critic/{name}" for name in ("poisson_parameter", "total_loss_heldout", "total_loss_visible_heldout", "all_days_heldout", "all_days_visible_heldout",
+		"fixed_daily_pool", "fixed_daily_visible_pool", "fixed_daily_pool_heldout_daily")},
+	"critic/unexplained_pool_heldout_daily": "critic_fit/unexplained_pool_heldout_daily",
 	# (e5, 2026-11-19: unexplained_own reads the V7 forecasts' calibration, 1.5x too wide, and hides their ranking, corr
 	# +0.24 on our rows against +0.21 for position and momentum alone: train.value_fit's correlation, the critic's V7 on
 	# our rows off the share prior; a fit reading, so critic_fit/, not the losses' critic/)
@@ -34,7 +39,7 @@ WHITELIST = {
 	"campaign/update_seconds": "speed/update_seconds", "campaign/games": "speed/games", "campaign/decisions": "speed/decisions",
 	"campaign/wait_seconds": "speed/wait_seconds", "campaign/game_seconds": "speed/game_seconds", "campaign/prepass_seconds": "speed/prepass_seconds",
 }
-PREFIXES = {"campaign_actions/": "actions/", "critic_heads/": "critic_heads/", "critic_steps/": "critic_steps/", "policy_steps/": "policy_steps/", "nk2_stream/": "nk2/", "credit/": "credit/"}  # (the action-type shares, their names kept; the critic's per-head fits)
+PREFIXES = {"campaign_actions/": "actions/", "critic_heads/": "critic_heads/", "critic_days/": "critic_days/", "critic_steps/": "critic_steps/", "policy_steps/": "policy_steps/", "nk2_stream/": "nk2/", "credit/": "credit/"}  # (the action-type shares, their names kept; the critic's per-head fits)
 # A named eval set's charts (evaluate.write_set_charts' campaign_eval_<set>/<key>, served as eval_<set>/<name>)
 SET_CHARTS = {"score_own": "score", "score_own_se": "score_se", "score_own_d28": "score_d28", "eliminated_own": "eliminated", "won_own": "won",
 	"max_level_ours": "max_level_ours", "max_level_theirs": "max_level_theirs", "major_won": "major_won"}

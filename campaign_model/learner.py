@@ -269,6 +269,7 @@ CRITIC_PROGRESS = (  # (critic_progress.csv's columns, campaign.stage "critic": 
 	# (config.critic_days: the daily heads' fixed-ruler and held-out readings)
 	"critic_fixed_daily_pool_mean", "critic_fixed_daily_visible_pool_mean", "critic_fixed_daily_pool_heldout_daily", "critic_unexplained_pool_heldout_daily",
 	"critic_heads/unexplained_Vdays_heldout_daily", "critic_heads/unexplained_Gdays_heldout_daily",
+	"critic_poisson_parameter", "critic_total_loss_heldout", "critic_total_loss_visible_heldout", "critic_all_days_heldout", "critic_all_days_visible_heldout",
 )
 
 
@@ -682,10 +683,21 @@ class CampaignLearner:
 			set_advice_prior(self.critic.body, config, self.version)
 			mirror_empire(self.critic.body, self.model)
 			self.critic_optimizer = critic_optimizer(self.critic, config)
+			self.belly_rule = None
+			if int(getattr(config, "critic_days", 0) or 0) > 0:  # (the belly: B and its rule, campaign_model/belly.py)
+				from .belly import BellyRule
+
+				self.belly_rule = BellyRule(belly=config.belly_start, days=config.critic_days, end_share=config.belly_end_share, growth_weight=config.growth_weight, window=config.belly_window,
+					patience=config.belly_patience, step=config.belly_step, down_rise=config.belly_down_rise, cooldown=config.belly_cooldown, new_best=config.belly_new_best, floor=config.belly_floor)
 			resumed_critic = False
 			if resume and latest.exists():
 				saved = torch.load(latest, map_location=device, weights_only=False)
 				resumed_critic = "critic" in saved
+				if self.belly_rule is not None and saved.get("belly_rule"):  # (B, its windows and its memory as they were)
+					from .belly import BellyRule
+
+					self.belly_rule = BellyRule(**saved["belly_rule"])
+					print(f"campaign: the belly resumed at B {self.belly_rule.belly:.2f} ({self.belly_rule.windows} windows judged, {len(self.belly_rule.moves)} moves)", flush=True)
 				if "critic" in saved:
 					self.critic, self.critic_optimizer, added = load_critic(self.critic, config, saved["critic"], saved["critic_optimizer"])
 					self.critic_own_weight = min(float(saved.get("critic_own_weight", 1.0)), float(getattr(config, "critic_own_cap", CRITIC_OWN_CAP)))  # (a lowered cap from the first update)
@@ -1782,6 +1794,7 @@ class CampaignLearner:
 			self.nk2_heldout_batch = assemble(stream.heldout, rng=np.random.default_rng(0))
 		batch["pool_heldout"] = self.nk2_heldout_batch
 		batch["pool_heldout_daily"] = CampaignLearner.daily_heldout_batch(self)
+		batch.update(CampaignLearner.belly_inputs(self))
 		return batch
 
 	# ---- the critic's NK2 stream (supply.Supply routes its games here) ----
@@ -1853,7 +1866,8 @@ class CampaignLearner:
 		if self.nk2_heldout_batch is None and self.nk2_stream.heldout:
 			self.nk2_heldout_batch = assemble(self.nk2_stream.heldout, rng=np.random.default_rng(0))
 		self.critic_oom = getattr(self, "critic_oom", None) or {"retries": 0}
-		crit = {"module": self.critic, "optimizer": self.critic_optimizer, "pool": pool, "pool_heldout": self.nk2_heldout_batch, "pool_heldout_daily": CampaignLearner.daily_heldout_batch(self), "oom": self.critic_oom}
+		crit = {"module": self.critic, "optimizer": self.critic_optimizer, "pool": pool, "pool_heldout": self.nk2_heldout_batch, "pool_heldout_daily": CampaignLearner.daily_heldout_batch(self), "oom": self.critic_oom,
+			**CampaignLearner.belly_inputs(self)}
 		updates = getattr(self, "head_scale_updates", 0)
 		scale = None
 		if getattr(self.config, "head_scale", False):
@@ -1867,6 +1881,7 @@ class CampaignLearner:
 			print(f"campaign critic update {self.version + 1}: out of GPU memory, its {len(groups)} game-days dropped: {str(error)[:300]}", flush=True)
 			return False
 		self.version += 1
+		CampaignLearner.belly_observe(self, metrics)
 		if metrics.get("head_var") is not None:
 			self.head_var, self.head_scale_updates = metrics.pop("head_var"), updates + 1
 			weights = metrics.pop("head_weights", None) or {}
@@ -1889,6 +1904,31 @@ class CampaignLearner:
 		CampaignLearner._report_critic(self, metrics)
 		write_critic_progress(self, metrics, seconds)
 		return True
+
+	def belly_inputs(self):
+		"""(config.critic_days) the belly's day weights and end weight at the live B (belly.belly_weights) and B, for the
+		critic's loss and the charts; {} without a belly."""
+		rule = getattr(self, "belly_rule", None)
+		if rule is None:
+			return {}
+		from .belly import belly_weights
+
+		return {"belly": belly_weights(rule.belly, rule.days, rule.end_share), "belly_value": rule.belly}
+
+	def belly_observe(self, metrics):
+		"""(config.critic_days) after a critic update: B as used on the charts (critic/poisson_parameter), this update's
+		daily held-out readings to the rule (a move: its line), and the belly's line."""
+		rule = getattr(self, "belly_rule", None)
+		if rule is None or not isinstance(metrics, dict):
+			return
+		metrics["critic_poisson_parameter"] = rule.belly
+		line = rule.observe(metrics.pop("critic_belly_readings", None), self.version)
+		if line:
+			print(f"campaign: {line} (v{self.version}; critic/poisson_parameter)", flush=True)
+		print(f"campaign belly: B {metrics['critic_poisson_parameter']:.2f}  total_loss_heldout {metrics.get('critic_total_loss_heldout', float('nan')):.4f} (visible {metrics.get('critic_total_loss_visible_heldout', float('nan')):.4f})"
+			f"  all_days_heldout {metrics.get('critic_all_days_heldout', float('nan')):.4f} (visible {metrics.get('critic_all_days_visible_heldout', float('nan')):.4f})"
+			f"  window {len(rule.pending['end'])}/{rule.window}, judged {rule.windows}, best R {rule.best if rule.best is not None else float('nan'):.4f}, no new best {rule.stale}"
+			+ (f", cool-down {rule.cool}" if rule.cool else "") + (f", B_prev {rule.prev:.2f} (its best {rule.k_best:.4f})" if rule.prev is not None else ""), flush=True)
 
 	def daily_heldout_batch(self):
 		"""(config.critic_days) the NK2 stream's second held-out assembled once, the daily heads' readings' rows; None until
@@ -1917,7 +1957,8 @@ class CampaignLearner:
 
 		state = {key: value.detach().cpu() for key, value in self.model.state_dict().items()}
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
-		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "policy_updates": int(getattr(self, "policy_updates", 0)), "optimizers_reset": str(getattr(self, "optimizers_reset", "")), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {}))} if getattr(self, "critic", None) is not None else {})}, path)
+		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "policy_updates": int(getattr(self, "policy_updates", 0)), "optimizers_reset": str(getattr(self, "optimizers_reset", "")), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {})),
+			"belly_rule": self.belly_rule.state() if getattr(self, "belly_rule", None) is not None else None} if getattr(self, "critic", None) is not None else {})}, path)
 
 	# ---- the loss shares (config.loss_shares) ----
 
@@ -2365,6 +2406,9 @@ def gpu_mode(path=None):
 # pool's unexplained on its held-out tenth only (its trained rows' reading is in the log line, not charted); _after: the
 # held-out tenth again after the pass's steps
 CRITIC_CHARTS = (
+	# (the belly, the user's three charts on the daily held-out: B, R(B) of the outputs' unexplained shares, their flat mean)
+	("poisson_parameter", "critic_poisson_parameter"), ("total_loss_heldout", "critic_total_loss_heldout"), ("total_loss_visible_heldout", "critic_total_loss_visible_heldout"),
+	("all_days_heldout", "critic_all_days_heldout"), ("all_days_visible_heldout", "critic_all_days_visible_heldout"),
 	# (config.critic_days: the daily heads' fixed ruler on the stream's rows and the daily held-out, the latter's unexplained)
 	("fixed_daily_pool", "critic_fixed_daily_pool_mean"), ("fixed_daily_visible_pool", "critic_fixed_daily_visible_pool_mean"),
 	("fixed_daily_pool_heldout_daily", "critic_fixed_daily_pool_heldout_daily"), ("unexplained_pool_heldout_daily", "critic_unexplained_pool_heldout_daily"),

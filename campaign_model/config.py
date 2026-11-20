@@ -362,6 +362,20 @@ class CampaignConfig:
 	# the share's and the log value's change to the end of day +0..+D as one output matrix (critic.Critic(days)), every
 	# existing consumer reading the view at days 2, 5, 7 (value_logit / growth_logit [B, 3]) as before
 	critic_days: int = 0
+	# The belly (critic_days > 0; the user, 2026-11-19 20:42; campaign_model/belly.py): the daily heads' loss weighted by
+	# Poisson(k; B), the end output belly_end_share; B starts at belly_start and moves only by BellyRule on the critic's own
+	# daily held-out (windows of belly_window updates: UP belly_step after belly_patience windows with no new best by
+	# belly_new_best, DOWN to the last B when R(B_prev) rises over its best by belly_down_rise two windows running, then no
+	# UP for belly_cooldown windows; never under belly_floor; at most the B whose 90% day is the critic's last)
+	belly_start: float = 3.0
+	belly_end_share: float = 0.10
+	belly_window: int = 20
+	belly_patience: int = 5
+	belly_step: float = 0.25
+	belly_down_rise: float = 0.02
+	belly_cooldown: int = 20
+	belly_new_best: float = 0.002
+	belly_floor: float = 1.0
 	nk2_game_gb: float = 2.0  # an NK2 game's own memory (its process tree) above this ends it, a counted failure, its run directory kept (0: no cap)
 	nk2_keep_games: int = 0  # the first this many stream games' groups, as labelled, kept in run_dir/campaign/nk2_kept (a ridge's rows)
 	# The run's stage (e5 for the user, 2026-11-19): "critic", the critic alone on the NK2 stream (no own games, no policy
