@@ -479,10 +479,20 @@ def test_pacing_sleeps_only_with_slack_and_spreads_it_evenly(monkeypatch):
 	assert slept == [pytest.approx(0.4)] * 3 and pace.points == 3 and pace.slept == pytest.approx(1.2)
 	slept.clear()
 	pace = L.CampaignLearner.pacer(me)
-	for _ in range(50):
-		clock[0] += 1.2  # (the work three times slower than estimated: the slack is used up, the sleeps shrink to none)
+	start = clock[0]
+	for _ in range(70):
+		clock[0] += 1.2  # (the work slower than estimated: 84 s in all, more than the target's 81 s)
 		pace()
-	assert slept[1] < slept[0] and len(slept) < 50 and pace.points == 50
+	assert clock[0] - start <= 84.0 + 81.0 - 41.0 and pace.points == 70  # (the sleeps stop once the cycle's time is used: never more than the slack planned)
+	assert slept[-1] == 0.0 or len(slept) < 70
+	slept.clear()
+	me.pace_last = ((60.0, 90.0), 41.0, 100)  # (units of unequal work: 80 fast ones then 20 slow, 41 s in all as estimated)
+	pace = L.CampaignLearner.pacer(me)
+	start = clock[0]
+	for k in range(100):
+		clock[0] += 0.1 if k < 80 else 1.65  # (80 x 0.1 + 20 x 1.65 = 41 s)
+		pace()
+	assert clock[0] - start == pytest.approx(81.0, abs=0.6) and max(slept) <= L.PACE_MOST_S  # (the update ends at the target: 0.9 x 90 s)
 	slept.clear()
 	me.pace_last = ((60.0, 90.0), 1.0, 10)  # (80 s of slack over 10 units: 8 s each, held to the ceiling)
 	pace = L.CampaignLearner.pacer(me)

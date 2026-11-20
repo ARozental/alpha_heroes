@@ -2135,10 +2135,14 @@ class CampaignLearner:
 
 		def pace():
 			# (e5, 2026-11-20: even spreading) after each unit, the slack left in this cycle over the units left, recomputed
-			# each time: the time left to the target less the work still to do (the last update's work a unit times the
-			# units left), at most PACE_MOST_S a sleep, so a cycle misjudged cannot stall the update
+			# each time: the time left to the target less the work still to do, at most PACE_MOST_S a sleep, so a cycle
+			# misjudged cannot stall the update
 			left = max(1, points - pace.points)  # (the sleeps still to come, this one among them)
-			slack = target - (time.time() - began) - work * (left - 1) / points  # (the work still to do: the units after this one)
+			elapsed = time.time() - began
+			# (the work still to do in SECONDS: the last update's work less what this one has done so far; not by units: a
+			# read chunk is ~0.1 s, a step ~0.7 s, and counting units slept through the fast reads and overran the cycle,
+			# v697 2026-11-20: 53 s of work, 60 s asleep)
+			slack = target - elapsed - max(0.0, work - (elapsed - pace.slept))
 			each = min(PACE_MOST_S, max(0.0, slack / left))
 			if each > 0.0:
 				time.sleep(each)
