@@ -1646,12 +1646,40 @@ def credit_gate_check(stats, calibrated, ratio_max=1.2, share_trust=0.0, trust_f
 		raise CreditGateError(f"THE CREDIT GATE: the baselines add variance on {', '.join(f'{n} (ratio {v:.2f})' for n, v in bad)} (over {ratio_max}): stopped before the policy's first step; campaign.credit_calibrated=growth (or all) or the user's word")
 
 
-def four_point(parts, end_part, weights):
+POINT_NAMES = ("2", "5", "7", "end")
+EQUALIZE_ROUNDS, EQUALIZE_TOLERANCE, EQUALIZE_CLAMP = 12, 0.005, 8.0
+
+
+def point_components(z, valid, effective):
+	"""Each point's term of A at the effective weights: e_k z_k over the sum of e_j over the row's known points, 0 where
+	unknown ([n, K]), and that sum [n]."""
+	total = (effective * valid.float()).sum(dim=1)
+	return torch.where(valid, effective * z.nan_to_num(0.0), torch.zeros_like(z)) / total.clamp(min=1e-12).unsqueeze(1), total
+
+
+def rms_shares(components, rows):
+	"""Each point's rms over the rows where A is known (its term 0 where unknown), as shares of their sum: each point's
+	effect on the advantage (e5 for the user, 2026-11-19 19:39: the judge of "equal effects", band 0.20-0.30)."""
+	if int(rows.sum()) == 0:
+		return torch.full((components.shape[1],), float("nan"), device=components.device)
+	rms = components[rows].pow(2).mean(dim=0).sqrt()
+	return rms / rms.sum().clamp(min=1e-12)
+
+
+def four_point(parts, end_part, weights, equalize=False, stats=None):
 	"""The credit of the four points (e5 for the user, 2026-11-19: "ensuring equal effects is the minimum"): each point's
 	credit standardized over the rows where it is known (z_k), then A = the sum over the row's known points of
 	weight_k x z_k over the sum of those weights (a row near the game's end keeps its shorter horizons, at its scale);
 	nan where no point is known. parts [n, 3] (2, 5, 7 days), end_part [n] or None. (A [n], components [n, 4]: each
-	point's term of A, 0 where unknown; nan rows where A is)."""
+	point's term of A, 0 where unknown; nan rows where A is).
+	equalize (config.credit_equalize; e5 19:39): equal weights give effects that follow each point's coverage (a point
+	known on half the rows has about half the effect), so the weights become effective weights e_k = weight_k x m_k,
+	m found without gradient so that each point's rms share of A (rms_shares, on all the update's rows) is its target
+	weight_k over the weights of the points with known rows: m_k <- m_k x target_k / share_k, renormalized to geometric
+	mean 1 over those points, clamped to [1/8, 8], until every share is within 0.005 or 12 rounds. Off: today's A bit
+	for bit. stats (a dict): credit_rms_share_<point> as run, credit_weight_eff_<point> (e over the present points'
+	sum), credit_equalize_rounds, credit_equalize_clamped (1 when an m sits at a bound: a point too rare to reach its
+	share), whatever the switch."""
 	n, device = parts.shape[0], parts.device
 	end_t = torch.from_numpy(np.asarray(end_part, dtype=np.float32)).to(device) if end_part is not None else torch.full((n,), float("nan"), device=device)
 	columns = torch.cat([parts.float(), end_t.unsqueeze(1)], dim=1)
@@ -1663,9 +1691,34 @@ def four_point(parts, end_part, weights):
 			z[:, k][known] = (x - x.mean()) / (x.std() + 1e-8)
 	w = torch.tensor([float(v) for v in weights], dtype=torch.float32, device=device)
 	valid = torch.isfinite(z)
-	total = (w * valid.float()).sum(dim=1)
-	components = torch.where(valid, w * z.nan_to_num(0.0), torch.zeros_like(z)) / total.clamp(min=1e-12).unsqueeze(1)
+	present = valid.any(dim=0) & (w > 0)
+	effective, rounds, clamped = w, 0, False
+	if equalize and int(present.sum()) > 1:
+		with torch.no_grad():
+			target = torch.where(present, w, torch.zeros_like(w))
+			target = target / target.sum()
+			m = torch.ones_like(w)
+			while True:
+				components, total = point_components(z, valid, w * m)
+				share = rms_shares(components, total > 0)
+				if not bool(torch.isfinite(share[present]).all()) or float((share - target)[present].abs().max()) < EQUALIZE_TOLERANCE or rounds >= EQUALIZE_ROUNDS:
+					break
+				m = torch.where(present, m * target / share.clamp(min=1e-6), m)
+				m = torch.where(present, m / m[present].log().mean().exp(), m)
+				m = m.clamp(1.0 / EQUALIZE_CLAMP, EQUALIZE_CLAMP)
+				rounds += 1
+			effective = w * m
+			clamped = bool(((m[present] >= EQUALIZE_CLAMP * (1 - 1e-6)) | (m[present] <= (1 + 1e-6) / EQUALIZE_CLAMP)).any())
+	components, total = point_components(z, valid, effective)
 	advantage = torch.where(total > 0, components.sum(dim=1), torch.full((n,), float("nan"), device=device))
+	if stats is not None:
+		share = rms_shares(components, total > 0)
+		eff = torch.where(present, effective, torch.zeros_like(effective))
+		eff = eff / eff.sum().clamp(min=1e-12)
+		for k, name in enumerate(POINT_NAMES):
+			stats[f"credit_rms_share_{name}"] = float(share[k])
+			stats[f"credit_weight_eff_{name}"] = float(eff[k]) if bool(present[k]) else float("nan")
+		stats["credit_equalize_rounds"], stats["credit_equalize_clamped"] = rounds, float(clamped)
 	components = torch.where((total > 0).unsqueeze(1), components, torch.full_like(components, float("nan")))
 	return advantage, components
 
@@ -2345,14 +2398,14 @@ def ppo_update(
 		values = end_now.cpu().numpy()
 		end_step_error = np.where(end["step"] >= 0, values[np.maximum(end["step"], 0)] - end["real"], np.nan).astype(np.float32)
 		if horizon_parts is not None:  # (the four points, the end's the week of V_end: e5 2026-11-19)
-			advantage, horizon_components = four_point(horizon_parts, later, config.credit_horizon_weights)
+			advantage, horizon_components = four_point(horizon_parts, later, config.credit_horizon_weights, equalize=getattr(config, "credit_equalize", False), stats=horizon_stats)
 			horizon_known = torch.cat([torch.isfinite(horizon_parts), torch.isfinite(torch.from_numpy(np.asarray(later, dtype=np.float32)).to(device)).unsqueeze(1)], dim=1)
 		elif attributed is not None or config.credit == "schedule":  # (two units, log growth and share: each standardized before they mix)
 			advantage = torch.from_numpy(blend_credit(standardized(advantage.cpu().numpy()), standardized(later), end["weight"])).to(device)
 		else:
 			advantage = torch.from_numpy(blend_credit(advantage.cpu().numpy(), later, end["weight"])).to(device)
 	if horizon_parts is not None and horizon_components is None:  # (no end point: the three day points)
-		advantage, horizon_components = four_point(horizon_parts, None, config.credit_horizon_weights)
+		advantage, horizon_components = four_point(horizon_parts, None, config.credit_horizon_weights, equalize=getattr(config, "credit_equalize", False), stats=horizon_stats)
 		horizon_known = torch.cat([torch.isfinite(horizon_parts), torch.zeros_like(horizon_parts[:, :1], dtype=torch.bool)], dim=1)
 	if horizon_parts is not None:  # (each day point's raw spread and the share of rows that have it)
 		for k, name in enumerate(("2", "5", "7")):

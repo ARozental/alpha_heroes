@@ -216,3 +216,89 @@ def test_the_gate_in_mode_growth_gates_the_share_terms_and_prints_the_fit(capsys
 	with pytest.raises(CreditGateError, match=r"share5 \(ratio 1.96\).*credit_calibrated=growth"):
 		credit_gate_check(stats, calibrated="growth", share_trust=0.0, trust_floor=0.4)
 	credit_gate_check(stats, calibrated="all", share_trust=0.0, trust_floor=0.4)  # (all six fitted: printed, never stopped)
+
+
+def _old_four_point(parts, end_part, weights):  # (four_point before credit_equalize, verbatim: off must give it bit for bit)
+	n, device = parts.shape[0], parts.device
+	end_t = torch.from_numpy(np.asarray(end_part, dtype=np.float32)).to(device) if end_part is not None else torch.full((n,), float("nan"), device=device)
+	columns = torch.cat([parts.float(), end_t.unsqueeze(1)], dim=1)
+	z = torch.full_like(columns, float("nan"))
+	for k in range(columns.shape[1]):
+		known = torch.isfinite(columns[:, k])
+		if int(known.sum()) > 1:
+			x = columns[:, k][known]
+			z[:, k][known] = (x - x.mean()) / (x.std() + 1e-8)
+	w = torch.tensor([float(v) for v in weights], dtype=torch.float32, device=device)
+	valid = torch.isfinite(z)
+	total = (w * valid.float()).sum(dim=1)
+	components = torch.where(valid, w * z.nan_to_num(0.0), torch.zeros_like(z)) / total.clamp(min=1e-12).unsqueeze(1)
+	advantage = torch.where(total > 0, components.sum(dim=1), torch.full((n,), float("nan"), device=device))
+	components = torch.where((total > 0).unsqueeze(1), components, torch.full_like(components, float("nan")))
+	return advantage, components
+
+
+def _covered(n, coverage, seed=11):
+	"""Day points with nested coverage (a row near the game's end loses the 7-day point first, then the 5-day): the
+	fractions of rows with the 2, 5, 7-day points and the end, each point a different spread and correlated."""
+	g = np.random.default_rng(seed)
+	base = g.normal(size=n)
+	parts = np.stack([base + g.normal(size=n) * s for s in (0.5, 1.5, 3.0)], axis=1).astype(np.float32)
+	end = (base * 2 + g.normal(size=n) * 4).astype(np.float32)
+	left = g.uniform(size=n)  # (how far from the game's end)
+	for k, cover in enumerate(coverage[:3]):
+		parts[left >= cover, k] = np.nan
+	end[g.uniform(size=n) >= coverage[3]] = np.nan
+	return torch.from_numpy(parts), end
+
+
+def test_equalize_off_is_bit_for_bit_the_earlier_four_point_and_reads_its_unequal_effects():
+	parts, end = _covered(4000, (1.0, 0.7, 0.5, 1.0))
+	stats = {}
+	a, comps = four_point(parts, end, (0.25,) * 4, equalize=False, stats=stats)
+	a_old, comps_old = _old_four_point(parts, end, (0.25,) * 4)
+	assert torch.equal(torch.isfinite(a), torch.isfinite(a_old)) and torch.equal(a.nan_to_num(9.0), a_old.nan_to_num(9.0)) and torch.equal(comps.nan_to_num(9.0), comps_old.nan_to_num(9.0))
+	assert stats["credit_equalize_rounds"] == 0 and stats["credit_equalize_clamped"] == 0.0
+	assert stats["credit_rms_share_7"] < 0.2 < stats["credit_rms_share_2"]  # (equal weights: the effects follow coverage)
+	assert all(stats[f"credit_weight_eff_{p}"] == pytest.approx(0.25) for p in ("2", "5", "7", "end"))
+
+
+def test_equalize_makes_each_points_rms_share_its_weights_share():
+	"""(e5 for the user, 2026-11-19 19:39) coverage 100 / 70 / 50 / 100%: on, each share within 0.005 of 0.25; weights
+	(0.4, 0.3, 0.2, 0.1) give those shares."""
+	parts, end = _covered(4000, (1.0, 0.7, 0.5, 1.0))
+	stats = {}
+	a, comps = four_point(parts, end, (0.25,) * 4, equalize=True, stats=stats)
+	assert all(abs(stats[f"credit_rms_share_{p}"] - 0.25) < 0.005 for p in ("2", "5", "7", "end")), stats
+	assert 0 < stats["credit_equalize_rounds"] <= 12 and stats["credit_equalize_clamped"] == 0.0
+	assert stats["credit_weight_eff_7"] > stats["credit_weight_eff_5"] > stats["credit_weight_eff_2"]  # (the rarer point weighted up)
+	known = torch.isfinite(a)
+	assert torch.allclose(comps[known].sum(dim=1), a[known], atol=1e-5)  # (the components still sum to A)
+	stats = {}
+	four_point(parts, end, (0.4, 0.3, 0.2, 0.1), equalize=True, stats=stats)
+	assert all(abs(stats[f"credit_rms_share_{p}"] - t) < 0.005 for p, t in zip(("2", "5", "7", "end"), (0.4, 0.3, 0.2, 0.1))), stats
+
+
+def test_equalize_at_full_coverage_leaves_the_credit_alone():
+	parts, end = _covered(3000, (1.0, 1.0, 1.0, 1.0))
+	stats = {}
+	a_on, _ = four_point(parts, end, (0.25,) * 4, equalize=True, stats=stats)
+	a_off, _ = four_point(parts, end, (0.25,) * 4)
+	assert torch.allclose(a_on, a_off, atol=1e-5) and stats["credit_equalize_rounds"] <= 1
+	assert all(stats[f"credit_weight_eff_{p}"] == pytest.approx(0.25, abs=0.01) for p in ("2", "5", "7", "end"))
+
+
+def test_equalize_leaves_out_a_point_with_no_row_and_says_when_a_rare_point_hits_the_clamp():
+	parts, _ = _covered(3000, (1.0, 0.9, 0.8, 1.0))
+	stats = {}
+	four_point(parts, None, (0.25,) * 4, equalize=True, stats=stats)  # (no end point: the three day points share it)
+	assert all(abs(stats[f"credit_rms_share_{p}"] - 1 / 3) < 0.005 for p in ("2", "5", "7")) and stats["credit_rms_share_end"] == 0.0
+	assert stats["credit_weight_eff_end"] != stats["credit_weight_eff_end"] and stats["credit_equalize_clamped"] == 0.0  # (nan: no such point)
+	parts, _ = _covered(3000, (1.0, 0.7, 0.5, 1.0))  # (a point ALONE on a row carries all of A there, whatever the weights:
+	stats = {}  # the 2-day point alone on 30% of the rows keeps more than its third; the equalizer stops at the clamp and says so)
+	four_point(parts, None, (0.25,) * 4, equalize=True, stats=stats)
+	assert stats["credit_equalize_clamped"] == 1.0 and stats["credit_rms_share_2"] > 1 / 3 + 0.005
+	parts, end = _covered(3000, (1.0, 0.7, 0.03, 1.0))  # (the 7-day point on 3% of rows: cannot reach a quarter of the effect)
+	stats = {}
+	a, _ = four_point(parts, end, (0.25,) * 4, equalize=True, stats=stats)
+	assert stats["credit_equalize_clamped"] == 1.0 and stats["credit_equalize_rounds"] == 12 and stats["credit_rms_share_7"] < 0.25
+	assert torch.isfinite(a).sum() == 3000

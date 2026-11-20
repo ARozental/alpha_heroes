@@ -376,6 +376,9 @@ class CampaignConfig:
 	# A mode (e5 for the user, 2026-11-19 19:11): "none" (today's forms), "growth" (the three growth terms fitted, the share
 	# terms on the trust), "all" (all six fitted); true/false read as all/none (train.calibration_mode)
 	credit_calibrated: str = "none"
+	# The four points' effects made equal by construction (e5 for the user, 2026-11-19 19:39; train.four_point): effective
+	# weights so each point's rms share of the advantage is its weight's share; stage B's line sets it
+	credit_equalize: bool = False
 	credit_gate_ratio: float = 1.2  # (the policy's first update: an uncalibrated baseline's variance ratio above this stops the run)
 	# One init (the user, 2026-11-19): a new run's critic body set to the policy's own tensors at construction
 	critic_body_from_policy: bool = False
