@@ -3,10 +3,11 @@
 # step; its baselines and the link's targets only), the policy alone on our own self-play games at 1e-5. At the stage's
 # start, before its first game, the policy's shared layers are set to the trained critic's and link_map to the identity
 # (campaign.policy_body_from_critic; the link reads the state the critic's trunk reads: campaign.link_before_again, so
-# the link starts at 0). The link at 0.02, fixed, unbalanced. The credit of four points (2, 5, 7 days, the end) at equal
-# weights, their effects made equal by construction (campaign.credit_equalize, e5 19:39: each point's rms share of A its
-# weight's share); the calibrated baselines (campaign.credit_calibrated) only on the user's word: the
-# credit gate at the policy's first update stops the run if an uncalibrated baseline's variance ratio is over 1.2.
+# the link starts at 0). The link at 0.02, fixed, unbalanced. THE BELLY'S CREDIT (e5 for the user, 2026-11-20 07:04):
+# Poisson day weights at the critic's own B (the learner's, held while the critic is frozen) over our rows' daily gains
+# less the critic's daily baselines, the end share 0.10 on the week of V_end (campaign.credit_belly; the four points and
+# their equalizer off); the calibrated baselines (campaign.credit_calibrated) only on the user's word: the credit gate at
+# the policy's first update stops the run if a weighted day's uncalibrated baseline's variance ratio is over 1.2.
 # The NK2 stream off (no NK2 games; every slot plays our own games). Resumes joint10's run dir (stage A's checkpoint).
 cd "$HOME/projects/alpha_heroes"
 export MALLOC_ARENA_MAX=2
@@ -19,7 +20,7 @@ exec .venv/bin/python -m campaign_model.joint --run joint10 --hours 100000000 $r
 	--battle-from runtime/saved/battle_joint7_frozen.pt \
 	--set remote_port=7700 campaign.model_architecture=v2 campaign.model_cell_dim=16 campaign.model_dim=128 \
 		campaign.share_target=change campaign.init_from= battle_frozen=true generated_actors=0 \
-		campaign.stage=policy campaign.critic_net=true campaign.policy_body_from_critic=true campaign.link_before_again=true campaign.credit_horizons=true campaign.credit_horizon_weights=0.25,0.25,0.25,0.25 campaign.credit_calibrated=false campaign.credit_equalize=true campaign.credit_gate_ratio=1.2 campaign.critic_lr=2e-5 campaign.critic_batch=256 campaign.head_scale=true \
+		campaign.stage=policy campaign.critic_net=true campaign.policy_body_from_critic=true campaign.link_before_again=true campaign.critic_days=28 campaign.credit_belly=true campaign.credit_end_share=0.10 campaign.credit_calibrated=false campaign.credit_gate_ratio=1.2 campaign.eval_game_gb=3.0 campaign.critic_lr=2e-5 campaign.critic_batch=256 campaign.head_scale=true \
 		campaign.nk2_stream=false campaign.nk2_games=0 campaign.nk2_remote=0 campaign.nk2_days=56 campaign.nk2_rows=12000 campaign.nk2_floor_games=125 campaign.nk2_buffer_cap_games=300 \
 		campaign.nk2_heldout_games=150 campaign.nk2_heldout_rows=5000 campaign.nk2_keep_games=300 \
 		campaign.learning_rate=1e-5 campaign.link_weight=0.02 campaign.link_balanced=false \
