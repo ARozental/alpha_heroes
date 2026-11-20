@@ -265,7 +265,10 @@ CRITIC_PROGRESS = (  # (critic_progress.csv's columns, campaign.stage "critic": 
 	"critic_unexplained_pool_heldout_after", "critic_grad_pool", "critic_clipped_pool", "critic_oom_retries", "card_free_gb", "host_available_gb",
 	"critic_fixed_six_pool_mean", "critic_fixed_six_pool_heldout", "critic_fixed_six_visible_pool_mean", "critic_fixed_six_visible_pool_heldout", "critic_fixed_end_pool_mean", "critic_fixed_end_pool_heldout", "critic_fixed_end_visible_pool_mean", "critic_fixed_end_visible_pool_heldout",
 	"nk2_games_in", "nk2_dropped", "nk2_held_out", "nk2_games_per_minute", "nk2_buffer_before", "nk2_buffer_after", "nk2_rows_taken", "nk2_rows_wanted",
-	"nk2_over_memory",  # (last: a file written before it keeps its columns)
+	"nk2_over_memory",  # (a file written before it keeps its columns: new ones only after, the header extended in place)
+	# (config.critic_days: the daily heads' fixed-ruler and held-out readings)
+	"critic_fixed_daily_pool_mean", "critic_fixed_daily_visible_pool_mean", "critic_fixed_daily_pool_heldout_daily", "critic_unexplained_pool_heldout_daily",
+	"critic_heads/unexplained_Vdays_heldout_daily", "critic_heads/unexplained_Gdays_heldout_daily",
 )
 
 
@@ -333,9 +336,16 @@ def write_critic_progress(learner, metrics, seconds):
 	try:
 		path = learner.out / "critic_progress.csv"
 		new = not path.exists()
+		header = ",".join(("version", "time", "seconds") + CRITIC_PROGRESS)
+		if not new:  # (columns added at the end since the file began: its header extended in place, the rows as they were)
+			lines = path.read_text().splitlines()
+			if lines and lines[0] != header and header.startswith(lines[0] + ","):
+				part = path.with_suffix(".part")
+				part.write_text("\n".join([header] + lines[1:]) + "\n")
+				part.rename(path)
 		with open(path, "a") as f:
 			if new:
-				f.write(",".join(("version", "time", "seconds") + CRITIC_PROGRESS) + "\n")
+				f.write(header + "\n")
 			values = [float(metrics[k]) if isinstance(metrics.get(k), (int, float, bool, np.floating, np.integer)) else float("nan") for k in CRITIC_PROGRESS]
 			f.write(",".join([str(learner.version), f"{time.time():.0f}", f"{seconds:.1f}"] + [f"{v:.6g}" for v in values]) + "\n")
 	except Exception as error:  # noqa: BLE001
@@ -654,7 +664,7 @@ class CampaignLearner:
 		self.critic = self.critic_optimizer = None
 		# The critic's Nullkiller2 games, made on the fly by supply.Games' kind "nk2", each used once (nk2_stream.py; the
 		# user, 2026-11-19): its held-out fixed from the first games and saved beside the checkpoints (a restart reads it)
-		self.nk2_stream = self.nk2_heldout_batch = None
+		self.nk2_stream = self.nk2_heldout_batch = self.nk2_heldout_daily_batch = None
 		if getattr(config, "stage", "joint") == "critic" and not (getattr(config, "critic_net", False) and getattr(config, "nk2_stream", False) and int(getattr(config, "nk2_rows", 0)) > 0):
 			raise ValueError("campaign.stage critic needs campaign.critic_net, campaign.nk2_stream and campaign.nk2_rows > 0")
 		if getattr(config, "critic_net", False) and getattr(config, "nk2_stream", False):
@@ -1365,6 +1375,11 @@ class CampaignLearner:
 			for key, value in metrics.items():
 				if key.startswith("critic_heads/") and isinstance(value, float) and value == value:
 					self.writer.add_scalar(key, value, self.version)
+			for key, values in metrics.items():  # (config.critic_days: each daily head's unexplained share on the daily held-out, critic_days/)
+				if key.startswith("critic_days_") and isinstance(values, list):
+					for day, value in enumerate(values):
+						if value == value:
+							self.writer.add_scalar(f"critic_days/{key[len('critic_days_'):]}_{day:02d}", float(value), self.version)
 			heads = [k for k in metrics if k.startswith("critic_heads/")]
 			if heads:
 				print("campaign critic heads (unexplained, 1 none): " + "  ".join(f"{k[len('critic_heads/'):]} {float(metrics[k]):.3f}" for k in sorted(heads)), flush=True)
@@ -1766,6 +1781,7 @@ class CampaignLearner:
 		if stream.heldout is not None and self.nk2_heldout_batch is None:  # (assembled once: the same rows every update)
 			self.nk2_heldout_batch = assemble(stream.heldout, rng=np.random.default_rng(0))
 		batch["pool_heldout"] = self.nk2_heldout_batch
+		batch["pool_heldout_daily"] = CampaignLearner.daily_heldout_batch(self)
 		return batch
 
 	# ---- the critic's NK2 stream (supply.Supply routes its games here) ----
@@ -1837,7 +1853,7 @@ class CampaignLearner:
 		if self.nk2_heldout_batch is None and self.nk2_stream.heldout:
 			self.nk2_heldout_batch = assemble(self.nk2_stream.heldout, rng=np.random.default_rng(0))
 		self.critic_oom = getattr(self, "critic_oom", None) or {"retries": 0}
-		crit = {"module": self.critic, "optimizer": self.critic_optimizer, "pool": pool, "pool_heldout": self.nk2_heldout_batch, "oom": self.critic_oom}
+		crit = {"module": self.critic, "optimizer": self.critic_optimizer, "pool": pool, "pool_heldout": self.nk2_heldout_batch, "pool_heldout_daily": CampaignLearner.daily_heldout_batch(self), "oom": self.critic_oom}
 		updates = getattr(self, "head_scale_updates", 0)
 		scale = None
 		if getattr(self.config, "head_scale", False):
@@ -1873,6 +1889,16 @@ class CampaignLearner:
 		CampaignLearner._report_critic(self, metrics)
 		write_critic_progress(self, metrics, seconds)
 		return True
+
+	def daily_heldout_batch(self):
+		"""(config.critic_days) the NK2 stream's second held-out assembled once, the daily heads' readings' rows; None until
+		it is fixed (or with no daily heads)."""
+		from .critic_store import assemble
+
+		stream = getattr(self, "nk2_stream", None)
+		if getattr(self, "nk2_heldout_daily_batch", None) is None and stream is not None and getattr(stream, "daily_heldout", None):
+			self.nk2_heldout_daily_batch = assemble(stream.daily_heldout, rng=np.random.default_rng(0))
+		return getattr(self, "nk2_heldout_daily_batch", None)
 
 	def nk2_room(self):
 		"""Whether an NK2 game may be handed in now: the held-out filling, the buffer (in games: its groups over the mean
@@ -2339,6 +2365,9 @@ def gpu_mode(path=None):
 # pool's unexplained on its held-out tenth only (its trained rows' reading is in the log line, not charted); _after: the
 # held-out tenth again after the pass's steps
 CRITIC_CHARTS = (
+	# (config.critic_days: the daily heads' fixed ruler on the stream's rows and the daily held-out, the latter's unexplained)
+	("fixed_daily_pool", "critic_fixed_daily_pool_mean"), ("fixed_daily_visible_pool", "critic_fixed_daily_visible_pool_mean"),
+	("fixed_daily_pool_heldout_daily", "critic_fixed_daily_pool_heldout_daily"), ("unexplained_pool_heldout_daily", "critic_unexplained_pool_heldout_daily"),
 	("unexplained_own", "critic_unexplained_own"), ("unexplained_own_med5", "critic_unexplained_own_med5"), ("unexplained_pool_heldout", "critic_unexplained_pool_heldout"),
 	("unexplained_pool_heldout_after", "critic_unexplained_pool_heldout_after"),
 	("unexplained_visible_own", "critic_unexplained_visible_own"), ("unexplained_visible_pool_heldout", "critic_unexplained_visible_pool_heldout"),

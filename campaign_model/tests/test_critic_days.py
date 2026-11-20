@@ -1,0 +1,204 @@
+"""The critic's daily heads (config.critic_days; e5 for the user, 2026-11-19 20:33): one output matrix share +0..+D,
+growth +0..+D and V_end, every existing consumer reading the view at days 2, 5, 7; a checkpoint of today's seven
+outputs migrated with V2 V5 V7 G2 G5 G7 V_end bit for bit and Adam's moments with their rows; the daily loss a mean
+over the known days at today's three heads' size; the head weights' view; critic_progress.csv's header extended."""
+import copy
+import dataclasses
+
+import numpy as np
+import pytest
+import torch
+
+from campaign_model.config import CampaignConfig
+from campaign_model.critic import VIEW_DAYS, Critic, critic_kwargs, critic_optimizer, daily_source, load_critic, rival_extra
+from campaign_model.model_v2 import PRIVILEGED_RIVALS
+from campaign_model.tests.test_critic import SMALL, tensors
+from campaign_model.tests.test_model_v2 import rich_inputs
+from campaign_model.train import GROWTH_CAP, critic_loss, daily_part, model_kwargs, stream_head_weights
+
+DAYS = 28
+
+
+def heads_of(critic, x):
+	"""The privileged head's outputs and the free head's on x (no gradient)."""
+	with torch.no_grad():
+		_, h, p = critic.trunk(x)
+		n = h.shape[0]
+		r = torch.zeros(n, PRIVILEGED_RIVALS, dtype=torch.long)
+		mask, sl = torch.ones(n, PRIVILEGED_RIVALS), torch.linspace(-1, 1, n)
+		raw = critic.head(h, h[r], mask, sl, rival_extra(p, p[r], mask))
+		return critic.outputs(raw, sl), critic.free(h)
+
+
+def trained_old(seed=13):
+	"""A critic of today's seven outputs with every head weight moved and its Adam moments (two steps)."""
+	cfg = CampaignConfig(**SMALL, critic_net=True)
+	torch.manual_seed(seed)
+	old = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	with torch.no_grad():
+		for q in list(old.head.parameters()) + list(old.free.parameters()):
+			q.add_(torch.randn_like(q) * 0.05)
+	opt = critic_optimizer(old, cfg)
+	x = tensors(rich_inputs(4, seed=seed))
+	for _ in range(2):
+		out, free = heads_of_grad(old, x)
+		(out["value_logit"].square().sum() + out["growth_logit"].sum() + out["end_logit"].sum() + free["value_logit"].sum() + free["growth_logit"].square().sum()).backward()
+		opt.step()
+		opt.zero_grad()
+	return cfg, old, opt, x
+
+
+def heads_of_grad(critic, x):
+	_, h, p = critic.trunk(x)
+	n = h.shape[0]
+	r = torch.zeros(n, PRIVILEGED_RIVALS, dtype=torch.long)
+	mask, sl = torch.ones(n, PRIVILEGED_RIVALS), torch.linspace(-1, 1, n)
+	return critic.outputs(critic.head(h, h[r], mask, sl, rival_extra(p, p[r], mask)), sl), critic.free(h)
+
+
+def test_a_seven_output_checkpoint_migrates_with_the_view_bit_for_bit_and_adams_moments_with_their_rows():
+	cfg, old, opt, x = trained_old()
+	before, before_free = heads_of(old, x)
+	daily_cfg = dataclasses.replace(cfg, critic_days=DAYS)
+	new = Critic(**critic_kwargs(daily_cfg, model_kwargs(daily_cfg)))
+	assert new.days == DAYS and new.head.direct.out_features == 2 * (DAYS + 1) + 1
+	new, new_opt, added = load_critic(new, daily_cfg, copy.deepcopy(old.state_dict()), copy.deepcopy(opt.state_dict()))
+	assert added == []
+	after, after_free = heads_of(new, x)
+	# The weights are copied bit for bit; the outputs agree to float32 rounding only: a wider matmul sums in another
+	# order (the privileged head's 59 outputs against 7, the free head's 29 against 3), so 1e-6, not equality
+	src = daily_source(DAYS)
+	old_state, new_state = old.state_dict(), new.state_dict()
+	k = DAYS + 1
+	assert torch.equal(new_state["head.direct.weight"][[2, 5, 7, k + 2, k + 5, k + 7, 2 * k]], old_state["head.direct.weight"])
+	assert torch.equal(new_state["free.value_heads.weight"][[2, 5, 7]], old_state["free.value_heads.weight"]) and torch.equal(new_state["free.growth_heads.bias"][[2, 5, 7]], old_state["free.growth_heads.bias"])
+	close = lambda a, b: torch.allclose(a, b, rtol=0.0, atol=1e-6)  # noqa: E731
+	for key in ("value_logit", "growth_logit", "end_logit"):  # (the view and V_end)
+		assert close(after[key], before[key]), key
+		if key != "end_logit":
+			assert close(after_free[key], before_free[key]), key
+	for d in range(DAYS + 1):  # (every day its source's copy)
+		assert close(after["value_daily_logit"][:, d], before["value_logit"][:, src[d]])
+		assert close(after["growth_daily_logit"][:, d], before["growth_logit"][:, src[d]])
+		assert close(after_free["value_daily_logit"][:, d], before_free["value_logit"][:, src[d]])
+	assert [src[k] for k in VIEW_DAYS] == [0, 1, 2] and src[:9] == [0, 0, 0, 0, 1, 1, 2, 2, 2]
+	names = [n for n, _ in new.named_parameters()]
+	order = {id(q): n for n, q in new.named_parameters()}
+	index = {order[id(q)]: i for i, q in enumerate(q for g in new_opt.param_groups for q in g["params"])}
+	direct = new_opt.state_dict()["state"][index["head.direct.weight"]]["exp_avg"]
+	old_direct = opt.state_dict()["state"][index["head.direct.weight"]]["exp_avg"]
+	assert torch.equal(direct[[2, 5, 7]], old_direct[:3]) and torch.equal(direct[[k + 2, k + 5, k + 7]], old_direct[3:6]) and torch.equal(direct[2 * k], old_direct[6])
+	assert torch.equal(direct[k + 20], old_direct[5]) and float(direct[:k].abs().sum()) > 0  # (a far day's moments: G7's)
+	assert "head.direct.weight" in names
+	again, _, none = load_critic(Critic(**critic_kwargs(daily_cfg, model_kwargs(daily_cfg))), daily_cfg, copy.deepcopy(new.state_dict()), copy.deepcopy(new_opt.state_dict()))
+	assert none == [] and torch.equal(heads_of(again, x)[0]["value_daily_logit"], after["value_daily_logit"])  # (the daily checkpoint: as it is)
+	with pytest.raises(RuntimeError):  # (strict: a mismatched checkpoint is refused, never half-loaded)
+		load_critic(Critic(**critic_kwargs(daily_cfg, model_kwargs(daily_cfg))), daily_cfg, {k: v for k, v in old.state_dict().items() if not k.startswith("head.dense")}, copy.deepcopy(opt.state_dict()))
+
+
+def test_the_view_needs_days_two_five_seven_and_a_plain_critic_has_no_daily_outputs():
+	cfg = CampaignConfig(**SMALL, critic_net=True)
+	with pytest.raises(ValueError, match="view"):
+		Critic(**{**critic_kwargs(cfg, model_kwargs(cfg)), "days": 5})
+	plain, _ = heads_of(Critic(**critic_kwargs(cfg, model_kwargs(cfg))), tensors(rich_inputs(2, seed=1)))
+	assert "value_daily_logit" not in plain and plain["value_logit"].shape[1] == 3
+
+
+def test_the_daily_loss_is_todays_size_when_every_day_reads_the_same():
+	"""Every day's targets and logits a copy of one horizon's: the daily loss equals today's on three such heads (its
+	mean over the known days at three heads' size); a day with no row neither counts nor dilutes."""
+	n, k = 6, DAYS + 1
+	g = torch.Generator().manual_seed(3)
+	t1, l1 = torch.rand(n, 1, generator=g), torch.randn(n, 1, generator=g)
+	gr1, gl1 = torch.randn(n, 1, generator=g) * 0.3, torch.randn(n, 1, generator=g)
+	phi = torch.full((n,), 1000.0)
+	end, ev = torch.rand(n, generator=g), torch.ones(n)
+	view = {"value_logit": l1.expand(n, 3), "growth_logit": gl1.expand(n, 3), "end_logit": torch.randn(n, generator=g)}
+	daily = {**view, "value_daily_logit": l1.expand(n, k), "growth_daily_logit": gl1.expand(n, k)}
+	growth_abs = torch.log(phi).unsqueeze(-1) + gr1
+	ones3, onesk = torch.ones(n, 3), torch.ones(n, k)
+	today = critic_loss(view, phi, t1.expand(n, 3), ones3, growth_abs.expand(n, 3), ones3, end, ev, None, 0.5)
+	labels = (t1.expand(n, k), onesk, growth_abs.expand(n, k), onesk)
+	assert float(critic_loss(daily, phi, t1.expand(n, 3), ones3, growth_abs.expand(n, 3), ones3, end, ev, None, 0.5, daily=labels)) == pytest.approx(float(today), rel=1e-6)
+	gaps = onesk.clone()
+	gaps[:, 20:] = 0  # (days 20.. unknown on every row)
+	labels_gaps = (t1.expand(n, k), gaps, growth_abs.expand(n, k), gaps)
+	assert float(critic_loss(daily, phi, t1.expand(n, 3), ones3, growth_abs.expand(n, 3), ones3, end, ev, None, 0.5, daily=labels_gaps)) == pytest.approx(float(today), rel=1e-6)
+	losses = torch.arange(k, dtype=torch.float32)
+	assert float(daily_part(losses, onesk, torch.ones(k))) == pytest.approx(3 * float(losses.mean()))
+
+
+def test_the_stream_head_weights_give_each_day_one_and_the_view_reads_days_two_five_seven():
+	cfg = dataclasses.replace(CampaignConfig(**SMALL, critic_net=True), critic_days=DAYS)
+	n, k = 50, DAYS + 1
+	g = torch.Generator().manual_seed(5)
+	spread = torch.linspace(0.02, 0.3, k)  # (a far day's targets spread wider)
+	pool_t = {"targets_daily": (0.5 + torch.randn(n, k, generator=g) * spread).clamp(0, 1), "share_daily_valid": torch.ones(n, k),
+		"growth_daily": torch.log(torch.full((n, k), 1000.0)) + torch.randn(n, k, generator=g) * spread * 3, "growth_daily_valid": torch.ones(n, k),
+		"end": torch.rand(n, generator=g), "end_valid": torch.ones(n)}
+	head_w, var, weights = stream_head_weights(pool_t, torch.full((n,), 1000.0), np.arange(n), {"ramp": 1.0}, cfg, "cpu")
+	assert head_w["w:share_daily"].shape == (k,) and head_w["w:growth_daily"].shape == (k,) and head_w["w:share"].shape == (3,)
+	assert torch.equal(head_w["w:share"], head_w["w:share_daily"][list(VIEW_DAYS)]) and torch.equal(head_w["w:growth"], head_w["w:growth_daily"][list(VIEW_DAYS)])
+	assert float(head_w["w:share_daily"][0]) > float(head_w["w:share_daily"][-1])  # (the wider day weighted less)
+
+
+def test_the_critic_progress_header_grows_in_place_and_the_rows_stay(tmp_path):
+	from types import SimpleNamespace
+
+	from campaign_model import learner as L
+
+	learner = SimpleNamespace(out=tmp_path, version=1)
+	old = L.CRITIC_PROGRESS[: L.CRITIC_PROGRESS.index("nk2_over_memory") + 1]
+	path = tmp_path / "critic_progress.csv"
+	path.write_text(",".join(("version", "time", "seconds") + old) + "\n" + ",".join(["0", "1", "2"] + ["0.5"] * len(old)) + "\n")
+	L.write_critic_progress(learner, {"critic_fixed_daily_pool_mean": 0.25}, 3.0)
+	lines = path.read_text().splitlines()
+	assert lines[0] == ",".join(("version", "time", "seconds") + L.CRITIC_PROGRESS) and len(lines) == 3
+	assert lines[1].split(",")[3] == "0.5" and lines[2].split(",")[3 + L.CRITIC_PROGRESS.index("critic_fixed_daily_pool_mean")] == "0.25"
+
+
+def test_a_critic_only_update_with_daily_heads_trains_them_on_the_streams_daily_labels_and_reads_the_second_held_out(tmp_path):
+	"""campaign.stage "critic" with config.critic_days: the stream's games labelled daily, the first game to the old
+	held-out, the second to the daily one; an update trains the daily heads (far days move, not only the view), reads
+	both held-outs (the daily one: each day's unexplained share, their means, the fixed daily ruler), writes the daily
+	columns, and the head weights carry each day; the policy unmoved."""
+	import threading
+	from types import SimpleNamespace
+
+	from campaign_model.empire import EmpireConfig
+	from campaign_model.learner import CampaignLearner, body_from_policy
+	from campaign_model.model import build_model
+	from campaign_model.nk2_stream import NK2Stream
+	from campaign_model.tests.test_critic_store import small_game
+	from campaign_model.tests.test_model import encoded
+	from campaign_model.tests.test_nk2_stream import Recorder
+
+	cfg = CampaignConfig(**SMALL, critic_net=True, critic_batch=4, nk2_stream=True, stage="critic", nk2_rows=8, nk2_floor_games=1, nk2_heldout_games=1, nk2_heldout_rows=4, head_scale=True, critic_days=DAYS)
+	torch.manual_seed(5)
+	policy = build_model(model_kwargs(cfg))
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	body_from_policy(critic, policy)
+	stream = NK2Stream(1, 4, 1, heldout_path=tmp_path / "nk2_heldout.pkl", seed=1, daily_heldout_path=tmp_path / "nk2_heldout_daily.pkl")
+	learner = SimpleNamespace(config=cfg, critic=critic, critic_optimizer=critic_optimizer(critic, cfg), model=policy, version=0, device=torch.device("cpu"), model_lock=threading.Lock(),
+		out=tmp_path, writer=Recorder(), nk2_stream=stream, nk2_heldout_batch=None, nk2_heldout_daily_batch=None, empire=EmpireConfig(), labels=None)
+	learner._save = lambda path: None
+	x = rich_inputs(8, seed=5)
+	for i in range(5):
+		CampaignLearner.nk2_arrived(learner, {"key": f"g{i}", "game": small_game(days=12, inputs=[encoded(x, b) for b in range(8)]), "host": "pc"})
+	assert stream.heldout and stream.daily_heldout and "targets_daily" in stream.daily_heldout[0]
+	p0 = copy.deepcopy(policy.state_dict())
+	before = copy.deepcopy(critic.head.direct.weight.detach())
+	assert CampaignLearner.step(learner, 0)
+	k = DAYS + 1
+	moved = (critic.head.direct.weight.detach() - before).abs().sum(dim=1)
+	assert float(moved[[0, 1, 3, 9]].min()) > 0  # (days 0, 1, 3, 9: daily heads off the view moved)
+	assert all(torch.equal(v, p0[name]) for name, v in policy.state_dict().items())
+	assert len(learner.head_var["share_daily"]) == k and len(learner.head_var["growth_daily"]) == k
+	rows = (tmp_path / "critic_progress.csv").read_text().splitlines()
+	last = dict(zip(rows[0].split(","), rows[-1].split(",")))
+	for key in ("critic_fixed_daily_pool_mean", "critic_fixed_daily_pool_heldout_daily", "critic_unexplained_pool_heldout_daily", "critic_heads/unexplained_Vdays_heldout_daily"):
+		assert np.isfinite(float(last[key])), key
+	assert np.isfinite(float(last["critic_fixed_six_pool_heldout"]))  # (the old held-out's series goes on)
+	tags = learner.writer.tags
+	assert {"critic_days/share_heldout_daily_00", "critic_days/growth_heldout_daily_02", "critic/fixed_daily_pool", "critic/unexplained_pool_heldout_daily"} <= set(tags)
+	assert "critic_heads/unexplained_Vdays_heldout_daily" in tags and "critic_heads/unexplained_V2_heldout" in tags  # (V2..Vend by name go on)
