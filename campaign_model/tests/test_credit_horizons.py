@@ -142,3 +142,20 @@ def test_the_credit_gate_prints_every_term_and_stops_an_uncalibrated_baseline_th
 		ppo_update(m, make_optimizer(m, config), decisions, targets, None, config, decode=lambda rows: {k: v[rows] for k, v in x.items()}, advantages=np.zeros(n, np.float32),
 			growth=growth, growth_real=growth, labels=targets, credit_gate=True)
 	assert all(torch.equal(a, b) for a, b in zip(before, m.parameters()))  # (before any step)
+
+
+def test_the_gate_reads_the_share_terms_at_the_trust_the_run_will_use(capsys):
+	"""(e5's review, item 1) at the first update the trust is 0 and the share terms' ratio reads 1 by construction; from
+	the second the trust is at least trust_floor: the gate reads 1 - 2 t rho s + t^2 s^2 at t = max(trust, floor)."""
+	from campaign_model.train import CreditGateError, credit_gate_check
+
+	stats = {f"credit_{t}{h}_{w}": v for t in ("share", "growth") for h in (2, 5, 7) for w, v in (("rho", 0.3), ("s", 0.4), ("var_ratio", 0.9), ("beta", 1.0))}
+	for h in (2, 5, 7):
+		stats[f"credit_share{h}_var_ratio"], stats[f"credit_share{h}_beta"] = 1.0, 0.0  # (the first update: trust 0)
+	credit_gate_check(stats, calibrated=False, share_trust=0.0, trust_floor=0.4)  # (the smoke's sizes: 1 - .096 + .0256 = .93)
+	assert stats["credit_share2_var_ratio_at_trust"] == pytest.approx(1 - 2 * 0.4 * 0.3 * 0.4 + 0.16 * 0.16)
+	assert "(at trust 0.40: 0.93)" in capsys.readouterr().out
+	stats["credit_share5_rho"], stats["credit_share5_s"] = 0.2, 3.0  # (an NK2-trained critic's wide forecasts)
+	with pytest.raises(CreditGateError, match=r"share5 \(ratio 1.96\)"):
+		credit_gate_check(stats, calibrated=False, share_trust=0.0, trust_floor=0.4)
+	credit_gate_check(stats, calibrated=True, share_trust=0.0, trust_floor=0.4)  # (calibrated: no trust in it, no stop)

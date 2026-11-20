@@ -1592,18 +1592,27 @@ class CreditGateError(RuntimeError):
 	"""The credit's baselines would add variance (credit_gate_check): the run stops before the policy's first step."""
 
 
-def credit_gate_check(stats, calibrated, ratio_max=1.2):
+def credit_gate_check(stats, calibrated, ratio_max=1.2, share_trust=0.0, trust_floor=0.4):
 	"""(e5 for the user, 2026-11-19) the policy's first update, before any step: prints each of the six terms' rho (the
 	forecast against the real), s (the forecast's spread over the real's) and the variance ratio its baseline gives;
 	uncalibrated, any ratio above ratio_max stops the run (CreditGateError): the credit would be noisier than with no
-	baseline at all."""
+	baseline at all. The share terms' baseline is trust x V_k + (1 - trust) x the batch's mean, and at the first update the
+	trust is 0 (nothing measured yet): their measured ratio is 1 by construction. So for them the gate also reads the ratio
+	the run WILL use from its second update, at t = max(share_trust, trust_floor): 1 - 2 t rho s + t^2 s^2 (e5's review,
+	item 1), and gates on the larger of the two. The growth terms take their forecast whole: their measured ratio."""
+	t = max(float(share_trust), float(trust_floor))
 	rows = []
 	for name in ("share", "growth"):
 		for h in HORIZONS:
 			tag = f"credit_{name}{h}"
-			rows.append((f"{name}{h}", stats.get(f"{tag}_rho", float("nan")), stats.get(f"{tag}_s", float("nan")), stats.get(f"{tag}_var_ratio", float("nan")), stats.get(f"{tag}_beta", float("nan"))))
-	print("campaign credit gate (the policy's first update, before any step; " + ("calibrated" if calibrated else "uncalibrated") + "): " + "  ".join(f"{n} rho {r:+.3f} s {sp:.2f} ratio {v:.2f} beta {b:.2f}" for n, r, sp, v, b in rows), flush=True)
-	bad = [(n, v) for n, _, _, v, _ in rows if v == v and v > ratio_max]
+			rho, s_, ratio, beta = (stats.get(f"{tag}_{k}", float("nan")) for k in ("rho", "s", "var_ratio", "beta"))
+			at = 1.0 - 2.0 * t * rho * s_ + t * t * s_ * s_ if name == "share" and not calibrated else float("nan")
+			rows.append((f"{name}{h}", rho, s_, ratio, beta, at))
+			if at == at:
+				stats[f"{tag}_var_ratio_at_trust"] = at
+	print("campaign credit gate (the policy's first update, before any step; " + ("calibrated" if calibrated else "uncalibrated") + f"; the share terms also at trust {t:.2f}): "
+		+ "  ".join(f"{n} rho {r:+.3f} s {sp:.2f} ratio {v:.2f}" + (f" (at trust {t:.2f}: {a:.2f})" if a == a else "") + f" beta {b:.2f}" for n, r, sp, v, b, a in rows), flush=True)
+	bad = [(n, max(v, a if a == a else v)) for n, _, _, v, _, a in rows if (v == v and v > ratio_max) or (a == a and a > ratio_max)]
 	if bad and not calibrated:
 		raise CreditGateError(f"THE CREDIT GATE: the baselines add variance on {', '.join(f'{n} (ratio {v:.2f})' for n, v in bad)} (over {ratio_max}): stopped before the policy's first step; campaign.credit_calibrated or the user's word")
 
@@ -2263,7 +2272,7 @@ def ppo_update(
 			h_share, h_grow, horizon_stats = horizon_terms(targets, growth_real, h_value, h_growth, log_phi, share_trust, calibrated=getattr(config, "credit_calibrated", False))
 			horizon_parts = w.unsqueeze(1) * h_share + (1 - w.unsqueeze(1)) * h_grow  # [n, 3]
 			if credit_gate:  # (e5, 2026-11-19: the policy's first update, before any step: each term's fit and what its baseline does)
-				credit_gate_check(horizon_stats, getattr(config, "credit_calibrated", False), float(getattr(config, "credit_gate_ratio", 1.2)))
+				credit_gate_check(horizon_stats, getattr(config, "credit_calibrated", False), float(getattr(config, "credit_gate_ratio", 1.2)), share_trust=float(share_trust), trust_floor=float(getattr(config, "trust_floor", 0.4)))
 		if segments:  # (config.credit_segments: the 7-day credit by segments, the long ones at the learner's measured k)
 			full = advantage
 			pieces = segment_surprises(targets, growth_real, value_all, growth_all, log_phi, share_trust, w, device)  # [n, 3]
