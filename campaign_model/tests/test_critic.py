@@ -610,6 +610,15 @@ def test_each_micro_batch_and_critic_step_has_its_loss_for_the_per_step_charts()
 	write_step_losses(one, {"policy_step_losses": [[0.1, 0.2], [0.3, 0.4]], "critic_step_sequence": [("own", 0.01), ("pool", 0.02)]})
 	assert one.writer.points == [("policy_steps/policy_loss", 11), ("policy_steps/link_loss", 11), ("policy_steps/policy_loss", 12), ("policy_steps/link_loss", 12), ("critic_steps/loss_own", 4), ("critic_steps/loss_pool", 5)]
 	assert one.step_counts == {"policy": 12, "critic": 5}
+	metrics = {"policy_step_losses": [[0.1, 0.2]], "critic_step_sequence": [("own", 0.01)]}
+	write_step_losses(one, metrics)  # (before the save) ...
+	write_step_losses(one, metrics)  # ... and the report's call after it: each step counted once
+	assert one.step_counts == {"policy": 13, "critic": 6}
+	import inspect
+	from campaign_model import learner
+	source = inspect.getsource(learner)
+	saves = source.count('self._save(self.out / "checkpoint_latest.pt")')
+	assert saves == 2 and source.count('write_step_losses(self, metrics)  # (before the save') == saves  # (rehearsal 4: the counts one update behind)
 
 
 def test_the_own_fit_median_of_five_starts_from_the_runs_line_in_progress_csv(tmp_path):

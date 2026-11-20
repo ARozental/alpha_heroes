@@ -1296,6 +1296,7 @@ class CampaignLearner:
 						+ ", ".join(f"{name} {metrics[f'loop_share_{j + 1}']:.3f}" for j, name in enumerate(LOOP_TYPES))
 						+ f"), their mean advantage before the charge {metrics['loop_adv_before']:+.4f}; a pair's same-day repeat dialogs {loop_seen.get('repeat_dialogs', 0)}, "
 						+ f"not loops {loop_seen.get('repeat_not_loop', 0) / max(loop_seen.get('repeat_dialogs', 0), 1):.3f}, of those troops back to the last giver {loop_seen.get('repeat_not_loop_back', 0) / max(loop_seen.get('repeat_not_loop', 0), 1):.3f}", flush=True)
+				write_step_losses(self, metrics)  # (before the save: the checkpoint's step_counts include this update's steps; rehearsal 4 found them one update behind, so a restart's charts re-used its x)
 				self._save(self.out / "checkpoint_latest.pt")
 				stage = getattr(self.config, "stage", "joint")
 				if (stage == "policy" and self.policy_updates % POLICY_KEEP_EVERY == 0) or (stage == "critic_own" and self.version % CRITIC_KEEP_EVERY == 0):  # (stage B: the random-walk check's weights; stage C: the critic's tables)
@@ -1853,6 +1854,7 @@ class CampaignLearner:
 			self.head_var, self.head_scale_updates = metrics.pop("head_var"), updates + 1
 			weights = metrics.pop("head_weights", None) or {}
 			print("campaign value heads' weights (ramp %.2f, the stream's rows): " % min(1.0, self.head_scale_updates / HEAD_SCALE_RAMP) + "  ".join(f"{name} " + "/".join(f"{w:.2f}" for w in values) for name, values in weights.items()), flush=True)
+		write_step_losses(self, metrics)  # (before the save, as the policy's update: the checkpoint's step_counts current)
 		with self.model_lock:
 			self._save(self.out / "checkpoint_latest.pt")
 			if self.version % CRITIC_KEEP_EVERY == 0:
