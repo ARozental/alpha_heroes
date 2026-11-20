@@ -1579,6 +1579,7 @@ def horizon_terms(targets, growth_real, value_k, growth_k, log_phi, share_trust,
 			known = torch.isfinite(x) & torch.isfinite(f)
 			tag = f"credit_{name}{h}"
 			stats[f"{tag}_alpha"], stats[f"{tag}_beta"] = alpha, beta
+			stats[f"{tag}_n"] = int(known.sum())  # (the rows behind the term's readings: e5, the gate's sample size)
 			if int(known.sum()) > 2:
 				xs, fs, rs = x[known], f[known], out[:, k][known]
 				sx, sf = float(xs.std()), float(fs.std())
@@ -1607,12 +1608,12 @@ def credit_gate_check(stats, calibrated, ratio_max=1.2, share_trust=0.0, trust_f
 			tag = f"credit_{name}{h}"
 			rho, s_, ratio, beta = (stats.get(f"{tag}_{k}", float("nan")) for k in ("rho", "s", "var_ratio", "beta"))
 			at = 1.0 - 2.0 * t * rho * s_ + t * t * s_ * s_ if name == "share" and not calibrated else float("nan")
-			rows.append((f"{name}{h}", rho, s_, ratio, beta, at))
+			rows.append((f"{name}{h}", rho, s_, ratio, beta, at, int(stats.get(f"{tag}_n", 0))))
 			if at == at:
 				stats[f"{tag}_var_ratio_at_trust"] = at
 	print("campaign credit gate (the policy's first update, before any step; " + ("calibrated" if calibrated else "uncalibrated") + f"; the share terms also at trust {t:.2f}): "
-		+ "  ".join(f"{n} rho {r:+.3f} s {sp:.2f} ratio {v:.2f}" + (f" (at trust {t:.2f}: {a:.2f})" if a == a else "") + f" beta {b:.2f}" for n, r, sp, v, b, a in rows), flush=True)
-	bad = [(n, max(v, a if a == a else v)) for n, _, _, v, _, a in rows if (v == v and v > ratio_max) or (a == a and a > ratio_max)]
+		+ "  ".join(f"{n} rho {r:+.3f} s {sp:.2f} ratio {v:.2f}" + (f" (at trust {t:.2f}: {a:.2f})" if a == a else "") + f" beta {b:.2f} n {k}" for n, r, sp, v, b, a, k in rows), flush=True)
+	bad = [(n, max(v, a if a == a else v)) for n, _, _, v, _, a, _ in rows if (v == v and v > ratio_max) or (a == a and a > ratio_max)]
 	if bad and not calibrated:
 		raise CreditGateError(f"THE CREDIT GATE: the baselines add variance on {', '.join(f'{n} (ratio {v:.2f})' for n, v in bad)} (over {ratio_max}): stopped before the policy's first step; campaign.credit_calibrated or the user's word")
 
@@ -2235,7 +2236,7 @@ def ppo_update(
 	# config.credit_horizons (e5 for the user, 2026-11-19: "ensuring equal effects is the minimum"): the credit of the four
 	# points 2, 5, 7 days and the end, each standardized, at config.credit_horizon_weights (four_point)
 	horizons = getattr(config, "credit_horizons", False) and config.credit == "schedule" and growth_real is not None
-	horizon_parts = horizon_components = horizon_final = None
+	horizon_parts = horizon_components = horizon_final = horizon_known = None
 	horizon_stats = {}
 	if config.credit == "schedule" and growth_real is not None:  # (config.credit: the share's weight grows by the day)
 		real7 = torch.from_numpy(np.asarray(growth_real, dtype=np.float32)[:, -1]).to(device)
@@ -2317,12 +2318,14 @@ def ppo_update(
 		end_step_error = np.where(end["step"] >= 0, values[np.maximum(end["step"], 0)] - end["real"], np.nan).astype(np.float32)
 		if horizon_parts is not None:  # (the four points, the end's the week of V_end: e5 2026-11-19)
 			advantage, horizon_components = four_point(horizon_parts, later, config.credit_horizon_weights)
+			horizon_known = torch.cat([torch.isfinite(horizon_parts), torch.isfinite(torch.from_numpy(np.asarray(later, dtype=np.float32)).to(device)).unsqueeze(1)], dim=1)
 		elif attributed is not None or config.credit == "schedule":  # (two units, log growth and share: each standardized before they mix)
 			advantage = torch.from_numpy(blend_credit(standardized(advantage.cpu().numpy()), standardized(later), end["weight"])).to(device)
 		else:
 			advantage = torch.from_numpy(blend_credit(advantage.cpu().numpy(), later, end["weight"])).to(device)
 	if horizon_parts is not None and horizon_components is None:  # (no end point: the three day points)
 		advantage, horizon_components = four_point(horizon_parts, None, config.credit_horizon_weights)
+		horizon_known = torch.cat([torch.isfinite(horizon_parts), torch.zeros_like(horizon_parts[:, :1], dtype=torch.bool)], dim=1)
 	if horizon_parts is not None:  # (each day point's raw spread and the share of rows that have it)
 		for k, name in enumerate(("2", "5", "7")):
 			column = horizon_parts[:, k]
@@ -2362,6 +2365,13 @@ def ppo_update(
 	elif int(credited.sum()) > 1:
 		advantage = (advantage - advantage[credited].mean()) / (advantage[credited].std() + 1e-8)
 	advantage = torch.where(credited, advantage, torch.zeros_like(advantage))
+	if horizon_known is not None and int(credited.sum()) > 1:  # (e5's item 5: a row near the end carries its known points at full size)
+		count = horizon_known.sum(dim=1)
+		all4, fewer = credited & (count == 4), credited & (count < 4)
+		horizon_stats["credit_abs_adv_all4"] = float(advantage[all4].abs().mean()) if int(all4.sum()) else float("nan")
+		horizon_stats["credit_abs_adv_fewer"] = float(advantage[fewer].abs().mean()) if int(fewer.sum()) else float("nan")
+		horizon_stats["credit_rows_all4_share"] = float(all4.sum()) / float(credited.sum())
+		horizon_stats["credit_point_end_known"] = float(horizon_known[:, 3].float().mean())
 	adv_target = None  # (config.loop_charge: the advantage head's target stays the uncharged advantage)
 	if end is not None and "loops" in end:
 		adv_target = advantage

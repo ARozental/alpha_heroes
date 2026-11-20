@@ -114,6 +114,7 @@ def test_off_changes_nothing_and_on_reports_each_points_gradient_share(setup):
 	assert all(np.isfinite(s) and s >= 0 for s in shares) and sum(shares) == pytest.approx(1.0)
 	assert shares[3] == 0.0  # (no end labels here: the end point is never known)
 	assert {"credit_share2_var_ratio", "credit_growth7_beta", "credit_point_2_sd", "credit_point_7_known"} <= set(on)
+	assert {"credit_share2_n", "credit_abs_adv_all4", "credit_abs_adv_fewer", "credit_rows_all4_share", "credit_point_end_known"} <= set(on)  # (e5's readings: the sample size, item 5)
 	assert any(not torch.equal(a, b) for (_, a), (_, b) in zip(plain.named_parameters(), moved.named_parameters()))
 	_, calibrated = update(model, decisions, x, replace(CONFIG, credit_horizons=True, credit_calibrated=True))
 	assert all(0.0 <= calibrated[f"credit_share{h}_beta"] <= 1.0 for h in (2, 5, 7))
