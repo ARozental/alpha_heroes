@@ -438,7 +438,7 @@ def test_a_slots_nk2_client_is_kept_on_its_cpu_when_the_list_is_set(tmp_path, mo
 	runner.cpu_slot = 21
 	list(runner.nk2(spec))
 	assert dict(made["settings"])["ALPHA_CLIENT_CPUS"] == "23"
-	assert made["map_cpus"] == "23"  # (the map's generator on the game's CPU too)
+	assert made["map_cpus"] == "2-23"  # (the map's generator on the clients' CPUs, never one: it spins forever there)
 	runner.cpu_slot = None
 	list(runner.nk2(spec))
 	assert "ALPHA_CLIENT_CPUS" not in dict(made["settings"])

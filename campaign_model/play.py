@@ -128,7 +128,8 @@ def time_scale(size):
 def make_map(seed, players=2, size=36, levels=2, water="random", attempts=5, cpus=""):
 	"""Write a random map into the VCMI user data folder; returns (map name, template). A map where a player has no
 	starting town is generated again from the next seed (seed + 1000003 x attempt). cpus (a CPU list, Linux): the
-	generator kept on them (taskset), the game's own claimed CPU when its clients are pinned (the same map)."""
+	generator kept on them (taskset; the same map), the pinned clients' whole list. Never ONE CPU: the generator's main
+	thread spins waiting for jobs only TBB's worker threads run, and TBB starts none on a one-CPU mask."""
 	for attempt in range(attempts):
 		this_seed = seed + 1_000_003 * attempt
 		name = f"{MAP_DIR}/s{size}-p{players}-l{levels}-{water}-{this_seed}"

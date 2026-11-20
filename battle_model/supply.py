@@ -787,7 +787,10 @@ class Runner:
 		key, players, seed, days = spec["key"], spec["players"], spec["seed"], spec["days"]
 		begun = time.time()
 		pinned = client_cpu_settings(config, self.cpu_slot) if getattr(self, "cpu_slot", None) is not None else ()  # (config.nk2_client_cpus: the CPU this game claimed when placed here)
-		map_name = make_map(seed, players, spec["size"], config.levels, config.water, **({"cpus": pinned[0][1]} if pinned else {}))[0]  # (its generator on the same CPU)
+		# (its generator on the clients' CPUs, off the trainer's: NEVER on one CPU, where it spins forever: CMapGenerator's
+		# main thread busy-waits for jobs only TBB's workers run, and TBB on a one-CPU mask starts none; the pinned trial's
+		# 22 generators at 100% for 2 minutes, none done, 2026-11-20 15:25)
+		map_name = make_map(seed, players, spec["size"], config.levels, config.water, **({"cpus": config.nk2_client_cpus} if pinned else {}))[0]
 		settings = window_settings(config) + nk2_settings(config, seed) + teacher_keep_settings(config, seed)  # (the last: the client's draw, config.nk2_teacher_keep)
 		settings += pinned
 		cap, over = float(getattr(config, "nk2_game_gb", 2.0)), None
