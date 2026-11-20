@@ -586,6 +586,20 @@ class CardSampler:
 		except Exception:  # noqa: BLE001
 			self.process = None
 
+	def note(self, stage):
+		"""The card's peak allocated (GB) since the last note, kept for the stage just ended; torch's peak then reset (the
+		reserved peak carried across: stop() gives the update's)."""
+		if getattr(self.device, "type", None) != "cuda":
+			return
+		self.stages = getattr(self, "stages", [])
+		self.reserved = max(getattr(self, "reserved", 0.0), torch.cuda.max_memory_reserved(self.device) / 2**30)
+		self.stages.append((stage, torch.cuda.max_memory_allocated(self.device) / 2**30))
+		torch.cuda.reset_peak_memory_stats(self.device)
+
+	def stage_line(self):
+		"""'stage GB ...' of the noted stages' peak allocated, or ""."""
+		return "  ".join(f"{stage} {gb:.1f}" for stage, gb in getattr(self, "stages", []))
+
 	def stop(self):
 		if self.process is None:
 			return {}
@@ -596,7 +610,7 @@ class CardSampler:
 			if not pairs:
 				return {}
 			util = [u for u, _ in pairs]
-			return {"card_util_mean": sum(util) / len(util), "card_util_max": max(util), "card_used_max_gb": max(m for _, m in pairs) / 1024.0, "card_reserved_peak_gb": torch.cuda.max_memory_reserved(self.device) / 2**30}
+			return {"card_util_mean": sum(util) / len(util), "card_util_max": max(util), "card_used_max_gb": max(m for _, m in pairs) / 1024.0, "card_reserved_peak_gb": max(getattr(self, "reserved", 0.0), torch.cuda.max_memory_reserved(self.device) / 2**30)}
 		except Exception:  # noqa: BLE001
 			return {}
 
@@ -1973,6 +1987,7 @@ class CampaignLearner:
 		def mark(stage):
 			memory.append((stage, rss_gb()))
 			clock.append((stage, time.time()))
+			card.note(stage)  # (the card's peak allocated in each stage: e5's question, what holds the memory)
 
 		try:
 			metrics = train_critic(self.critic, crit, self.config, none, *([None] * 12), lambda chunks: iter(()), None, self.device, head_scale=scale, marks=mark)
@@ -2009,7 +2024,7 @@ class CampaignLearner:
 		print(f"campaign critic update {self.version}: {n_groups} game-days, {metrics.get('critic_rows_pool', 0)} rows, {metrics.get('critic_steps_pool', 0)} steps, {seconds:.0f} s", flush=True)
 		print("campaign critic seconds: " + "  ".join(f"{stage} {now - before:.1f}" for (_, before), (stage, now) in zip(clock, clock[1:])), flush=True)
 		if card_stats:
-			print("campaign card: " + "  ".join(f"{k[len('card_'):]} {v:.1f}" for k, v in card_stats.items()), flush=True)
+			print("campaign card: " + "  ".join(f"{k[len('card_'):]} {v:.1f}" for k, v in card_stats.items()) + (f"  |  peak allocated by stage (GB): {card.stage_line()}" if card.stage_line() else ""), flush=True)
 			for k, v in card_stats.items():
 				self.writer.add_scalar(f"critic/{k}", float(v), self.version)
 		read_counts = self.critic.__dict__.pop("_read_counts", None)  # (config.critic_graphs: how the update's reads went)
