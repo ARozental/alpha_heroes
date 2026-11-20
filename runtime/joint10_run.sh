@@ -11,6 +11,10 @@
 # (campaign.nk2_remote: its loader workers for them). The update: campaign.nk2_rows=12000 trained rows (one a player-day,
 # ~83 games), the buffer's floor 125 games, its cap 300; the held-out the first 150 games (5,000 rows), saved once to
 # campaign/nk2_heldout.pkl; the first 300 games' labelled groups kept in campaign/nk2_kept (ASK 4's ridge on NK2 rows).
+# THE BELLY (the user, 2026-11-19 20:42): the critic's daily heads +0..+28 (campaign.critic_days) behind the view at days
+# 2, 5, 7, their loss weighted by Poisson(k; B) with the end at 0.10, B from belly_start 3.0 and moved only by the rule
+# on the critic's own daily held-out (campaign_model/belly.py); the charts critic/poisson_parameter, total_loss_heldout,
+# all_days_heldout (and _visible_). The first deploy migrates the seven-output critic (critic.migrate_critic_days).
 cd "$HOME/projects/alpha_heroes"
 export MALLOC_ARENA_MAX=2
 export ALPHA_EMPIRE_ALPHA=0.5  # (empire.py's u, as joint9: read at import in every process this script starts)
@@ -22,7 +26,7 @@ exec .venv/bin/python -m campaign_model.joint --run joint10 --hours 100000000 $r
 	--battle-from runtime/saved/battle_joint7_frozen.pt \
 	--set remote_port=7700 campaign.model_architecture=v2 campaign.model_cell_dim=16 campaign.model_dim=128 \
 		campaign.share_target=change campaign.init_from= battle_frozen=true generated_actors=0 \
-		campaign.stage=critic campaign.critic_net=true campaign.critic_body_from_policy=true campaign.critic_lr=2e-5 campaign.critic_batch=256 campaign.head_scale=true \
+		campaign.stage=critic campaign.critic_days=28 campaign.critic_net=true campaign.critic_body_from_policy=true campaign.critic_lr=2e-5 campaign.critic_batch=256 campaign.head_scale=true \
 		campaign.nk2_stream=true campaign.nk2_games=16 campaign.nk2_remote=10 campaign.nk2_days=56 campaign.nk2_rows=12000 campaign.nk2_floor_games=125 campaign.nk2_buffer_cap_games=300 \
 		campaign.nk2_heldout_games=150 campaign.nk2_heldout_rows=5000 campaign.nk2_keep_games=300 \
 		campaign.learning_rate=1e-5 campaign.link_weight=0.02 campaign.link_balanced=false \
