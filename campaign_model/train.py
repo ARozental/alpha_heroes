@@ -1498,18 +1498,20 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		from .belly import belly_weights
 
 		rows = np.asarray(held["train"], dtype=np.int64)
-		r_t = torch.as_tensor(rows, device=h_phi.device)
-		log_phi = h_phi[r_t].double().clamp(min=PHI_FLOOR).log()
-		share_real = (h_t["targets_daily"][r_t].double() * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP).cpu().numpy()
-		growth_real = (h_t["growth_daily"][r_t].double() - log_phi.unsqueeze(1)).clamp(-GROWTH_CAP, GROWTH_CAP).cpu().numpy()
-		sv, gv = h_t["share_daily_valid"][r_t].cpu().numpy(), h_t["growth_daily_valid"][r_t].cpu().numpy()
+		r_t = torch.as_tensor(rows)  # (all of it on the CPU in float64: a reading; Apple's GPU has no float64)
+		on_cpu = lambda t: t.detach().float().cpu()  # noqa: E731
+		phi_cpu = on_cpu(h_phi)
+		log_phi = phi_cpu[r_t].double().clamp(min=PHI_FLOOR).log()
+		share_real = (on_cpu(h_t["targets_daily"])[r_t].double() * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP).numpy()
+		growth_real = (on_cpu(h_t["growth_daily"])[r_t].double() - log_phi.unsqueeze(1)).clamp(-GROWTH_CAP, GROWTH_CAP).numpy()
+		sv, gv = on_cpu(h_t["share_daily_valid"])[r_t].numpy(), on_cpu(h_t["growth_daily_valid"])[r_t].numpy()
 		if ridge_cache["ridge"] is None:
-			X = skill_features(held, h_t["share_logit"].float().cpu().numpy(), h_phi.double().clamp(min=PHI_FLOOR).log().cpu().numpy(), h_players.cpu().numpy())
+			X = skill_features(held, on_cpu(h_t["share_logit"]).numpy(), phi_cpu.double().clamp(min=PHI_FLOOR).log().numpy(), h_players.cpu().numpy())
 			ridge_cache["ridge"] = ridge_r2_daily(X, held["games"], rows, share_real, growth_real, sv, gv)
 			stats["ridge_daily"] = ridge_cache["ridge"]
 		ridge = ridge_cache["ridge"]
-		share_pred = (torch.sigmoid(out_h["value_daily_logit"][r_t].double()) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP).cpu().numpy()
-		growth_pred = (torch.sigmoid(out_h["growth_daily_logit"][r_t].double()) * 2 * GROWTH_CAP - GROWTH_CAP).cpu().numpy()
+		share_pred = (torch.sigmoid(on_cpu(out_h["value_daily_logit"])[r_t].double()) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP).numpy()
+		growth_pred = (torch.sigmoid(on_cpu(out_h["growth_daily_logit"])[r_t].double()) * 2 * GROWTH_CAP - GROWTH_CAP).numpy()
 		skill = {}
 		for name, real, pred, valid in (("share", share_real, share_pred, sv), ("growth", growth_real, growth_pred, gv)):
 			critic_r2 = r2_days(real, pred, valid)
