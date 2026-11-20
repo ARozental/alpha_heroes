@@ -390,3 +390,22 @@ def test_our_own_game_over_its_memory_cap_is_ended_its_records_used_and_its_run_
 	assert [i["kind"] for i in items] == ["failed", "campaign"]
 	assert "killed: over 3 GB of memory (3.4 GB)" in items[0]["message"] and items[0]["run_dir"] == str(run)
 	assert "over 3 GB (3.40 GB)" in (run / "memory_trip.txt").read_text()
+
+
+def test_with_the_narrow_row_an_nk2_games_kept_records_are_narrowed_where_it_played_and_their_inputs_unchanged(tmp_path, monkeypatch):
+	"""config.nk2_narrow (e5 for the user, 2026-11-20): the yielded game's records are narrow (records.narrow_record), each
+	one's inputs those of the record as it came, the records that stayed wide counted (wide_rows); off: as before."""
+	import dataclasses
+
+	from campaign_model.records import decode_inputs, is_narrow
+
+	runner, _ = nk2_runner(tmp_path, monkeypatch, history_game())
+	spec = runner.sample_nk2(random.Random(1), 0, 1)
+	plain = list(runner.nk2(spec))[0]
+	assert plain["wide_rows"] == 0 and not any(is_narrow(d) for d in plain["game"].decisions)
+	runner, _ = nk2_runner(tmp_path, monkeypatch, history_game())
+	runner.config = dataclasses.replace(runner.config, campaign=dataclasses.replace(runner.config.campaign, nk2_narrow=True))
+	item = list(runner.nk2(spec))[0]
+	assert item["wide_rows"] == 0 and all(is_narrow(d) for d in item["game"].decisions)
+	a, b = decode_inputs(plain["game"].decisions), decode_inputs(item["game"].decisions)
+	assert all(np.array_equal(a[k], b[k]) for k in a)

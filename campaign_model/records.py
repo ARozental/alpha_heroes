@@ -195,7 +195,7 @@ def decode_fields(decisions, names):
 	# was ~2.6 GB, and an update's games one after another took the PC's memory guard down (2026-10-30)
 	parts = {name: [] for name, *_ in fields}
 	for d in decisions:
-		row = padded(zlib.decompress(d.inputs))
+		row = wide_bytes(d)  # (a narrow record widened, nk2_narrow)
 		for name, _, _, _, start, nbytes in fields:
 			parts[name].append(row[start : start + nbytes])
 	return {name: np.frombuffer(b"".join(parts[name]), dtype=wire).astype(dtype).reshape((len(decisions),) + shape) for name, shape, wire, dtype, _, _ in fields}
@@ -212,11 +212,29 @@ def decode_wire(decisions, out=None):
 	assert out.shape == (len(decisions), IN_BYTES) and out.dtype == np.uint8 and out.flags.c_contiguous
 	inflate, address = _inflater(), out.ctypes.data
 	for i, d in enumerate(decisions):
+		if d.inputs[:2] == NARROW_TAG:  # (nk2_narrow: widened here; decode_wire_narrow keeps a chunk of them narrow for the card)
+			out[i] = np.frombuffer(wide_bytes(d), dtype=np.uint8)
+			continue
 		n = widen(out[i], inflate(d.inputs, out[i], address + i * IN_BYTES))
 		if n != IN_BYTES:
 			if n not in SHORT_RECORDS:
 				raise ValueError(f"a decision's inputs are {n} bytes, not {IN_BYTES}")
 			out[i, n:] = 0  # (padded: a record of an older schema)
+	return out
+
+
+def decode_wire_narrow(decisions, out=None):
+	"""(nk2_narrow) the decisions' narrow rows, [N, NARROW_BYTES] uint8, inflated straight into `out` (the trainer's
+	pinned buffer): every decision must be narrow (decode_wire for a chunk with a wide one). inputs_on_device converts it
+	by its width."""
+	out = np.empty((len(decisions), NARROW_BYTES), dtype=np.uint8) if out is None else out
+	assert out.shape == (len(decisions), NARROW_BYTES) and out.dtype == np.uint8 and out.flags.c_contiguous
+	inflate, address = _inflater(), out.ctypes.data
+	for i, d in enumerate(decisions):
+		if d.inputs[:2] != NARROW_TAG:
+			raise ValueError("decode_wire_narrow: a wide record")
+		if inflate(d.inputs[2:], out[i], address + i * NARROW_BYTES) != NARROW_BYTES:
+			raise ValueError("a narrow record of another length")
 	return out
 
 
@@ -324,6 +342,79 @@ def padded(row):
 	return row + bytes(IN_BYTES - len(row)) if len(row) in SHORT_RECORDS else row
 
 
+# The narrow row (config.nk2_narrow; e5 for the user, 2026-11-20): a record's int32 tensors stored in the fixed types of
+# narrow_types.NARROW_TYPES (value - base), ~33% of the wide row's bytes, the same values; NARROW_TAG + zlib of the
+# narrow bytes (a zlib stream starts 0x78: never the tag). A row with a value outside its tensor's type stays wide (the
+# fallback, counted by the caller). Every CPU reader widens a narrow row back (wide_row); the card's path converts a
+# chunk of narrow rows as they are (inputs_on_device by the buffer's width).
+NARROW_TAG = b"N1"
+
+
+def _narrow_layout():
+	from .narrow_types import NARROW_TYPES
+
+	layout = []
+	for name, shape, wire, dtype, nbytes in IN_LAYOUT:
+		narrow, base = NARROW_TYPES.get(name, (np.dtype(wire).name, 0))
+		items = nbytes // np.dtype(wire).itemsize
+		layout.append((name, shape, np.dtype(narrow), dtype, items * np.dtype(narrow).itemsize, int(base), np.dtype(wire)))
+	return tuple(layout)
+
+
+NARROW_LAYOUT = _narrow_layout()  # (name, shape, narrow dtype, model dtype, narrow bytes, base, wide wire dtype)
+NARROW_BYTES = sum(entry[4] for entry in NARROW_LAYOUT)
+
+
+def narrow_row(wide):
+	"""A wide row (uint8 [IN_BYTES]) as narrow bytes, or None when a value does not fit its tensor's narrow type."""
+	parts, offset = [], 0
+	for name, shape, narrow, dtype, nbytes, base, wire in NARROW_LAYOUT:
+		size = nbytes // narrow.itemsize * wire.itemsize
+		values = np.frombuffer(wide[offset : offset + size].tobytes(), dtype=wire)
+		offset += size
+		if narrow == wire:
+			parts.append(values.tobytes())
+			continue
+		shifted = values.astype(np.int64) - base
+		if shifted.size and (int(shifted.min()) < 0 or int(shifted.max()) > np.iinfo(narrow).max):
+			return None
+		parts.append(shifted.astype(narrow).tobytes())
+	return b"".join(parts)
+
+
+def wide_row(narrow):
+	"""Narrow bytes (narrow_row's) as the wide row's bytes, exactly."""
+	parts, offset = [], 0
+	for name, shape, nd, dtype, nbytes, base, wire in NARROW_LAYOUT:
+		values = np.frombuffer(narrow[offset : offset + nbytes], dtype=nd)
+		offset += nbytes
+		parts.append(values.tobytes() if nd == wire else (values.astype(np.int64) + base).astype(wire).tobytes())
+	return b"".join(parts)
+
+
+def narrow_record(compressed):
+	"""(a decision's inputs as kept, whether narrowed): NARROW_TAG + zlib of its narrow row, or the record as it was when a
+	value does not fit (or it is narrow already)."""
+	if compressed[:2] == NARROW_TAG:
+		return compressed, True
+	raw = padded(zlib.decompress(compressed))
+	narrow = narrow_row(np.frombuffer(raw, dtype=np.uint8))
+	if narrow is None:
+		return compressed, False
+	return NARROW_TAG + zlib.compress(narrow, 1), True
+
+
+def is_narrow(d):
+	return d.inputs[:2] == NARROW_TAG
+
+
+def wide_bytes(d):
+	"""A decision's inputs as the wide row's bytes (a narrow record widened; an older schema's padded)."""
+	if d.inputs[:2] == NARROW_TAG:
+		return wide_row(zlib.decompress(d.inputs[2:]))
+	return padded(zlib.decompress(d.inputs))
+
+
 def decode_inputs(decisions):
 	"""{input name: array [N, ...]} of the decisions' inputs, in the model's dtypes."""
 	data = decode_wire(decisions)
@@ -345,35 +436,72 @@ def heroes_in(decoded):
 	def column(name):
 		if isinstance(decoded, dict):
 			return decoded[name]
-		offset, (_, shape, wire_dtype, _, nbytes) = _WIRE_AT[name]
 		wire = np.asarray(decoded)  # (a tensor: train.wire_for's pinned one)
+		if wire.shape[1] == NARROW_BYTES and NARROW_BYTES != IN_BYTES:  # (nk2_narrow: a chunk of narrow rows)
+			offset, (_, shape, narrow, _, nbytes, base, _) = _NARROW_AT[name]
+			return (np.ascontiguousarray(wire[:, offset : offset + nbytes]).view(narrow).astype(np.int64) + base).reshape((len(wire),) + shape)
+		offset, (_, shape, wire_dtype, _, nbytes) = _WIRE_AT[name]
 		return np.ascontiguousarray(wire[:, offset : offset + nbytes]).view(wire_dtype).reshape((len(wire),) + shape)
 
 	return np.count_nonzero(column("h_present")[:, : c.OWN_HEROES].astype(bool) | (column("w_extra") > 0), axis=1)
 
 
 _WIRE_AT = {entry[0]: (offset, entry) for entry, offset in zip(IN_LAYOUT, itertools.accumulate((entry[-1] for entry in IN_LAYOUT), initial=0))}
+_NARROW_AT = {entry[0]: (offset, entry) for entry, offset in zip(NARROW_LAYOUT, itertools.accumulate((entry[4] for entry in NARROW_LAYOUT), initial=0))}
 
 
 def inputs_on_device(wire):
 	"""{input name: tensor [N, ...]} in the model's dtypes from decode_wire's bytes as a tensor [N, IN_BYTES] on the
-	device (battle_model/inference.py's decode_on_device, for training)."""
+	device (battle_model/inference.py's decode_on_device, for training); or decode_wire_narrow's [N, NARROW_BYTES]
+	(nk2_narrow), widened here to the same tensors."""
+	if wire.shape[1] == NARROW_BYTES and NARROW_BYTES != IN_BYTES:
+		return {name: _narrow_column(wire, offset, entry) for name, (offset, entry) in _NARROW_AT.items()}
 	return {name: _column(wire, offset, entry) for name, (offset, entry) in _WIRE_AT.items()}
 
 
 def input_on_device(wire, name):
 	"""One of inputs_on_device's inputs alone (the update's g_players beside a graph that converts the rest itself)."""
+	if wire.shape[1] == NARROW_BYTES and NARROW_BYTES != IN_BYTES:
+		offset, entry = _NARROW_AT[name]
+		return _narrow_column(wire, offset, entry)
 	offset, entry = _WIRE_AT[name]
 	return _column(wire, offset, entry)
 
 
-def _column(wire, offset, entry):
+def _narrow_column(wire, offset, entry):
+	"""A narrow row chunk's tensor in the model's dtype: its narrow type read (uint16 through int16 and a mask: every
+	device's kernels), the base added back."""
+	import torch
+
+	_, shape, narrow, dtype, nbytes, base, wide = entry
+	raw = wire[:, offset : offset + nbytes].clone(memory_format=torch.contiguous_format)
+	if narrow == wide:
+		return _column(wire, offset, (None, shape, wide, dtype, nbytes))
+	if narrow == np.dtype(np.uint8):
+		values = raw.to(torch.int32)
+	elif narrow == np.dtype(np.uint16):
+		values = raw.view(torch.int16).to(torch.int32) & 0xFFFF
+	else:
+		values = raw.view(torch.int32)
+	values = values + base if base else values
+	return values.to(_torch_dtypes()[np.dtype(dtype)]).reshape((wire.shape[0],) + tuple(shape))
+
+
+def _torch_dtypes():
+	"""{numpy dtype: torch dtype} of the wire's and the model's types."""
 	import torch
 
 	global _TORCH_DTYPES
 	if _TORCH_DTYPES is None:
 		_TORCH_DTYPES = {np.dtype(t): getattr(torch, name) for t, name in ((np.uint8, "uint8"), (np.int32, "int32"), (np.float32, "float32"), (np.bool_, "bool"), (np.int64, "int64"))}
+	return _TORCH_DTYPES
+
+
+def _column(wire, offset, entry):
+	import torch
+
+	dtypes = _torch_dtypes()
 	_, shape, wire_dtype, dtype, nbytes = entry
 	# (a copy always: one row's slice counts as contiguous and kept its odd stride, which the view refused)
-	column = wire[:, offset : offset + nbytes].clone(memory_format=torch.contiguous_format).view(_TORCH_DTYPES[np.dtype(wire_dtype)])
-	return column.to(_TORCH_DTYPES[np.dtype(dtype)]).reshape((wire.shape[0],) + tuple(shape))
+	column = wire[:, offset : offset + nbytes].clone(memory_format=torch.contiguous_format).view(dtypes[np.dtype(wire_dtype)])
+	return column.to(dtypes[np.dtype(dtype)]).reshape((wire.shape[0],) + tuple(shape))

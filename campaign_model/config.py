@@ -391,6 +391,10 @@ class CampaignConfig:
 	critic_graphs: bool = False
 	# The critic's AdamW fused (one kernel a step; the probe: 1.23 ms against 26.9 ms); the same update to float rounding
 	critic_fused_adam: bool = False
+	# The narrow row (e5 for the user, 2026-11-20): each kept NK2 record's int32 tensors stored in fixed narrow types
+	# (records.narrow_record, narrow_types.py: ~33% of the bytes, the same values), where the game played; the trainer's
+	# chunks of narrow records copied and converted narrow. A record that does not fit stays wide (counted on the line)
+	nk2_narrow: bool = False
 	belly_start: float = 3.0
 	# The policy's credit at the same B (e5, 2026-11-20 07:04): Poisson day weights over our rows' daily gains less the
 	# critic's daily baselines, the end share on the week of V_end, one standardization (train.belly_credit); in place of

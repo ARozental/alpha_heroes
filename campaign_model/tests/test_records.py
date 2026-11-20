@@ -222,3 +222,40 @@ def test_the_teachers_draw_settings_come_from_the_config_and_the_games_seed():
 	assert on == {"ALPHA_MAP_TEACHER_KEEP": "2", "ALPHA_MAP_TEACHER_SEED": str(5 * 7919 + 23), "ALPHA_MAP_TEACHER_SHADOW": "0", "ALPHA_MAP_TEACHER_LIGHT": "0"}
 	assert dict(teacher_keep_settings(CampaignConfig(nk2_teacher_keep=2, nk2_teacher_light=True), 5))["ALPHA_MAP_TEACHER_LIGHT"] == "1"
 	assert dict(teacher_keep_settings(CampaignConfig(nk2_teacher_keep=2, nk2_teacher_shadow=True), 5))["ALPHA_MAP_TEACHER_SHADOW"] == "1"
+
+
+def test_a_narrow_record_widens_back_exactly_and_every_reader_gives_the_wide_rows_inputs():
+	"""config.nk2_narrow (e5 for the user, 2026-11-20): narrow_record then wide_bytes gives the wide row's bytes exactly;
+	decode_inputs, heroes_in and inputs_on_device (its chunk kept narrow, decode_wire_narrow) give the wide rows' inputs;
+	a value outside its tensor's narrow type keeps the record wide; a mixed chunk reads through decode_wire."""
+	import dataclasses
+
+	import torch
+
+	from campaign_model.records import NARROW_BYTES, Decision, decode_wire_narrow, heroes_in, inputs_on_device, is_narrow, narrow_record, padded, wide_bytes
+	from campaign_model.records import decode_wire as wire_rows
+
+	x = random_inputs(6, seed=7)
+	for name in x:  # (values the narrow types hold: small, non-negative, -1 where a tensor's none is -1)
+		if np.asarray(x[name]).dtype.kind in "iu":
+			x[name] = np.clip(np.asarray(x[name]), -1, 3)
+	rows = [Decision("RED", 1, 0, b, 7, 1, 5, -1, -0.5, (0.25,) * c.N_VALUE_OFFSETS, 1, zlib.compress(wire(x, b), 1)) for b in range(6)]
+	narrow = []
+	for d in rows:
+		blob, ok = narrow_record(d.inputs)
+		assert ok and blob[:2] == b"N1"
+		n = dataclasses.replace(d, inputs=blob)
+		assert wide_bytes(n) == padded(zlib.decompress(d.inputs)) and is_narrow(n)
+		narrow.append(n)
+	a, b = decode_inputs(rows), decode_inputs(narrow)
+	assert all(np.array_equal(a[k], b[k]) and a[k].dtype == b[k].dtype for k in a)
+	ww, nw = wire_rows(rows), decode_wire_narrow(narrow)
+	assert nw.shape[1] == NARROW_BYTES and np.array_equal(heroes_in(ww), heroes_in(nw))
+	t1, t2 = inputs_on_device(torch.from_numpy(ww)), inputs_on_device(torch.from_numpy(nw))
+	assert all(torch.equal(t1[k], t2[k]) and t1[k].dtype == t2[k].dtype for k in t1)
+	assert np.array_equal(wire_rows(narrow[:3] + rows[3:]), ww)  # (a mixed chunk: the narrow ones widened in decode_wire)
+	big = dict(x)
+	big["g_day"] = np.full_like(np.asarray(x["g_day"]), 100000)  # (outside g_day's narrow type)
+	wide = Decision("RED", 1, 0, 0, 7, 1, 5, -1, -0.5, (0.25,) * c.N_VALUE_OFFSETS, 1, zlib.compress(wire(big, 0), 1))
+	blob, ok = narrow_record(wide.inputs)
+	assert not ok and blob is wide.inputs

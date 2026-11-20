@@ -24,6 +24,7 @@ will train on, so no game is played to be dropped and none of this work shares t
 
 Items are plain dicts of numpy arrays and numbers (pickled by value between the processes; a battle's is a few MB).
 """
+import dataclasses
 import json
 import math
 import multiprocessing
@@ -805,7 +806,15 @@ class Runner:
 		if problem is not None:
 			yield {"kind": "failed", "what": "nk2", "message": f"game {key}: the history check: {problem}", "check": True}
 			return
-		yield {"kind": "nk2", "key": key, "game": game, "seconds": time.time() - begun, "host": socket.gethostname()}  # (where it played: the stream's games by machine)
+		wide = 0
+		if getattr(config, "nk2_narrow", False):  # (the narrow row, records.narrow_record: once a kept record, here where the game played)
+			from campaign_model.records import narrow_record
+
+			for i, d in enumerate(game.decisions):
+				blob, ok = narrow_record(d.inputs)
+				game.decisions[i] = d if blob is d.inputs else dataclasses.replace(d, inputs=blob)
+				wide += 0 if ok else 1
+		yield {"kind": "nk2", "key": key, "game": game, "seconds": time.time() - begun, "host": socket.gethostname(), "wide_rows": wide}  # (where it played: the stream's games by machine)
 
 	def battle(self, spec, keep_record=False):
 		"""Plays one generated battle here; yields its items (one a recorded side)."""

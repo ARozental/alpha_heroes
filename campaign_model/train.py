@@ -47,7 +47,7 @@ from .labels import COLORS, GROWTH_CAP, PHI_FLOOR, SHARE_CHANGE_CAP, LabelConfig
 from .model import build_model
 from .play import make_map, play
 from .graphs import Graphs, StepGraph
-from .records import IN_BYTES, NO_EFFECT, decode_inputs, decode_wire, heroes_in, input_on_device, inputs_on_device
+from .records import IN_BYTES, NARROW_BYTES, NO_EFFECT, decode_inputs, decode_wire, decode_wire_narrow, heroes_in, input_on_device, inputs_on_device, is_narrow
 from .schema import HEADS
 
 RUNS = battle_play.ROOT / "runtime" / "campaign"
@@ -317,7 +317,12 @@ def converts_on_device(device):
 
 def wire_for(decisions, device):
 	"""decode_wire into memory the copy to `device` reads directly: pinned on CUDA (no staging copy; the caching host
-	allocator's buffers, resident and reused, which let the decoding threads scale: records.decode_wire)."""
+	allocator's buffers, resident and reused, which let the decoding threads scale: records.decode_wire). A chunk of narrow
+	records only (config.nk2_narrow) stays narrow, [N, NARROW_BYTES] (inputs_on_device converts it by its width)."""
+	if decisions and all(is_narrow(d) for d in decisions):
+		out = torch.empty((len(decisions), NARROW_BYTES), dtype=torch.uint8, pin_memory=device.type == "cuda")
+		decode_wire_narrow(decisions, out=out.numpy())
+		return out
 	out = torch.empty((len(decisions), IN_BYTES), dtype=torch.uint8, pin_memory=device.type == "cuda")
 	decode_wire(decisions, out=out.numpy())
 	return out
@@ -1427,8 +1432,9 @@ def read_graphs(cm, config, device, decode_pool):
 
 
 def _wire_inputs(d):
-	"""Graphs.eval's prepare for the critic's reads: the bytes as sent, cut and converted on the card."""
-	return inputs_on_device(d["wire"])
+	"""Graphs.eval's prepare for the critic's reads: the bytes as sent, cut and converted on the card (a chunk's "wire"
+	or, narrow records only, its "narrow": a graph of its own, its static buffer the narrow width)."""
+	return inputs_on_device(d["wire"] if "wire" in d else d["narrow"])
 
 
 def chunk_windows(wire):
@@ -1481,7 +1487,7 @@ def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256, fu
 				if len(rows) == chunk:
 					budget = windows_for(len(rows), chunk_windows(wire), config)
 					counts["budget" if budget is not None else "every_slot"] += 1
-					out = graphs.eval({"wire": wire}, budget, prepare=_wire_inputs)
+					out = graphs.eval({"narrow" if wire.shape[1] == NARROW_BYTES and NARROW_BYTES != IN_BYTES else "wire": wire}, budget, prepare=_wire_inputs)
 					h, p, players_ = out["hidden"], out["phi"], out["players"]
 				else:
 					counts["eager"] += 1

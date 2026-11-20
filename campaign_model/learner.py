@@ -1450,6 +1450,10 @@ class CampaignLearner:
 				rate = r["nk2_games_per_minute"] * total / max(1, r["nk2_games_in"] + r["nk2_held_out"] + r["nk2_dropped"])
 				print("campaign nk2 stream by machine: " + "  ".join(f"{host} {n} games ({rate * n / total:.1f} a minute)" for host, n in sorted(hosts.items())), flush=True)
 			print(f"campaign nk2 stream: {r['nk2_games_in']} games in ({r['nk2_games_per_minute']:.1f} a minute), {r['nk2_dropped']} dropped by the history check, {r['nk2_over_memory']} ended over their memory cap, {r['nk2_held_out']} to the held-out ({'fixed' if r['nk2_heldout_ready'] else str(r['nk2_heldout_games_pending']) + ' of ' + str(self.config.nk2_heldout_games)}); the buffer {r['nk2_buffer_before']} -> {r['nk2_buffer_after']} games (groups over the mean a game); rows taken {r['nk2_rows_taken']} of {r['nk2_rows_wanted']} wanted", flush=True)
+			if getattr(self.config, "nk2_narrow", False):  # (the narrow row's fallbacks: 0 expected, a climbing count is a bound wrong)
+				print(f"campaign nk2 stream: {getattr(self, 'nk2_wide_rows', 0)} records stayed wide (a value outside the narrow row's types)", flush=True)
+				self.writer.add_scalar("nk2_stream/wide_rows", float(getattr(self, "nk2_wide_rows", 0)), self.version)
+				self.nk2_wide_rows = 0
 			for reason in getattr(self.nk2_stream, "reasons_read", None) or []:  # (each game the history check refused since the last line, why)
 				print(f"campaign nk2 stream: dropped by the history check: {reason}", flush=True)
 			for key, value in r.items():
@@ -1856,6 +1860,7 @@ class CampaignLearner:
 		if hosts is None:
 			hosts = self.nk2_hosts = Counter()
 		hosts[str(item.get("host", "?"))] += 1  # (the games by machine since the last report: the stream's line)
+		self.nk2_wide_rows = getattr(self, "nk2_wide_rows", 0) + int(item.get("wide_rows", 0) or 0)  # (config.nk2_narrow: the records that stayed wide since the last line)
 		keep = int(getattr(self.config, "nk2_keep_games", 0))
 		folder = self.out / "nk2_kept" if keep else None
 		if keep and groups and getattr(self, "nk2_kept_count", None) is None:  # (the files already there: a restart goes on from them)

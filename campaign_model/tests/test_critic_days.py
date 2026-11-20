@@ -386,3 +386,29 @@ def test_the_critics_graphed_reads_give_the_eager_reads_states(monkeypatch):
 		assert torch.allclose(a, b, atol=1e-5)
 	assert torch.equal(eager[5], graphed[5])
 	assert critic.body.fixed_windows is False and critic.body.window_budget is None
+
+
+def test_the_critic_reads_a_narrowed_pool_as_the_wide_one(monkeypatch):
+	"""config.nk2_narrow: pool_states on a pool whose records are narrow (its chunks copied and converted narrow: wire_for,
+	inputs_on_device by the width) gives the wide pool's states and Phi exactly."""
+	from campaign_model import train
+	from campaign_model.critic_store import assemble, game_groups
+	from campaign_model.records import narrow_record
+	from campaign_model.tests.test_critic_store import CHANGE, small_game
+	from campaign_model.tests.test_model import encoded
+
+	x = rich_inputs(8, seed=5)
+	for name in x:
+		if np.asarray(x[name]).dtype.kind in "iu":
+			x[name] = np.clip(np.asarray(x[name]), -1, 3)
+	game = small_game(days=6, inputs=[encoded(x, b) for b in range(8)])
+	cfg = CampaignConfig(**SMALL, critic_net=True, critic_wire_decode=True)
+	torch.manual_seed(2)
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg))).eval()
+	pool = assemble(game_groups(game, "g", dataclasses.replace(CHANGE, critic_days=DAYS), rng=np.random.default_rng(1)), rng=np.random.default_rng(0))
+	narrow = dict(pool, decisions=[dataclasses.replace(d, inputs=narrow_record(d.inputs)[0]) for d in pool["decisions"]])
+	assert all(d.inputs[:2] == b"N1" for d in narrow["decisions"])
+	monkeypatch.setattr(train, "converts_on_device", lambda device: True)
+	wide = train.pool_states(critic, pool, torch.device("cpu"), cfg)
+	thin = train.pool_states(critic, narrow, torch.device("cpu"), cfg)
+	assert torch.equal(wide[1], thin[1]) and torch.equal(wide[2], thin[2])
