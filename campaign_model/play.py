@@ -114,6 +114,7 @@ def make_map(seed, players=2, size=36, levels=2, water="random", attempts=5):
 		out.parent.mkdir(parents=True, exist_ok=True)
 		env = {**os.environ, "VCMI_USER_DIR": str(battle_play._map_builder_dir())}
 		command = [str(ROOT / "build" / "bin" / "alpha_make_random_map"), str(out), str(this_seed), str(size), str(players), str(levels), water]
+		command = ["nice", "-n", "10"] + command  # (the games' own nice: e5 2026-11-20, the generator showed at nice 0 beside them; the same map)
 		result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
 		if result.returncode != 0 or not out.exists():
 			raise RuntimeError(f"generating the map failed:\n{result.stdout[-1500:]}\n{result.stderr[-1500:]}")
