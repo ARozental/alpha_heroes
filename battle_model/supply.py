@@ -474,6 +474,10 @@ class Shared:
 		self.eval_waiting = ctx.Value("i", 0, lock=False)
 		self.ceilings = dict(ceilings)  # kind -> games of it at once on this machine
 		self.local = {kind: ctx.Value("i", 0, lock=False) for kind in ceilings}  # playing here now
+		# (campaign.nk2_client_cpus) which of the list's CPUs a local NK2 game holds now: claimed when a game is placed here,
+		# freed at its release. A worker's own number cannot choose it: with nk2_remote any of the 30 workers may play here,
+		# so two local games would share a CPU (b1, 2026-11-20)
+		self.cpus_held = ctx.Array("b", [0] * 256, lock=False)
 		self.remote = {kind: ctx.Value("i", 0, lock=False) for kind in ceilings}  # playing on remote slots now
 		self.permits = ctx.Value("i", 0, lock=False)  # campaign games the trainer lets start (Supply.allow)
 		self.started = ctx.Value("i", 0, lock=False)  # campaign games started (in flight = this - what the trainer got)
@@ -511,6 +515,7 @@ class Games(IterableDataset):
 			playing = shared.local[kind].value + shared.remote[kind].value
 			if shared.local[kind].value < shared.ceilings[kind] and (shared.eval_waiting.value == 0 or playing == 0) and memory_allows(shared, playing):
 				shared.local[kind].value += 1
+				self.cpu_slot = self._claim_cpu() if kind == "nk2" else None
 				return "here", None
 		# A remote slot's game takes little memory here (its worker exists already and holds only what it played, 20-130
 		# MB), so it waits only for LAST_GAME_GB, not the floor with the trainer's peak kept free: under that the Mac's 4
@@ -526,9 +531,24 @@ class Games(IterableDataset):
 				return "remote", conn
 		return None
 
+	def _claim_cpu(self):
+		"""The first free position of campaign.nk2_client_cpus' list (held in shared.cpus_held), or None (no list, or every
+		CPU held: the game then runs unpinned). Called under shared.lock."""
+		from campaign_model.play import cpu_list
+
+		n = min(len(cpu_list(getattr(self.config.campaign, "nk2_client_cpus", "") or "")), len(self.shared.cpus_held))
+		for i in range(n):
+			if not self.shared.cpus_held[i]:
+				self.shared.cpus_held[i] = 1
+				return i
+		return None
+
 	def release(self, where, conn):
 		with self.shared.lock:
 			(self.shared.local if where == "here" else self.shared.remote)[self.kind].value -= 1
+			if where == "here" and getattr(self, "cpu_slot", None) is not None:
+				self.shared.cpus_held[self.cpu_slot] = 0
+				self.cpu_slot = None
 		if conn is not None:
 			conn.close()
 
@@ -618,6 +638,7 @@ class Games(IterableDataset):
 				n += 1
 				spec = runner.sample_battle(rng, index, n) if self.kind == "battle" else runner.sample_nk2(rng, index, n) if self.kind == "nk2" else runner.sample_campaign(rng, index, n)
 				slot = self.take_server() if where == "here" else None
+				runner.cpu_slot = getattr(self, "cpu_slot", None) if where == "here" else None  # (the CPU this game claimed: nk2's client pinned to it)
 				if slot is not None:  # (both models' processes are the same: a game's battles go where its decisions do)
 					runner.battle_socket = self.battle_sockets[slot % len(self.battle_sockets)]
 					if self.campaign_sockets:
@@ -765,9 +786,10 @@ class Runner:
 		config = self.config.campaign
 		key, players, seed, days = spec["key"], spec["players"], spec["seed"], spec["days"]
 		begun = time.time()
-		map_name = make_map(seed, players, spec["size"], config.levels, config.water)[0]
+		pinned = client_cpu_settings(config, self.cpu_slot) if getattr(self, "cpu_slot", None) is not None else ()  # (config.nk2_client_cpus: the CPU this game claimed when placed here)
+		map_name = make_map(seed, players, spec["size"], config.levels, config.water, **({"cpus": pinned[0][1]} if pinned else {}))[0]  # (its generator on the same CPU)
 		settings = window_settings(config) + nk2_settings(config, seed) + teacher_keep_settings(config, seed)  # (the last: the client's draw, config.nk2_teacher_keep)
-		settings += client_cpu_settings(config, int(self.name[1:]) if self.name[1:].isdigit() else 0)  # (config.nk2_client_cpus: this slot's client on its CPU)
+		settings += pinned
 		cap, over = float(getattr(config, "nk2_game_gb", 2.0)), None
 		try:
 			self.game = GameRun(battle_play.SOCKET_DIR / "teacher-none.sock", map_name, days, seed, max_seconds=config.game_seconds * time_scale(spec["size"]), battle_ai="BattleAI", game_key=key, settings=settings, niceness=config.niceness, teacher=True)

@@ -1179,7 +1179,8 @@ def train(config, resume=False):
 		from campaign_model.play import cpu_list
 
 		os.sched_setaffinity(0, cpu_list(learner_cpus))
-		print(f"cpus: the trainer kept on {sorted(os.sched_getaffinity(0))}", flush=True)
+		torch.set_num_threads(max(1, len(os.sched_getaffinity(0))))  # (torch's CPU pool was sized at import for every CPU: 24 threads on 2 would thrash)
+		print(f"cpus: the trainer kept on {sorted(os.sched_getaffinity(0))}, torch's CPU threads {torch.get_num_threads()}", flush=True)
 	if device.type == "cuda" and config.cuda_memory_fraction > 0:
 		torch.cuda.set_per_process_memory_fraction(config.cuda_memory_fraction, device.index if device.index is not None else torch.cuda.current_device())  # (an index: "cuda" alone is refused)
 		print(f"cuda: this process holds {config.cuda_memory_fraction:.0%} of the GPU's {torch.cuda.get_device_properties(device).total_memory / 2**30:.1f} GB at most", flush=True)

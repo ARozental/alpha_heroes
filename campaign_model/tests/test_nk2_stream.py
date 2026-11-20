@@ -108,6 +108,8 @@ def nk2_runner(tmp_path, monkeypatch, game, status="stopped at day 56"):
 	"""A supply.Runner whose GameRun is a stand-in that ends at once with `game` (and records how it was made)."""
 	from types import SimpleNamespace
 
+	from pathlib import Path
+
 	from battle_model import supply
 	from battle_model.train import TrainConfig
 	from campaign_model import play as campaign_play
@@ -128,7 +130,7 @@ def nk2_runner(tmp_path, monkeypatch, game, status="stopped at day 56"):
 			pass
 
 	monkeypatch.setattr(campaign_play, "GameRun", FakeRun)
-	monkeypatch.setattr(campaign_play, "make_map", lambda seed, players, size, levels, water: ("Maps/alpha_random/nk2-test", None))
+	monkeypatch.setattr(campaign_play, "make_map", lambda seed, players, size, levels, water, cpus="": made.__setitem__("map_cpus", cpus) or ("Maps/alpha_random/nk2-test", None))
 	return supply.Runner(TrainConfig(), tmp_path, None, None, None, "w0"), made
 
 
@@ -171,6 +173,8 @@ def test_an_nk2_game_failing_the_history_check_or_unfinished_is_a_counted_failur
 def test_the_supply_routes_nk2_games_and_their_failures_to_the_learner():
 	from collections import Counter
 	from types import SimpleNamespace
+
+	from pathlib import Path
 
 	from battle_model import supply
 
@@ -297,6 +301,8 @@ def test_an_nk2_game_over_its_memory_cap_is_ended_and_counted_with_its_run_kept(
 	"""(joint10, 2026-11-19 14:52: a few NK2 games grew ~4-5 GB each in 90 s and the memory guard stopped the run)"""
 	from types import SimpleNamespace
 
+	from pathlib import Path
+
 	from battle_model import supply
 	from battle_model.train import TrainConfig
 	from campaign_model import play as campaign_play
@@ -318,7 +324,7 @@ def test_an_nk2_game_over_its_memory_cap_is_ended_and_counted_with_its_run_kept(
 			ended.append(True)
 
 	monkeypatch.setattr(campaign_play, "GameRun", Runaway)
-	monkeypatch.setattr(campaign_play, "make_map", lambda seed, players, size, levels, water: ("Maps/alpha_random/nk2-test", None))
+	monkeypatch.setattr(campaign_play, "make_map", lambda seed, players, size, levels, water, cpus="": ("Maps/alpha_random/nk2-test", None))
 	monkeypatch.setattr(supply, "NK2_MEMORY_EVERY", 0.0)
 	monkeypatch.setattr(supply, "tree_rss_gb", lambda pid: 5.0 if pid == 4242 else None)
 	from battle_model import play as battle_play
@@ -354,6 +360,8 @@ def test_our_own_game_over_its_memory_cap_is_ended_its_records_used_and_its_run_
 	clients 0.23 GB on average): over it the game is ended, a failed item says so (its run directory kept, memory_trip.txt
 	in it) and its records up to then still come as the game, as any failed game's."""
 	from types import SimpleNamespace
+
+	from pathlib import Path
 
 	from battle_model import supply
 	from battle_model.train import TrainConfig
@@ -412,8 +420,9 @@ def test_with_the_narrow_row_an_nk2_games_kept_records_are_narrowed_where_it_pla
 
 
 def test_a_slots_nk2_client_is_kept_on_its_cpu_when_the_list_is_set(tmp_path, monkeypatch):
-	"""config.nk2_client_cpus (e5 for the user, 2026-11-20): slot w<i>'s game environment says ALPHA_CLIENT_CPUS = the list's
-	i-th CPU (round); empty: no such setting (free, as before)."""
+	"""config.nk2_client_cpus (e5 for the user, 2026-11-20): the game's environment says ALPHA_CLIENT_CPUS = the CPU it
+	claimed when placed here (runner.cpu_slot, a position in the list; never the worker's number: with nk2_remote any
+	worker plays here, b1's fix); no claim or an empty list: no such setting (free, as before)."""
 	import dataclasses
 
 	from campaign_model.play import cpu_list
@@ -425,6 +434,42 @@ def test_a_slots_nk2_client_is_kept_on_its_cpu_when_the_list_is_set(tmp_path, mo
 	assert "ALPHA_CLIENT_CPUS" not in dict(made["settings"])
 	runner, made = nk2_runner(tmp_path, monkeypatch, history_game())
 	runner.config = dataclasses.replace(runner.config, campaign=dataclasses.replace(runner.config.campaign, nk2_client_cpus="2-23"))
-	runner.name = "w21"
+	runner.name = "w3"
+	runner.cpu_slot = 21
 	list(runner.nk2(spec))
 	assert dict(made["settings"])["ALPHA_CLIENT_CPUS"] == "23"
+	assert made["map_cpus"] == "23"  # (the map's generator on the game's CPU too)
+	runner.cpu_slot = None
+	list(runner.nk2(spec))
+	assert "ALPHA_CLIENT_CPUS" not in dict(made["settings"])
+
+
+def test_local_nk2_games_claim_distinct_cpus_and_free_them(monkeypatch):
+	"""Games.place claims the first free CPU of campaign.nk2_client_cpus for a game here (shared across the workers),
+	release frees it: 30 workers (20 here, 10 remote) never put two local games on one CPU (b1, 2026-11-20)."""
+	import multiprocessing
+	import types
+
+	from pathlib import Path
+
+	from battle_model import supply
+
+	monkeypatch.setattr(supply, "memory_allows", lambda shared, playing: True)
+	shared = supply.Shared(multiprocessing.get_context("spawn"), {"nk2": 20})
+	config = types.SimpleNamespace(campaign=types.SimpleNamespace(nk2_client_cpus="2-23", nk2_remote=0))
+	workers = []
+	for _ in range(30):
+		g = supply.Games.__new__(supply.Games)
+		g.shared, g.kind, g.config, g.run_dir, g.listener = shared, "nk2", config, Path("/nonexistent"), None
+		workers.append(g)
+	rng, here = random.Random(0), set()
+	for _ in range(5000):
+		g = rng.choice(workers)
+		if id(g) in here:
+			g.release("here", None)
+			here.discard(id(g))
+		elif g.place() is not None:
+			here.add(id(g))
+		slots = [w.cpu_slot for w in workers if id(w) in here]
+		assert None not in slots and len(slots) == len(set(slots)) and len(slots) <= 20
+		assert sum(shared.cpus_held[:22]) == len(slots)

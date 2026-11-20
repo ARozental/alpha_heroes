@@ -11,6 +11,7 @@ import json
 import os
 import random
 import socket
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
@@ -124,9 +125,10 @@ def time_scale(size):
 	return side * side
 
 
-def make_map(seed, players=2, size=36, levels=2, water="random", attempts=5):
+def make_map(seed, players=2, size=36, levels=2, water="random", attempts=5, cpus=""):
 	"""Write a random map into the VCMI user data folder; returns (map name, template). A map where a player has no
-	starting town is generated again from the next seed (seed + 1000003 x attempt)."""
+	starting town is generated again from the next seed (seed + 1000003 x attempt). cpus (a CPU list, Linux): the
+	generator kept on them (taskset), the game's own claimed CPU when its clients are pinned (the same map)."""
 	for attempt in range(attempts):
 		this_seed = seed + 1_000_003 * attempt
 		name = f"{MAP_DIR}/s{size}-p{players}-l{levels}-{water}-{this_seed}"
@@ -135,6 +137,8 @@ def make_map(seed, players=2, size=36, levels=2, water="random", attempts=5):
 		env = {**os.environ, "VCMI_USER_DIR": str(battle_play._map_builder_dir())}
 		command = [str(ROOT / "build" / "bin" / "alpha_make_random_map"), str(out), str(this_seed), str(size), str(players), str(levels), water]
 		command = ["nice", "-n", "10"] + command  # (the games' own nice: e5 2026-11-20, the generator showed at nice 0 beside them; the same map)
+		if cpus and shutil.which("taskset"):  # (else it inherits the loader worker's CPUs: the trainer's, under campaign.learner_cpus)
+			command = ["taskset", "-c", str(cpus)] + command
 		result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
 		if result.returncode != 0 or not out.exists():
 			raise RuntimeError(f"generating the map failed:\n{result.stdout[-1500:]}\n{result.stderr[-1500:]}")
