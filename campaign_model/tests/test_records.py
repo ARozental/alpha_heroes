@@ -259,3 +259,8 @@ def test_a_narrow_record_widens_back_exactly_and_every_reader_gives_the_wide_row
 	wide = Decision("RED", 1, 0, 0, 7, 1, 5, -1, -0.5, (0.25,) * c.N_VALUE_OFFSETS, 1, zlib.compress(wire(big, 0), 1))
 	blob, ok = narrow_record(wide.inputs)
 	assert not ok and blob is wide.inputs
+	from campaign_model.records import narrow_misses  # (e5 2026-11-20: which tensors keep a record wide, named)
+
+	found = narrow_misses(wide.inputs)
+	assert list(found) == ["g_day"] and found["g_day"][1] == 100000 and found["g_day"][3] < 100000
+	assert narrow_misses(rows[0].inputs) == {} and narrow_misses(narrow[0].inputs) == {}

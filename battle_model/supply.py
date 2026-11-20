@@ -832,15 +832,18 @@ class Runner:
 		if problem is not None:
 			yield {"kind": "failed", "what": "nk2", "message": f"game {key}: the history check: {problem}", "check": True}
 			return
-		wide = 0
+		wide, why = 0, {}
 		if getattr(config, "nk2_narrow", False):  # (the narrow row, records.narrow_record: once a kept record, here where the game played)
-			from campaign_model.records import narrow_record
+			from campaign_model.records import narrow_misses, narrow_record
 
 			for i, d in enumerate(game.decisions):
 				blob, ok = narrow_record(d.inputs)
 				game.decisions[i] = d if blob is d.inputs else dataclasses.replace(d, inputs=blob)
 				wide += 0 if ok else 1
-		yield {"kind": "nk2", "key": key, "game": game, "seconds": time.time() - begun, "host": socket.gethostname(), "wide_rows": wide}  # (where it played: the stream's games by machine)
+				for name, (vmin, vmax, low, high) in ({} if ok else narrow_misses(d.inputs)).items():  # (which tensors kept it wide: e5 2026-11-20)
+					e = why.setdefault(name, [0, vmin, vmax, low, high])
+					e[0], e[1], e[2] = e[0] + 1, min(e[1], vmin), max(e[2], vmax)
+		yield {"kind": "nk2", "key": key, "game": game, "seconds": time.time() - begun, "host": socket.gethostname(), "wide_rows": wide, "wide_tensors": why}  # (where it played: the stream's games by machine)
 
 	def battle(self, spec, keep_record=False):
 		"""Plays one generated battle here; yields its items (one a recorded side)."""

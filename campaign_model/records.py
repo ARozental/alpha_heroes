@@ -392,6 +392,26 @@ def wide_row(narrow):
 	return b"".join(parts)
 
 
+def narrow_misses(compressed):
+	"""{tensor: (observed min, observed max, allowed low, allowed high)} of a wide record's tensors whose values do not fit
+	their narrow type (narrow_row's test, named: e5 2026-11-20, which tensors keep a record wide); {} when it fits."""
+	if compressed[:2] == NARROW_TAG:
+		return {}
+	wide = np.frombuffer(padded(zlib.decompress(compressed)), dtype=np.uint8)
+	found, offset = {}, 0
+	for name, shape, narrow, dtype, nbytes, base, wire in NARROW_LAYOUT:
+		size = nbytes // narrow.itemsize * wire.itemsize
+		values = np.frombuffer(wide[offset : offset + size].tobytes(), dtype=wire)
+		offset += size
+		if narrow == wire or not values.size:
+			continue
+		low, high = int(base), int(base) + int(np.iinfo(narrow).max)
+		vmin, vmax = int(values.min()), int(values.max())
+		if vmin < low or vmax > high:
+			found[name] = (vmin, vmax, low, high)
+	return found
+
+
 def narrow_record(compressed):
 	"""(a decision's inputs as kept, whether narrowed): NARROW_TAG + zlib of its narrow row, or the record as it was when a
 	value does not fit (or it is narrow already)."""

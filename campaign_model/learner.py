@@ -615,6 +615,9 @@ class CardSampler:
 			return {}
 
 
+PACE_MOST_S = 0.5  # (config.critic_pace: the longest one sleep, e5 2026-11-20)
+
+
 class CampaignLearner:
 	def __init__(self, config, out, device, battle, resume=False, server=None):
 		"""out: the run's folder; battle: the battle learner's actors (actors.ActorPool: the evaluation's battle settings);
@@ -1506,7 +1509,10 @@ class CampaignLearner:
 				rows_in = max(1, int(r.get("nk2_rows_taken", 0) or 0))
 				print(f"campaign nk2 stream: {getattr(self, 'nk2_wide_rows', 0)} records stayed wide (a value outside the narrow row's types), {1000.0 * getattr(self, 'nk2_wide_rows', 0) / rows_in:.2f} per 1,000 rows", flush=True)
 				self.writer.add_scalar("nk2_stream/wide_rows", float(getattr(self, "nk2_wide_rows", 0)), self.version)
-				self.nk2_wide_rows = 0
+				why = getattr(self, "nk2_wide_tensors", None) or {}
+				if why:  # (e5 2026-11-20: the tensors outside their narrow type, the records each kept wide, observed min..max against the allowed range)
+					print("campaign nk2 stream: kept wide by: " + "  ".join(f"{name} {n} ({vmin}..{vmax}, allowed {low}..{high})" for name, (n, vmin, vmax, low, high) in sorted(why.items(), key=lambda kv: -kv[1][0])), flush=True)
+				self.nk2_wide_rows, self.nk2_wide_tensors = 0, {}
 			for reason in getattr(self.nk2_stream, "reasons_read", None) or []:  # (each game the history check refused since the last line, why)
 				print(f"campaign nk2 stream: dropped by the history check: {reason}", flush=True)
 			for key, value in r.items():
@@ -1914,6 +1920,10 @@ class CampaignLearner:
 			hosts = self.nk2_hosts = Counter()
 		hosts[str(item.get("host", "?"))] += 1  # (the games by machine since the last report: the stream's line)
 		self.nk2_wide_rows = getattr(self, "nk2_wide_rows", 0) + int(item.get("wide_rows", 0) or 0)  # (config.nk2_narrow: the records that stayed wide since the last line)
+		why = self.nk2_wide_tensors = getattr(self, "nk2_wide_tensors", None) or {}
+		for name, (n, vmin, vmax, low, high) in (item.get("wide_tensors") or {}).items():  # (which tensors kept them wide, a game's: supply.nk2)
+			e = why.setdefault(name, [0, vmin, vmax, low, high])
+			e[0], e[1], e[2] = e[0] + n, min(e[1], vmin), max(e[2], vmax)
 		keep = int(getattr(self.config, "nk2_keep_games", 0))
 		folder = self.out / "nk2_kept" if keep else None
 		if keep and groups and getattr(self, "nk2_kept_count", None) is None:  # (the files already there: a restart goes on from them)
@@ -1984,9 +1994,12 @@ class CampaignLearner:
 		card = CardSampler(self.device)  # (the card's utilization and memory over the update: e5 for the user, 2026-11-20)
 		clock = [("start", started), ("taken", time.time())]  # (the update's seconds by stage: e5's split, 2026-11-20)
 
+		slept = [("taken", 0.0)]  # (config.critic_pace: the pacer's sleep total at each mark, the stages' sleeps apart)
+
 		def mark(stage):
 			memory.append((stage, rss_gb()))
 			clock.append((stage, time.time()))
+			slept.append((stage, pace.slept if pace is not None else 0.0))
 			card.note(stage)  # (the card's peak allocated in each stage: e5's question, what holds the memory)
 
 		try:
@@ -2023,6 +2036,10 @@ class CampaignLearner:
 			print("campaign critic memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
 		print(f"campaign critic update {self.version}: {n_groups} game-days, {metrics.get('critic_rows_pool', 0)} rows, {metrics.get('critic_steps_pool', 0)} steps, {seconds:.0f} s", flush=True)
 		print("campaign critic seconds: " + "  ".join(f"{stage} {now - before:.1f}" for (_, before), (stage, now) in zip(clock, clock[1:])), flush=True)
+		if pace is not None:  # (e5 2026-11-20: the update's work and its sleeps apart: the trainer's capacity, which pacing hides)
+			asleep = dict((stage, b - a) for (_, a), (stage, b) in zip(slept, slept[1:]))
+			spans = [(stage, now - before) for (_, before), (stage, now) in zip(clock, clock[1:])]
+			print(f"campaign critic paced: work {seconds - pace.slept:.1f} s, slept {pace.slept:.1f} s over {pace.points} units  |  work by stage: " + "  ".join(f"{stage} {span - asleep.get(stage, 0.0):.1f}" for stage, span in spans), flush=True)
 		if card_stats:
 			print("campaign card: " + "  ".join(f"{k[len('card_'):]} {v:.1f}" for k, v in card_stats.items()) + (f"  |  peak allocated by stage (GB): {card.stage_line()}" if card.stage_line() else ""), flush=True)
 			for k, v in card_stats.items():
@@ -2074,13 +2091,20 @@ class CampaignLearner:
 			return None
 		(rate, games), work, points = last
 		target = 0.9 * games / rate * 60.0
-		each = max(0.0, target - work) / points
-		if each <= 0.0:
+		if target - work <= 0.0:
 			return None
+		began = time.time()
 
 		def pace():
-			time.sleep(each)
-			pace.slept += each
+			# (e5, 2026-11-20: even spreading) after each unit, the slack left in this cycle over the units left, recomputed
+			# each time: the time left to the target less the work still to do (the last update's work a unit times the
+			# units left), at most PACE_MOST_S a sleep, so a cycle misjudged cannot stall the update
+			left = max(1, points - pace.points)  # (the sleeps still to come, this one among them)
+			slack = target - (time.time() - began) - work * (left - 1) / points  # (the work still to do: the units after this one)
+			each = min(PACE_MOST_S, max(0.0, slack / left))
+			if each > 0.0:
+				time.sleep(each)
+				pace.slept += each
 			pace.points += 1
 
 		pace.slept, pace.points = 0.0, 0

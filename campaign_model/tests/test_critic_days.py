@@ -456,22 +456,37 @@ def test_the_card_cache_reads_and_trains_as_the_decoded_rows(monkeypatch):
 
 
 def test_pacing_sleeps_only_with_slack_and_spreads_it_evenly(monkeypatch):
-	"""config.critic_pace (S4): no pacer without a reading or with no slack; with slack, each point sleeps (0.9 x the
-	games' period - the work) / points, and the pacer counts what it slept."""
+	"""config.critic_pace (S4; e5's even spreading, 2026-11-20): no pacer without a reading or with no slack; with slack,
+	after each unit it sleeps the slack left over the units left, recomputed each time: (0.9 x the games' period - the
+	work) / points while the work runs as the last update's did, less when the work runs slower, never more than
+	PACE_MOST_S; the pacer counts what it slept."""
 	from types import SimpleNamespace
 
 	from campaign_model import learner as L
 
-	slept = []
-	monkeypatch.setattr(L.time, "sleep", lambda s: slept.append(s))
+	clock, slept = [1000.0], []
+	monkeypatch.setattr(L.time, "time", lambda: clock[0])
+	monkeypatch.setattr(L.time, "sleep", lambda s: (slept.append(s), clock.__setitem__(0, clock[0] + s)))
 	me = SimpleNamespace(config=CampaignConfig(critic_pace=True))
 	assert L.CampaignLearner.pacer(me) is None
 	me.pace_last = ((60.0, 90.0), 100.0, 100)  # (60 games a minute, 90 an update: 90 s a cycle; 100 s of work: no slack)
 	assert L.CampaignLearner.pacer(me) is None
-	me.pace_last = ((60.0, 90.0), 41.0, 100)  # (0.9 x 90 - 41 = 40 s over 100 points)
+	me.pace_last = ((60.0, 90.0), 41.0, 100)  # (0.9 x 90 - 41 = 40 s over 100 units: 0.4 s each while each unit takes 0.41 s)
 	pace = L.CampaignLearner.pacer(me)
 	for _ in range(3):
+		clock[0] += 0.41  # (a unit's work, as estimated)
 		pace()
 	assert slept == [pytest.approx(0.4)] * 3 and pace.points == 3 and pace.slept == pytest.approx(1.2)
+	slept.clear()
+	pace = L.CampaignLearner.pacer(me)
+	for _ in range(50):
+		clock[0] += 1.2  # (the work three times slower than estimated: the slack is used up, the sleeps shrink to none)
+		pace()
+	assert slept[1] < slept[0] and len(slept) < 50 and pace.points == 50
+	slept.clear()
+	me.pace_last = ((60.0, 90.0), 1.0, 10)  # (80 s of slack over 10 units: 8 s each, held to the ceiling)
+	pace = L.CampaignLearner.pacer(me)
+	pace()
+	assert slept == [L.PACE_MOST_S]
 	me.config = CampaignConfig()
 	assert L.CampaignLearner.pacer(me) is None
