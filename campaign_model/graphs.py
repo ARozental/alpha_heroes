@@ -59,6 +59,23 @@ def _difference(a, b):
 	return float(torch.where(finite, (a - b).abs(), 0.0).max()) / max(1.0, float(torch.where(finite, b.abs(), 0.0).max()))
 
 
+def _eager_in_halves(model, inputs, prepare=None):
+	"""The model's eager outputs for inputs (the first replay's reference), the rows in halves while the GPU's memory runs
+	out (a graph's pool is held beside it: under a memory cap the whole chunk's eager forward did not fit, deploy D1's
+	rehearsal, 2026-11-20); the halves' outputs joined. As before when it fits."""
+	try:
+		return model(prepare(inputs) if prepare is not None else inputs)
+	except torch.OutOfMemoryError:
+		torch.cuda.empty_cache()
+		n = next(iter(inputs.values())).shape[0]
+		if n <= 16:
+			raise
+		half = n // 2
+		first = _eager_in_halves(model, {k: v[:half] for k, v in inputs.items()}, prepare)
+		second = _eager_in_halves(model, {k: v[half:] for k, v in inputs.items()}, prepare)
+		return {name: torch.cat([first[name], second[name]]) for name in first}
+
+
 class Graphs:
 	TOLERANCE = 1e-3  # a first-pass graph that converts its inputs, its outputs against the eager forward's (_difference)
 
@@ -150,7 +167,7 @@ class Graphs:
 		result = {name: value.clone() for name, value in zip(self.outputs, out)}
 		if not checked:
 			with torch.no_grad(), window_budget(self.model, budget):
-				eager = self.model(prepare(inputs))
+				eager = _eager_in_halves(self.model, inputs, prepare)
 			worst = max((_difference(result[name], eager[name]) for name in self.outputs), default=0.0)
 			if not worst <= self.TOLERANCE:  # (nan: differs)
 				self.evaluated[key], self.prepare_ok = None, False
