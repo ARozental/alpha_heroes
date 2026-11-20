@@ -15,6 +15,9 @@ import numpy as np
 from .empire import EmpireConfig
 
 
+DAILY_KEYS = ("targets_daily", "growth_daily")  # (config.critic_days: the daily heads' labels, [rows, days + 1] each)
+
+
 def game_groups(game, game_id, config, empire=EmpireConfig(), labels=None, rng=None, keep=1):
 	"""A game's groups, one a game-day (see the module). config: share_target and outcome_share_min; labels:
 	labels.LabelConfig for share_target "share". keep 2 (our own games' replay, e5 2026-11-18): each player-day's TWO
@@ -29,6 +32,13 @@ def game_groups(game, game_id, config, empire=EmpireConfig(), labels=None, rng=N
 	t = share_change_labels(game, empire) if config.share_target == "change" else label(game, labels or LabelConfig(), empire)[0]
 	z, real = growth_labels(game, empire), end_labels(game, empire)
 	graded, grown = ladder_targets(game, t, z, {}, {}, config.outcome_share_min)
+	days = int(getattr(config, "critic_days", 0) or 0)
+	if days > 0:  # (the critic's daily heads, config.critic_days: the share's and the log value's to the end of day +0..+days)
+		from .labels import daily_offsets
+
+		if config.share_target != "change":
+			raise ValueError("config.critic_days needs share_target 'change'")
+		daily_t, daily_z = share_change_labels(game, empire, offsets=daily_offsets(days)), growth_labels(game, empire, offsets=daily_offsets(days))
 	ends = end_targets(game, real, {}, 0.0, config.outcome_share_min)
 	rivals = privileged_rivals(game, np.ones(n, dtype=bool), 0, empire)
 	by_day = defaultdict(lambda: defaultdict(list))
@@ -53,6 +63,8 @@ def game_groups(game, game_id, config, empire=EmpireConfig(), labels=None, rng=N
 			"share_logit": np.asarray(rivals["share_logit"][trained], np.float32), "present": np.asarray(rivals["present"][trained], np.float32),
 			"rivals": np.where(r >= 0, np.vectorize(lambda x: local.get(int(x), -1))(np.maximum(r, 0)), -1).astype(np.int64),
 		})
+		if days > 0:
+			groups[-1]["targets_daily"], groups[-1]["growth_daily"] = np.asarray(daily_t[trained], np.float32), np.asarray(daily_z[trained], np.float32)
 		if keep > 1:
 			groups[-1]["choices"] = choices
 	return groups
@@ -69,7 +81,7 @@ def choose(group, rng):
 	r = group["rivals"][pick]
 	return {
 		"game": group["game"], "day": group["day"], "rows": [group["rows"][i] for i in order], "trained": len(pick),
-		**{key: group[key][pick] for key in ("targets", "growth", "end", "share_logit", "present")},
+		**{key: group[key][pick] for key in ("targets", "growth", "end", "share_logit", "present") + DAILY_KEYS if key in group},
 		"rivals": np.where(r >= 0, np.vectorize(lambda x: local.get(int(x), -1))(np.maximum(r, 0)), -1).astype(np.int64),
 	}
 
@@ -84,6 +96,10 @@ def assemble(groups, rivals_width=None, rng=None):
 	rng = rng if rng is not None else np.random.default_rng()
 	decisions, train = [], []
 	parts = {"rivals": [], "present": [], "share_logit": [], "targets": [], "growth": [], "end": []}
+	groups = list(groups)
+	daily = next((g["targets_daily"].shape[1] for g in groups if "targets_daily" in g), 0)  # (the daily heads' width; a group without them: nan)
+	if daily:
+		parts.update({key: [] for key in DAILY_KEYS})
 	for g in (choose(g, rng) for g in groups):
 		base, k, m = len(decisions), g["trained"], len(g["rows"])
 		decisions += g["rows"]
@@ -101,6 +117,11 @@ def assemble(groups, rivals_width=None, rng=None):
 		end = np.full(m, np.nan, np.float32)
 		end[:k] = g["end"]
 		for name, value in (("rivals", rivals), ("present", present), ("share_logit", share), ("targets", targets), ("growth", growth), ("end", end)):
+			parts[name].append(value)
+		for name in DAILY_KEYS if daily else ():
+			value = np.full((m, daily), np.nan, np.float32)
+			if name in g:
+				value[:k] = g[name]
 			parts[name].append(value)
 	if not decisions:
 		return None

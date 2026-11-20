@@ -660,7 +660,8 @@ class CampaignLearner:
 		if getattr(config, "critic_net", False) and getattr(config, "nk2_stream", False):
 			from .nk2_stream import NK2Stream
 
-			self.nk2_stream = NK2Stream(config.nk2_heldout_games, config.nk2_heldout_rows, config.nk2_floor_games, heldout_path=self.out / "nk2_heldout.pkl")
+			self.nk2_stream = NK2Stream(config.nk2_heldout_games, config.nk2_heldout_rows, config.nk2_floor_games, heldout_path=self.out / "nk2_heldout.pkl",
+				daily_heldout_path=(self.out / "nk2_heldout_daily.pkl") if int(getattr(config, "critic_days", 0) or 0) > 0 else None)
 			print(f"campaign: the critic's NK2 stream: {config.nk2_games} games at once here, {config.nk2_remote} loader workers for remote slots, {config.nk2_days} days a game; an update takes {config.nk2_rows or 'by critic_pool_share'} rows leaving {config.nk2_floor_games} games in the buffer, no game starts past {config.nk2_buffer_cap_games}; the held-out {'read from ' + str(self.out / 'nk2_heldout.pkl') if self.nk2_stream.heldout is not None else f'the first {config.nk2_heldout_games} games ({config.nk2_heldout_rows} rows)'}", flush=True)
 		if getattr(config, "critic_net", False):
 			from .critic import Critic, critic_kwargs, critic_optimizer, load_critic

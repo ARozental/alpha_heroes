@@ -358,6 +358,10 @@ class CampaignConfig:
 	nk2_buffer_cap_games: int = 300
 	campaign_game_gb: float = 3.0  # our own games' cap, the same (joint9's clients: 0.23 GB on average, the highest sample's mean 0.83 GB)
 	eval_game_gb: float = 3.0  # an eval game's process tree above this ends it (evaluate.MemoryGuard): left out of the score, counted, its run directory kept (0: no cap); e5 2026-11-19: Nullkiller2's seat can loop on a rejected trade
+	# The critic's daily heads (e5 for the user, 2026-11-19 20:33): 0 = today's V2/V5/V7, G2/G5/G7 and V_end; D > 0 =
+	# the share's and the log value's change to the end of day +0..+D as one output matrix (critic.Critic(days)), every
+	# existing consumer reading the view at days 2, 5, 7 (value_logit / growth_logit [B, 3]) as before
+	critic_days: int = 0
 	nk2_game_gb: float = 2.0  # an NK2 game's own memory (its process tree) above this ends it, a counted failure, its run directory kept (0: no cap)
 	nk2_keep_games: int = 0  # the first this many stream games' groups, as labelled, kept in run_dir/campaign/nk2_kept (a ridge's rows)
 	# The run's stage (e5 for the user, 2026-11-19): "critic", the critic alone on the NK2 stream (no own games, no policy

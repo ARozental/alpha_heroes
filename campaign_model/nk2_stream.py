@@ -65,7 +65,7 @@ class NK2Stream:
 	the held-out, the rest into the buffer), take(rows) whole groups drawn at random until rows trained rows, each removed
 	from the buffer as it is taken. Thread-safe (the supply's thread puts, the update takes)."""
 
-	def __init__(self, heldout_games=150, heldout_rows=5000, floor_games=125, heldout_path=None, seed=None):
+	def __init__(self, heldout_games=150, heldout_rows=5000, floor_games=125, heldout_path=None, seed=None, daily_heldout_path=None):
 		self.heldout_games, self.heldout_rows, self.floor_games = int(heldout_games), int(heldout_rows), int(floor_games)
 		self.heldout_path = Path(heldout_path) if heldout_path else None
 		self.rng = np.random.default_rng(seed)
@@ -82,6 +82,15 @@ class NK2Stream:
 				self.heldout = pickle.load(f)
 		elif self.heldout_games <= 0:  # (none wanted: every game to the buffer)
 			self.heldout = []
+		# A second held-out for the critic's daily heads (config.critic_days; e5 2026-11-19 20:33): the first held-out kept
+		# as it is for the 2/5/7/end series, this one from the next heldout_games games, with their daily labels
+		self.daily_heldout_path = Path(daily_heldout_path) if daily_heldout_path else None
+		self.daily_pending, self.daily_heldout = {}, None
+		if self.daily_heldout_path is None or self.heldout_games <= 0:
+			self.daily_heldout = []
+		elif self.daily_heldout_path.exists():
+			with open(self.daily_heldout_path, "rb") as f:
+				self.daily_heldout = pickle.load(f)
 
 	def put(self, key, groups):
 		"""A labelled game's groups (critic_store.game_groups'): the held-out's while it fills, else the buffer's."""
@@ -93,6 +102,12 @@ class NK2Stream:
 				self.counts["held_out"] += 1
 				if len(self.pending) >= self.heldout_games:
 					self._fix_heldout()
+				return
+			if self.daily_heldout is None:
+				self.daily_pending[key] = groups
+				self.counts["held_out"] += 1
+				if len(self.daily_pending) >= self.heldout_games:
+					self.daily_heldout, self.daily_pending = self._draw(self.daily_pending, self.daily_heldout_path), {}
 				return
 			self.buffer.extend(groups)
 			self.buffer_rows += sum(int(g["trained"]) for g in groups)
@@ -114,19 +129,23 @@ class NK2Stream:
 	def _fix_heldout(self):
 		"""The held-out from the pending games: whole groups drawn until heldout_rows trained rows, saved (whole or not at
 		all) so a restart reads it as it is."""
-		every = [g for groups in self.pending.values() for g in groups]
+		self.heldout, self.pending = self._draw(self.pending, self.heldout_path), {}
+
+	def _draw(self, pending, path):
+		"""Whole groups of the pending games drawn until heldout_rows trained rows, saved to path (whole or not at all)."""
+		every = [g for groups in pending.values() for g in groups]
 		chosen, rows = [], 0
 		for i in self.rng.permutation(len(every)):
 			if rows >= self.heldout_rows:
 				break
 			chosen.append(every[i])
 			rows += every[i]["trained"]
-		self.heldout, self.pending = chosen, {}
-		if self.heldout_path is not None:
-			part = self.heldout_path.with_suffix(".part")
+		if path is not None:
+			part = path.with_suffix(".part")
 			with open(part, "wb") as f:
 				pickle.dump(chosen, f, protocol=pickle.HIGHEST_PROTOCOL)
-			part.rename(self.heldout_path)
+			part.rename(path)
+		return chosen
 
 	def room_rows(self):
 		"""About the trained rows a take may have now: the buffer's above its floor (floor_games' groups at the mean
