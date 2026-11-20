@@ -1388,7 +1388,14 @@ def card_free_gb(device):
 		return float("nan")
 
 
-def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256):
+def phi_only(cm, inputs):
+	"""Phi as the critic's trunk computes it (Critic.trunk's known.phi_total: the domain knowledge, before the encoders),
+	without the trunk: the head weights' rows whose states nothing reads (config.critic_stream_reading_every)."""
+	b = cm.body
+	return b.domain_knowledge(b.read_inputs(inputs)).phi_total
+
+
+def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256, full=None):
 	"""An NK2 pool sample's tensors on the device (rivals, mask, share logit, targets with their valid masks), its rows'
 	states and Phi from the critic's trunk (no gradient, 256 rows a call, halved on running out of memory), its decoder
 	and its row count."""
@@ -1412,10 +1419,16 @@ def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256):
 		decode_pool = lambda rows_: wire_for([pool["decisions"][i] for i in rows_], device)  # noqa: E731
 		decode_pool.convert = inputs_on_device
 	p_hidden, p_phi, p_players = torch.zeros(m, cm.dim, device=device), torch.zeros(m, device=device), torch.zeros(m, device=device)
+	# full (a bool mask [m], config.critic_stream_reading_every): the rows whose states are read (the rivals'); the others
+	# only their Phi (phi_only), their states left 0. None: every row's states, as before
+	everything = np.arange(m) if full is None else np.flatnonzero(full)
+	light = np.zeros(0, dtype=np.int64) if full is None else np.flatnonzero(~np.asarray(full, dtype=bool))
 	with torch.no_grad():  # (the pool's states for its rows' rivals, and its fit before the steps)
-		for rows, inputs in _prefetched([np.arange(i, min(i + chunk, m)) for i in range(0, m, chunk)], decode_pool, device, convert=getattr(decode_pool, "convert", None), threads=config.decode_threads):
+		for rows, inputs in _prefetched([everything[i : i + chunk] for i in range(0, len(everything), chunk)], decode_pool, device, convert=getattr(decode_pool, "convert", None), threads=config.decode_threads):
 			_, h, p = trunk_in_halves(cm, inputs, oom)
 			p_hidden[rows], p_phi[rows], p_players[rows] = h.float(), p.float(), inputs["g_players"].float()
+		for rows, inputs in _prefetched([light[i : i + chunk] for i in range(0, len(light), chunk)], decode_pool, device, convert=getattr(decode_pool, "convert", None), threads=config.decode_threads):
+			p_phi[rows], p_players[rows] = phi_only(cm, inputs).float(), inputs["g_players"].float()
 	if players:  # (each row's g_players: the free head's share prior)
 		return pool_t, p_hidden, p_phi, decode_pool, m, p_players
 	return pool_t, p_hidden, p_phi, decode_pool, m
@@ -1564,12 +1577,24 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 
 	if pool is not None and len(pool["decisions"]):
 		take_chunk = int(getattr(config, "critic_take_chunk", 256) or 256)  # (a card short of memory: no more than today's 256)
-		pool_t, p_hidden, p_phi, decode_pool, m = pool_states(cm, pool, device, config, oom=crit.get("oom"), chunk=min(256, take_chunk) if thin else take_chunk)
-		p_out = critic_outputs(cm, p_hidden, p_phi, pool_t["rivals"], pool_t["mask"], pool_t["share_logit"].float())
-		stats["critic_unexplained_pool"] = critic_unexplained(p_out, torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
-		if hasattr(cm, "free"):
-			with torch.no_grad():
-				stats["critic_unexplained_visible_pool"] = critic_unexplained(cm.free(p_hidden), torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
+		# (config.critic_stream_reading_every, e5 for the user 2026-11-20: off its updates the stream's before-step reading
+		# is not made, and the trunk runs only on the rows whose states the steps read, the rivals'; the trained rows get
+		# their Phi alone, for the head weights)
+		reading = crit.get("stream_reading", True)
+		full = None
+		if not reading and pool.get("train") is not None:
+			full = np.zeros(len(pool["decisions"]), dtype=bool)
+			referenced = np.asarray(pool["rivals"])[np.asarray(pool["train"], dtype=np.int64)]
+			full[referenced[referenced >= 0]] = True
+		pool_t, p_hidden, p_phi, decode_pool, m = pool_states(cm, pool, device, config, oom=crit.get("oom"), chunk=min(256, take_chunk) if thin else take_chunk, full=full)
+		if full is not None:
+			stats["critic_rows_pool_states"] = int(full.sum())
+		else:
+			p_out = critic_outputs(cm, p_hidden, p_phi, pool_t["rivals"], pool_t["mask"], pool_t["share_logit"].float())
+			stats["critic_unexplained_pool"] = critic_unexplained(p_out, torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
+			if hasattr(cm, "free"):
+				with torch.no_grad():
+					stats["critic_unexplained_visible_pool"] = critic_unexplained(cm.free(p_hidden), torch.arange(m, device=device), pool_t["targets"], pool_t["share_valid"])
 		# (the NK2 stream's groups, critic_store.assemble: their rival-only rows feed states only, never a step)
 		trained = np.asarray(pool["train"], dtype=np.int64) if pool.get("train") is not None else np.arange(m)
 		perm = np.random.permutation(trained)

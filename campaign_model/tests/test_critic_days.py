@@ -264,3 +264,47 @@ def test_the_critic_paths_wire_decode_gives_the_numpy_decodes_inputs_and_states(
 	wired = train.pool_states(critic, pool, torch.device("cpu"), dataclasses.replace(cfg, critic_wire_decode=True))
 	assert getattr(wired[3], "convert", None) is not None and getattr(plain[3], "convert", None) is None
 	assert torch.equal(plain[1], wired[1]) and torch.equal(plain[2], wired[2])
+
+
+def test_off_the_streams_reading_updates_only_the_rivals_rows_get_states_and_the_update_is_the_same():
+	"""config.critic_stream_reading_every (e5 for the user, 2026-11-20): pool_states with `full` gives the same Phi on
+	every row (phi_only = the trunk's) and the same states on the rows read (the rivals'); an update off its reading
+	updates moves the critic as one with the reading, from the same pool and seeds (the steps read only the rivals'
+	states, the head weights only Phi), and makes no before-step reading."""
+	from campaign_model.belly import belly_weights
+	from campaign_model.critic_store import assemble, game_groups
+	from campaign_model.tests.test_critic_store import CHANGE, small_game
+	from campaign_model.tests.test_model import encoded
+	from campaign_model.train import pool_states, train_critic
+
+	x = rich_inputs(8, seed=5)
+	cfg = CampaignConfig(**SMALL, critic_net=True, critic_batch=4, critic_days=DAYS)
+	torch.manual_seed(2)
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	groups = [g for i in range(3) for g in game_groups(small_game(days=8, inputs=[encoded(x, b) for b in range(8)]), f"g{i}", dataclasses.replace(CHANGE, critic_days=DAYS), rng=np.random.default_rng(i))]
+	pool = assemble(groups, rng=np.random.default_rng(0))
+	full = np.zeros(len(pool["decisions"]), dtype=bool)
+	referenced = np.asarray(pool["rivals"])[pool["train"]]
+	full[referenced[referenced >= 0]] = True
+	assert 0 < full.sum() < len(full) and not full[pool["train"]].any()
+	critic.eval()
+	_, h_all, phi_all, _, _ = pool_states(critic, pool, torch.device("cpu"), cfg)
+	_, h_some, phi_some, _, _ = pool_states(critic, pool, torch.device("cpu"), cfg, full=full)
+	assert torch.allclose(phi_all, phi_some, rtol=1e-5) and torch.allclose(h_all[full], h_some[full], atol=1e-5) and float(h_some[~full].abs().sum()) == 0.0
+	results = []
+	for reading in (True, False):
+		cm = copy.deepcopy(critic)
+		opt = critic_optimizer(cm, cfg)
+		crit = {"module": cm, "optimizer": opt, "pool": pool, "pool_heldout": None, "pool_heldout_daily": None, "oom": {"retries": 0}, "stream_reading": reading,
+			"belly": belly_weights(3.0, DAYS, 0.10), "belly_value": 3.0}
+		torch.manual_seed(11)
+		np.random.seed(11)
+		none = torch.zeros(0, dtype=torch.long)
+		metrics = train_critic(cm, crit, cfg, none, *([None] * 12), lambda chunks: iter(()), None, torch.device("cpu"), head_scale={"var": None, "ramp": 1.0})
+		results.append((cm, metrics))
+	(with_reading, m_with), (without, m_without) = results
+	assert "critic_unexplained_pool" in m_with and "critic_unexplained_pool" not in m_without and m_without["critic_rows_pool_states"] == int(full.sum())
+	assert m_with["head_weights"] == m_without["head_weights"] or all(np.allclose(m_with["head_weights"][k], m_without["head_weights"][k], rtol=1e-5) for k in m_with["head_weights"])
+	for (name, a), (_, b) in zip(with_reading.state_dict().items(), without.state_dict().items()):
+		assert torch.allclose(a, b, atol=1e-6), name
+	assert any(not torch.equal(a, b) for a, b in zip(critic.state_dict().values(), without.state_dict().values()))  # (the update moved it)

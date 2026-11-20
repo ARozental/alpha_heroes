@@ -1910,7 +1910,9 @@ class CampaignLearner:
 			self.nk2_heldout_batch = assemble(self.nk2_stream.heldout, rng=np.random.default_rng(0))
 		self.critic_oom = getattr(self, "critic_oom", None) or {"retries": 0}
 		due = CampaignLearner.heldout_due(self)  # (config.critic_heldout_old_every: the OLD held-out read every Nth update; the daily one, the rule's, every update)
-		crit = {"module": self.critic, "optimizer": self.critic_optimizer, "pool": pool, "pool_heldout": self.nk2_heldout_batch if due else None,
+		every = max(1, int(getattr(self.config, "critic_stream_reading_every", 1) or 1))
+		crit = {"stream_reading": (self.version + 1) % every == 0,  # (config.critic_stream_reading_every: the stream's before-step reading this update)
+			"module": self.critic, "optimizer": self.critic_optimizer, "pool": pool, "pool_heldout": self.nk2_heldout_batch if due else None,
 			"pool_heldout_daily": CampaignLearner.daily_heldout_batch(self), "oom": self.critic_oom, **CampaignLearner.belly_inputs(self)}
 		updates = getattr(self, "head_scale_updates", 0)
 		scale = None
