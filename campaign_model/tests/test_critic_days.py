@@ -308,3 +308,81 @@ def test_off_the_streams_reading_updates_only_the_rivals_rows_get_states_and_the
 	for (name, a), (_, b) in zip(with_reading.state_dict().items(), without.state_dict().items()):
 		assert torch.allclose(a, b, atol=1e-6), name
 	assert any(not torch.equal(a, b) for a, b in zip(critic.state_dict().values(), without.state_dict().values()))  # (the update moved it)
+
+
+def test_the_critics_fused_adamw_makes_plain_adamws_update_to_float_rounding():
+	"""config.critic_fused_adam (e5 for the user, 2026-11-20): from the same weights and gradients, 3 steps of the fused
+	AdamW (a fresh one, and one loaded from a plain one's state through load_critic) give plain AdamW's weights within float
+	rounding (the bound printed); off, the loaded groups are as before."""
+	from campaign_model.critic import load_critic
+
+	cfg = CampaignConfig(**SMALL, critic_net=True)
+	torch.manual_seed(4)
+	base = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	plain_opt = critic_optimizer(base, cfg)
+	for p in base.parameters():
+		p.grad = torch.randn_like(p) * 1e-3
+	plain_opt.step()  # (a state to load)
+	saved_c, saved_o = copy.deepcopy(base.state_dict()), copy.deepcopy(plain_opt.state_dict())
+	grads = [[torch.randn_like(p) * 1e-3 for p in base.parameters()] for _ in range(3)]
+	results = {}
+	for name, fused in (("plain", False), ("fused", True)):
+		c2 = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+		cfg2 = dataclasses.replace(cfg, critic_fused_adam=fused)
+		c2, opt, _ = load_critic(c2, cfg2, copy.deepcopy(saved_c), copy.deepcopy(saved_o))  # (a copy each: the load keeps the state's tensors, the steps change them in place)
+		assert all(bool(g.get("fused")) == fused for g in opt.param_groups)
+		for step in grads:
+			for p, g in zip(c2.parameters(), step):
+				p.grad = g.clone()
+			opt.step()
+		results[name] = [p.detach().clone() for p in c2.parameters()]
+	worst = max(float((a - b).abs().max()) for a, b in zip(results["plain"], results["fused"]))
+	scale = max(float(a.abs().max()) for a in results["plain"])
+	print(f"fused against plain AdamW, 3 steps: largest difference {worst:.2e} (weights up to {scale:.2e})")
+	assert worst <= 1e-6 * max(scale, 1.0)
+
+
+def test_the_critics_graphed_reads_give_the_eager_reads_states(monkeypatch):
+	"""config.critic_graphs (G1, e5 for the user 2026-11-20): pool_states through Graphs (here a stand-in that runs the
+	recorded model eagerly with the same budget and prepare, the real CUDA graph's first replay is checked against eager
+	in graphs.Graphs.eval) gives the eager read's states, Phi and players; whole chunks at the window budget (or every slot
+	when a chunk needs more), the last partial chunk eager, counted; chunk_windows equals records.heroes_in's count."""
+	from campaign_model import train
+	from campaign_model.critic_store import assemble, game_groups
+	from campaign_model.graphs import window_budget
+	from campaign_model.records import decode_wire, heroes_in
+	from campaign_model.tests.test_critic_store import CHANGE, small_game
+	from campaign_model.tests.test_model import encoded
+
+	x = rich_inputs(8, seed=5)
+	cfg = CampaignConfig(**SMALL, critic_net=True, critic_wire_decode=True)
+	torch.manual_seed(2)
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg))).eval()
+	groups = [g for i in range(2) for g in game_groups(small_game(days=8, inputs=[encoded(x, b) for b in range(8)]), f"g{i}", dataclasses.replace(CHANGE, critic_days=DAYS), rng=np.random.default_rng(i))]
+	pool = assemble(groups, rng=np.random.default_rng(0))
+	wire = torch.from_numpy(np.asarray(decode_wire(pool["decisions"])))
+	assert train.chunk_windows(wire) == int(heroes_in(wire.numpy()).sum())
+
+	class StandIn:
+		def __init__(self, model):
+			self.model = model
+
+		def eval(self, inputs, budget=None, prepare=None):
+			with torch.no_grad(), window_budget(self.model, budget):
+				out = self.model(prepare(inputs))
+			self.model.fixed_windows = False
+			return out
+
+	monkeypatch.setattr(train, "converts_on_device", lambda device: True)
+	monkeypatch.setattr(train, "wire_for", lambda decisions, device: torch.from_numpy(np.asarray(decode_wire(decisions))))
+	monkeypatch.setattr(train.Graphs, "usable", staticmethod(lambda model, device: True))
+	monkeypatch.setattr(train, "Graphs", type("G", (), {"usable": staticmethod(lambda model, device: True), "__new__": lambda cls, model: StandIn(model)}))
+	eager = train.pool_states(critic, pool, torch.device("cpu"), dataclasses.replace(cfg, critic_graphs=False), players=True, chunk=4)
+	graphed = train.pool_states(critic, pool, torch.device("cpu"), dataclasses.replace(cfg, critic_graphs=True, window_budget=4.0), players=True, chunk=4)
+	counts = critic.__dict__.pop("_read_counts")
+	m = len(pool["decisions"])
+	assert counts["budget"] + counts["every_slot"] == m // 4 and counts["eager"] == (1 if m % 4 else 0)
+	for a, b in zip(eager[1:3], graphed[1:3]):
+		assert torch.allclose(a, b, atol=1e-5)
+	assert torch.equal(eager[5], graphed[5])
+	assert critic.body.fixed_windows is False and critic.body.window_budget is None

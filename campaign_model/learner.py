@@ -1956,7 +1956,10 @@ class CampaignLearner:
 		if all(value == value for _, value in memory):
 			print("campaign critic memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
 		print(f"campaign critic update {self.version}: {n_groups} game-days, {metrics.get('critic_rows_pool', 0)} rows, {metrics.get('critic_steps_pool', 0)} steps, {seconds:.0f} s", flush=True)
-		print("campaign critic seconds: " + "  ".join(f"{stage} {now - before:.1f}" for (_, before), (stage, now) in zip(clock, clock[1:])), flush=True)  # (taken: the take and its labels' assembly; states: the take's forward; heldout: both reads; steps; saved: rule, charts, checkpoint)
+		print("campaign critic seconds: " + "  ".join(f"{stage} {now - before:.1f}" for (_, before), (stage, now) in zip(clock, clock[1:])), flush=True)
+		read_counts = self.critic.__dict__.pop("_read_counts", None)  # (config.critic_graphs: how the update's reads went)
+		if read_counts:
+			print(f"campaign critic graphs: {read_counts['budget']} chunks at the window budget, {read_counts['every_slot']} at every slot (over the budget), {read_counts['eager']} eager (partial)", flush=True)  # (taken: the take and its labels' assembly; states: the take's forward; heldout: both reads; steps; saved: rule, charts, checkpoint)
 		self.writer.add_scalar("campaign/update_seconds", seconds, self.version)
 		CampaignLearner._report_critic(self, metrics)
 		write_critic_progress(self, metrics, seconds)

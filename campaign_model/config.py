@@ -384,6 +384,13 @@ class CampaignConfig:
 	# only on the rows whose states the steps read (the rivals', ~half the take), the trained rows' Phi alone for the head
 	# weights. 1: every update, as before
 	critic_stream_reading_every: int = 1
+	# The critic's no-gradient reads (the take's states, the held-outs) through recorded CUDA graphs (e5 for the user,
+	# 2026-11-20, G1; graphs.Graphs.eval, its first replay checked against the eager forward): each whole chunk at the
+	# window budget (config.window_budget a row, windows_for; the all-slots graph when a chunk needs more), the bytes
+	# converted inside the graph, the last partial chunk eager. The probe: +38% on the forward at the budget, exact
+	critic_graphs: bool = False
+	# The critic's AdamW fused (one kernel a step; the probe: 1.23 ms against 26.9 ms); the same update to float rounding
+	critic_fused_adam: bool = False
 	belly_start: float = 3.0
 	# The policy's credit at the same B (e5, 2026-11-20 07:04): Poisson day weights over our rows' daily gains less the
 	# critic's daily baselines, the end share on the week of V_end, one standardization (train.belly_credit); in place of

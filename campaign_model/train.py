@@ -1388,6 +1388,55 @@ def card_free_gb(device):
 		return float("nan")
 
 
+class CriticTrunk(torch.nn.Module):
+	"""The critic's trunk (Critic.trunk) as a model campaign_model.graphs.Graphs records for the no-gradient reads
+	(config.critic_graphs; e5 for the user, 2026-11-20, G1): outputs {"hidden", "phi", "players"}; fixed_windows and
+	window_budget are the critic body's (graphs.window_budget sets them while it records or replays)."""
+
+	def __init__(self, critic):
+		super().__init__()
+		self.critic = critic
+
+	@property
+	def fixed_windows(self):
+		return self.critic.body.fixed_windows
+
+	@fixed_windows.setter
+	def fixed_windows(self, value):
+		self.critic.body.fixed_windows = value
+
+	@property
+	def window_budget(self):
+		return self.critic.body.window_budget
+
+	@window_budget.setter
+	def window_budget(self, value):
+		self.critic.body.window_budget = value
+
+	def forward(self, x):
+		_, h, p = self.critic.trunk(x)
+		return {"hidden": h, "phi": p, "players": x["g_players"]}
+
+
+def read_graphs(cm, config, device, decode_pool):
+	"""(config.critic_graphs) the critic's no-gradient reads' Graphs (kept with the critic, never one of its modules), or
+	None: off, not CUDA, or not the wire path (the graph converts the bytes as sent)."""
+	if not getattr(config, "critic_graphs", False) or getattr(decode_pool, "convert", None) is None or not Graphs.usable(cm.body, device):
+		return None
+	return cm.__dict__.setdefault("_read_graphs", Graphs(CriticTrunk(cm)))
+
+
+def _wire_inputs(d):
+	"""Graphs.eval's prepare for the critic's reads: the bytes as sent, cut and converted on the card."""
+	return inputs_on_device(d["wire"])
+
+
+def chunk_windows(wire):
+	"""The hero windows a chunk of rows needs (records.heroes_in's count, on the card): our heroes and their further windows."""
+	present = input_on_device(wire, "h_present")[:, : c.OWN_HEROES] != 0
+	return int((present | (input_on_device(wire, "w_extra") > 0)).sum())
+
+
 def phi_only(cm, inputs):
 	"""Phi as the critic's trunk computes it (Critic.trunk's known.phi_total: the domain knowledge, before the encoders),
 	without the trunk: the head weights' rows whose states nothing reads (config.critic_stream_reading_every)."""
@@ -1423,10 +1472,26 @@ def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256, fu
 	# only their Phi (phi_only), their states left 0. None: every row's states, as before
 	everything = np.arange(m) if full is None else np.flatnonzero(full)
 	light = np.zeros(0, dtype=np.int64) if full is None else np.flatnonzero(~np.asarray(full, dtype=bool))
+	graphs = read_graphs(cm, config, device, decode_pool)  # (config.critic_graphs: a whole chunk's read through a recorded graph)
 	with torch.no_grad():  # (the pool's states for its rows' rivals, and its fit before the steps)
-		for rows, inputs in _prefetched([everything[i : i + chunk] for i in range(0, len(everything), chunk)], decode_pool, device, convert=getattr(decode_pool, "convert", None), threads=config.decode_threads):
-			_, h, p = trunk_in_halves(cm, inputs, oom)
-			p_hidden[rows], p_phi[rows], p_players[rows] = h.float(), p.float(), inputs["g_players"].float()
+		for rows, inputs in _prefetched([everything[i : i + chunk] for i in range(0, len(everything), chunk)], decode_pool, device, convert=None if graphs is not None else getattr(decode_pool, "convert", None), threads=config.decode_threads):
+			if graphs is not None:  # (the bytes as sent: the graph converts them; the last, partial chunk eager)
+				wire = inputs["wire"]
+				counts = cm.__dict__.setdefault("_read_counts", Counter())  # (the update line's: chunks at the budget, at every slot, eager)
+				if len(rows) == chunk:
+					budget = windows_for(len(rows), chunk_windows(wire), config)
+					counts["budget" if budget is not None else "every_slot"] += 1
+					out = graphs.eval({"wire": wire}, budget, prepare=_wire_inputs)
+					h, p, players_ = out["hidden"], out["phi"], out["players"]
+				else:
+					counts["eager"] += 1
+					inputs = inputs_on_device(wire)
+					_, h, p = trunk_in_halves(cm, inputs, oom)
+					players_ = inputs["g_players"]
+			else:
+				_, h, p = trunk_in_halves(cm, inputs, oom)
+				players_ = inputs["g_players"]
+			p_hidden[rows], p_phi[rows], p_players[rows] = h.float(), p.float(), players_.float()
 		for rows, inputs in _prefetched([light[i : i + chunk] for i in range(0, len(light), chunk)], decode_pool, device, convert=getattr(decode_pool, "convert", None), threads=config.decode_threads):
 			p_phi[rows], p_players[rows] = phi_only(cm, inputs).float(), inputs["g_players"].float()
 	if players:  # (each row's g_players: the free head's share prior)

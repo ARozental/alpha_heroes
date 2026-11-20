@@ -200,10 +200,11 @@ def critic_optimizer(critic, config, free=True):
 	free_params = list(critic.free.parameters()) if hasattr(critic, "free") else []
 	ids = {id(p) for p in head + free_params}
 	body = [p for p in critic.parameters() if id(p) not in ids]
+	fused = bool(getattr(config, "critic_fused_adam", False))  # (e5 for the user, 2026-11-20: one kernel a step, 1.2 ms against 27)
 	opt = torch.optim.AdamW([
 		{"params": body, "name": "critic_body", "lr": float(getattr(config, "critic_lr", 1e-4)), "weight_decay": 0.0},
 		{"params": head, "name": "critic_head", "lr": float(config.learning_rate * config.value_lr_factor), "weight_decay": 0.0},
-	])
+	], **({"fused": True} if fused else {}))
 	if free and free_params:
 		opt.add_param_group({"params": free_params, "name": "critic_free", "lr": float(config.learning_rate * config.value_lr_factor), "weight_decay": 0.0})
 	return opt
@@ -269,8 +270,22 @@ def load_critic(critic, config, saved_critic, saved_optimizer):
 	if groups == 3 or not hasattr(critic, "free"):
 		opt = critic_optimizer(critic, config)
 		opt.load_state_dict(saved_optimizer)
-		return critic, opt, missing
+		return critic, fused_as_configured(opt, config), missing
 	opt = critic_optimizer(critic, config, free=False)
 	opt.load_state_dict(saved_optimizer)
 	opt.add_param_group({"params": list(critic.free.parameters()), "name": "critic_free", "lr": float(config.learning_rate * config.value_lr_factor), "weight_decay": 0.0})
-	return critic, opt, missing
+	return critic, fused_as_configured(opt, config), missing
+
+
+def fused_as_configured(opt, config):
+	"""The optimizer's groups fused as config.critic_fused_adam says (a loaded state brings the saved groups' own setting
+	back: torch's load_state_dict takes each group's hyperparameters from the state)."""
+	if not getattr(config, "critic_fused_adam", False):
+		return opt  # (off: the groups as loaded, as before)
+	for group in opt.param_groups:
+		group["fused"], group["foreach"] = True, None
+		for p in group["params"]:  # (a plain AdamW's state keeps its step on the CPU; the fused kernel reads it on the parameter's device)
+			state = opt.state.get(p)
+			if state and torch.is_tensor(state.get("step")):
+				state["step"] = state["step"].to(p.device, dtype=torch.float32)
+	return opt
