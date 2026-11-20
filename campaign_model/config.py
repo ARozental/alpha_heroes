@@ -368,6 +368,11 @@ class CampaignConfig:
 	# belly_new_best, DOWN to the last B when R(B_prev) rises over its best by belly_down_rise two windows running, then no
 	# UP for belly_cooldown windows; never under belly_floor; at most the B whose 90% day is the critic's last)
 	belly_start: float = 3.0
+	# The policy's credit at the same B (e5, 2026-11-20 07:04): Poisson day weights over our rows' daily gains less the
+	# critic's daily baselines, the end share on the week of V_end, one standardization (train.belly_credit); in place of
+	# the four points (credit_horizons) when on. campaign.credit_end_share: the end's share (the critic's belly_end_share)
+	credit_belly: bool = False
+	credit_end_share: float = 0.10
 	belly_end_share: float = 0.10
 	belly_window: int = 20
 	belly_patience: int = 5

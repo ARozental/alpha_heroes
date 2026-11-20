@@ -1375,7 +1375,7 @@ def stream_head_weights(pool_t, p_phi, trained, head_scale, config, device):
 	return {f"w:{name}": torch.tensor(values, dtype=torch.float32, device=device) for name, values in weights.items() if name in measured}, var, weights
 
 
-def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, share, targets_t, share_valid, growth_t, growth_valid, end_t, end_valid, head_w, prefetch, model_inputs, device, head_scale=None, marks=None):
+def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, share, targets_t, share_valid, growth_t, growth_valid, end_t, end_valid, head_w, prefetch, model_inputs, device, head_scale=None, marks=None, own_daily=None):
 	"""The separate critic's steps an update (config.critic_net): one pass over its rows of this update (one decision drawn
 	per player-day) and the NK2 pool's (crit["pool"], at most config.critic_pool_share of its positions), in minibatches
 	of config.critic_batch, alternating; each row's rivals' states and Phi as the update started (no gradient through
@@ -1484,11 +1484,13 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		down to 64 (e5, 2026-11-18: a size constant degrades, never drops an update)."""
 		try:
 			_, h, p = cm.trunk(x)
-			daily = None  # (config.critic_days: the rows' daily labels; our own rows' not yet wired, their view as before)
+			daily = None  # (config.critic_days: the rows' daily labels, the stream's and our own (own_daily: ppo_update's daily_real))
 			if name == "own":
 				r, mk, sl = rivals[idx], mask[idx], share[idx]
 				raw = cm.head(h, hidden_all[r], mk, sl, rival_extra(p.detach().float(), phi_all[r], mk))
 				t, sv = targets_t[idx], share_valid[idx]
+				if own_daily is not None:
+					daily = tuple(part[idx] for part in own_daily)
 				g, gv = (growth_t[idx], growth_valid[idx]) if growth_t is not None else (None, None)
 				e, ev = (end_t[idx], end_valid[idx]) if end_t is not None else (None, None)
 			else:  # (the NK2 stream's rows)
@@ -1718,14 +1720,15 @@ def calibration_mode(value):
 	return mode
 
 
-def horizon_terms(targets, growth_real, value_k, growth_k, log_phi, share_trust, calibrated=False):
+def horizon_terms(targets, growth_real, value_k, growth_k, log_phi, share_trust, calibrated=False, horizons=HORIZONS, readings=True):
 	"""The credit's two terms at each horizon of HORIZONS, [n, K] each, nan where the label is unknown: the share's real
 	change less its baseline (trust x V_k + (1 - trust) x the batch's mean, share_baseline's; calibrated: alpha + beta x
 	V_k) and the real log growth less its baseline (G_k's forecast whole; calibrated: alpha + beta x G_k). value_k,
 	growth_k: the heads' logits [n, K]. Readings for each term and horizon (rows where known): alpha, beta, the variance
 	ratio var(term) / var(real), rho (forecast against real) and s (the forecast's spread over the real's). calibrated:
 	calibration_mode's word ("growth": the growth terms fitted, the share terms on the trust). Whatever the mode, each
-	term also reads what the fit would give on the same rows (e5, 2026-11-19): fit_beta and fit_ratio."""
+	term also reads what the fit would give on the same rows (e5, 2026-11-19): fit_beta and fit_ratio. horizons: the
+	days the columns are (the belly credit's: every day +0..+D, its readings off)."""
 	mode = calibration_mode(calibrated)
 	device = value_k.device
 	real = torch.from_numpy(np.asarray(targets, dtype=np.float32)).to(device) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP
@@ -1733,7 +1736,7 @@ def horizon_terms(targets, growth_real, value_k, growth_k, log_phi, share_trust,
 	grown = (torch.from_numpy(np.asarray(growth_real, dtype=np.float32)).to(device) - log_phi.unsqueeze(1)).clamp(-GROWTH_CAP, GROWTH_CAP)
 	forecast = torch.sigmoid(growth_k.float()) * 2 * GROWTH_CAP - GROWTH_CAP
 	share, growth, stats = torch.empty_like(real), torch.empty_like(grown), {}
-	for k, h in enumerate(HORIZONS):
+	for k, h in enumerate(horizons):
 		for name, x, f, out in (("share", real[:, k], predicted[:, k], share), ("growth", grown[:, k], forecast[:, k], growth)):
 			fitted = calibrated_baseline(x, f)
 			if mode == "all" or (mode == "growth" and name == "growth"):
@@ -1745,6 +1748,8 @@ def horizon_terms(targets, growth_real, value_k, growth_k, log_phi, share_trust,
 			else:
 				b, alpha, beta = f, 0.0, 1.0
 			out[:, k] = x - b
+			if not readings:
+				continue
 			known = torch.isfinite(x) & torch.isfinite(f)
 			tag = f"credit_{name}{h}"
 			stats[f"{tag}_alpha"], stats[f"{tag}_beta"] = alpha, beta
@@ -1870,6 +1875,90 @@ def four_point(parts, end_part, weights, equalize=False, stats=None):
 		stats["credit_equalize_rounds"], stats["credit_equalize_clamped"] = rounds, float(clamped)
 	components = torch.where((total > 0).unsqueeze(1), components, torch.full_like(components, float("nan")))
 	return advantage, components
+
+
+BELLY_CLASS_MIN = 30  # (the belly credit's agreement table: a class of this many rows or more)
+
+
+def belly_gate(stats, weights, calibrated, ratio_max=1.2, share_trust=0.0, trust_floor=0.4, check=False):
+	"""(e5, 2026-11-20 07:04) the credit gate's table per day in the belly: for each day with weight, its weight and each
+	term's rho, s, variance ratio (the share's at the trust the run will use, max(trust, floor), as credit_gate_check's),
+	the fit's ratio and the rows; printed at the policy's first update. check: a weighted day's ratio above ratio_max
+	stops the run (CreditGateError) unless calibrated "all", as credit_gate_check does on the four points.
+	[(day, weight, share (rho, s, ratio, fit_ratio, n), growth (...))]."""
+	mode = calibration_mode(calibrated)
+	t = max(float(share_trust), float(trust_floor))
+	rows, bad = [], []
+	for k, w in enumerate(weights):
+		if w <= 0:
+			continue
+		cells = []
+		for name in ("share", "growth"):
+			tag = f"credit_{name}{k}"
+			rho, s_, ratio, fit, n = (stats.get(f"{tag}_{key}", float("nan")) for key in ("rho", "s", "var_ratio", "fit_ratio", "n"))
+			if name == "share" and mode != "all" and rho == rho and s_ == s_:
+				ratio = max(ratio, 1.0 - 2.0 * t * rho * s_ + t * t * s_ * s_) if ratio == ratio else 1.0 - 2.0 * t * rho * s_ + t * t * s_ * s_
+			if ratio == ratio and ratio > ratio_max:
+				bad.append((f"{name} day {k}", ratio))
+			cells.append((rho, s_, ratio, fit, int(n) if n == n else 0))
+		rows.append((k, float(w), cells[0], cells[1]))
+	if check:
+		print(f"campaign belly credit gate (the policy's first update, before any step; {mode}; the share terms at trust {t:.2f}): day weight | share rho s ratio fit n | growth rho s ratio fit n", flush=True)
+		for k, w, sh, gr in rows:
+			print(f"  {k:2d} {w:.3f} | " + " | ".join(f"{c[0]:+.3f} {c[1]:.2f} {c[2]:.2f} {c[3]:.2f} {c[4]}" for c in (sh, gr)), flush=True)
+		if bad and mode != "all":
+			raise CreditGateError(f"THE CREDIT GATE (the belly): the baselines add variance on {', '.join(f'{n} (ratio {v:.2f})' for n, v in bad)} (over {ratio_max}): stopped before the policy's first step; campaign.credit_calibrated=growth (or all) or the user's word")
+	return rows
+
+
+def belly_credit(parts, end_part, lam, end_share, stats=None):
+	"""The belly credit (config.credit_belly at the learner's B; e5 for the user, 2026-11-19 20:33, 2026-11-20 07:04): A = the sum over the row's known
+	days of w_k x part_k plus the end's weight x the end point, over the sum of those weights (a row lacking a day: that
+	day left out and its weights renormalized, as four_point; nan where nothing is known); real units, no standardizing
+	per day, one standardization after (as now). parts [n, days + 1]: each day's w(day) x the share's term + (1 - w(day))
+	x the growth's; end_part [n] (the week of V_end) or None. (A [n], components [n, days + 2]: each day's term of A and
+	the end's, 0 where unknown). stats: the weights in use (credit_belly_*), each day's rms share of A
+	(credit_belly_rms: a list, the end last)."""
+	from .belly import belly_weights, ninety_day
+
+	n, k = parts.shape
+	weights, tail = belly_weights(lam, k - 1, end_share)  # (the critic's weights at the same B: day by day to 1 - end_share, the end end_share)
+	last = min(ninety_day(lam, end_share), k - 1)
+	w = torch.tensor(weights, dtype=torch.float32, device=parts.device)
+	end_t = torch.from_numpy(np.asarray(end_part, dtype=np.float32)).to(parts.device) if end_part is not None else torch.full((n,), float("nan"), device=parts.device)
+	valid = torch.isfinite(parts) & (w > 0)
+	end_known = torch.isfinite(end_t) & (tail > 0)
+	total = (w * valid.float()).sum(dim=1) + tail * end_known.float()
+	day_terms = torch.where(valid, w * parts.nan_to_num(0.0), torch.zeros_like(parts)) / total.clamp(min=1e-12).unsqueeze(1)
+	end_term = torch.where(end_known, tail * end_t.nan_to_num(0.0), torch.zeros_like(end_t)) / total.clamp(min=1e-12)
+	components = torch.cat([day_terms, end_term.unsqueeze(1)], dim=1)
+	advantage = torch.where(total > 0, components.sum(dim=1), torch.full((n,), float("nan"), device=parts.device))
+	if stats is not None:
+		rows = total > 0
+		rms = components[rows].pow(2).mean(dim=0).sqrt() if int(rows.sum()) else torch.zeros(k + 1, device=parts.device)
+		stats.update({"credit_belly": float(lam), "credit_belly_last_day": last, "credit_belly_end_weight": tail, "credit_belly_weights": [round(v, 4) for v in weights[: last + 1]],
+			"credit_belly_rms": [round(float(v), 4) for v in (rms / rms.sum().clamp(min=1e-12))], "credit_belly_end_known": float(end_known.float().mean()),
+			"credit_belly_days_known": float(valid.any(dim=1).float().mean())})
+	return advantage, components
+
+
+def class_agreement(classes, game, columns, min_rows=BELLY_CLASS_MIN):
+	"""(e5's agreement reading) each class's mean and game-clustered t of each column ({name: [n] standardized credit},
+	nan rows left out): {class: {name: (mean, t, rows)}}, classes of min_rows or more."""
+	out = {}
+	for name, y in columns.items():
+		y = np.asarray(y, dtype=np.float64)
+		for cls in np.unique(classes):
+			m = (classes == cls) & np.isfinite(y)
+			if m.sum() < min_rows:
+				continue
+			v, g = y[m], game[m]
+			mean = v.mean()
+			codes, inverse = np.unique(g, return_inverse=True)
+			sums = np.bincount(inverse, weights=v - mean)
+			se = np.sqrt((sums ** 2).sum()) / len(v)
+			out.setdefault(str(cls), {})[name] = (float(mean), float(mean / se) if se > 0 else float("nan"), int(m.sum()))
+	return out
 
 
 def horizon_gradient_shares(model, out, batch, final, clip):
@@ -2087,7 +2176,7 @@ def ppo_update(
 	model, optimizer, decisions, targets, returns, config=CampaignConfig(), decode=None, device=torch.device("cpu"), lr_scale=1.0, weights=LabelConfig().weights, advantages=None,
 	growth=None, labels=None, end=None, foresight=None, growth_real=None, measure_noise=False, attributed=None, teacher=None, teacher_weight=None,
 	share_trust=1.0, head_scale=None, teacher_sets=None, loss_weights=None, streams=None, clips=None, privileged=None,
-	growth_trust=1.0, hidden=None, segment_k=None, critic=None, credit_gate=False,
+	growth_trust=1.0, hidden=None, segment_k=None, critic=None, credit_gate=False, daily_real=None, belly_value=None,
 ):
 	"""One update: config.passes over the decisions in minibatches of config.batch_size (each pass leaves out its
 	last partial one: fixed shapes for Apple's GPU), stopped by the KL control. targets [N, N_VALUE_OFFSETS]: the
@@ -2467,6 +2556,12 @@ def ppo_update(
 	# points 2, 5, 7 days and the end, each standardized, at config.credit_horizon_weights (four_point)
 	horizons = getattr(config, "credit_horizons", False) and config.credit == "schedule" and growth_real is not None
 	horizon_parts = horizon_components = horizon_final = horizon_known = None
+	# The belly credit (config.credit_belly: the learner's live lambda; e5 for the user, 2026-11-19 20:33): Poisson weights
+	# over the critic's daily heads in place of the four points; needs the daily labels of our rows and a daily critic
+	belly = float(belly_value) if getattr(config, "credit_belly", False) and belly_value is not None else 0.0  # (the learner's B: the critic's own)
+	belly_parts = belly_components = None
+	if belly > 0 and daily_real is not None and config.credit == "schedule" and crit is not None and "value_daily_logit" in c_out:
+		horizons = False
 	horizon_stats = {}
 	if config.credit == "schedule" and growth_real is not None:  # (config.credit: the share's weight grows by the day)
 		real7 = torch.from_numpy(np.asarray(growth_real, dtype=np.float32)[:, -1]).to(device)
@@ -2498,6 +2593,16 @@ def ppo_update(
 		# 	change = step_credit(change, share_forecast, step, day, share_step_trust, classes, price, config.outcome_share_min)
 		w = share_weight(day, side, config)
 		advantage = w * change + (1 - w) * grow  # (nan where a label is unknown: no credit)
+		if belly > 0 and daily_real is not None and crit is not None and "value_daily_logit" in c_out:  # (each day's terms at the critic's own daily V_k and G_k)
+			days = c_out["value_daily_logit"].shape[1]
+			d_share, d_grow, d_stats = horizon_terms(daily_real[0], daily_real[1], c_out["value_daily_logit"].float(), c_out["growth_daily_logit"].float(), log_phi, share_trust,
+				calibrated=getattr(config, "credit_calibrated", False), horizons=tuple(range(days)), readings=True)
+			belly_parts = w.unsqueeze(1) * d_share + (1 - w.unsqueeze(1)) * d_grow  # [n, days]
+			from .belly import belly_weights
+
+			# (the gate's table per day over the weighted days, kept apart from the credit line; checked at the first update)
+			horizon_stats["credit_belly_gate"] = belly_gate(d_stats, belly_weights(belly, days - 1, float(getattr(config, "credit_end_share", 0.10)))[0], getattr(config, "credit_calibrated", False),
+				float(getattr(config, "credit_gate_ratio", 1.2)), share_trust=float(share_trust), trust_floor=float(getattr(config, "trust_floor", 0.4)), check=credit_gate)
 		if horizons:  # (each horizon's terms at the critic's own V_k and G_k; the 7-day point as the line above when uncalibrated)
 			h_value, h_growth = (c_out["value_logit"].float(), c_out["growth_logit"].float()) if crit is not None else (value_all, growth_all)
 			h_share, h_grow, horizon_stats = horizon_terms(targets, growth_real, h_value, h_growth, log_phi, share_trust, calibrated=getattr(config, "credit_calibrated", False))
@@ -2526,15 +2631,18 @@ def ppo_update(
 			advantage = advantage - charged
 			if horizon_parts is not None:  # (the price stays on the 7-day point alone)
 				horizon_parts = torch.cat([horizon_parts[:, :2], (horizon_parts[:, 2] - charged).unsqueeze(1)], dim=1)
+			if belly_parts is not None:  # (on every day's term: once in A whatever the weights)
+				belly_parts = belly_parts - charged.unsqueeze(1)
 	type_parts = None  # (config.type_evidence: the 7-day credit as it enters the blend, the end credit, each standardized, the learner's reading)
 	if getattr(config, "type_evidence", False):
 		try:
 			type_parts = [standardized(advantage.detach().cpu().numpy().astype(np.float32)), np.full(len(decisions), np.nan, np.float32)]
 		except Exception as error:  # (a reading: never the update's end)
 			print(f"campaign: FAILURE: the type evidence's credit parts ({type(error).__name__}: {str(error)[:200]})", flush=True)
-	if end is not None and (end["weight"] > 0 or horizon_parts is not None):  # the policy's credit moves toward the end's as V_end proves itself
+	later = None
+	if end is not None and (end["weight"] > 0 or horizon_parts is not None or belly_parts is not None):  # the policy's credit moves toward the end's as V_end proves itself
 		turn = choices(decisions)["kind"] == c.DecisionKind.TURN
-		later = end_advantages(end_now.cpu().numpy(), end["step"], end["week"], end["real"], end["price"], turn, config.decision_price, end["outcome"], week_only=getattr(config, "end_week_share", -1.0) >= 1.0 or horizon_parts is not None)
+		later = end_advantages(end_now.cpu().numpy(), end["step"], end["week"], end["real"], end["price"], turn, config.decision_price, end["outcome"], week_only=getattr(config, "end_week_share", -1.0) >= 1.0 or horizon_parts is not None or belly_parts is not None)
 		end_credit_none = float(np.mean(~np.isfinite(later))) if len(later) else float("nan")  # (learner column end_credit_none)
 		if type_parts is not None:
 			try:
@@ -2546,13 +2654,17 @@ def ppo_update(
 		# in the learner, as the 7-day credit's check: the end credit is two thirds of the advantage, and no check saw it)
 		values = end_now.cpu().numpy()
 		end_step_error = np.where(end["step"] >= 0, values[np.maximum(end["step"], 0)] - end["real"], np.nan).astype(np.float32)
-		if horizon_parts is not None:  # (the four points, the end's the week of V_end: e5 2026-11-19)
+		if belly_parts is not None:  # (the belly: its tail on the week of V_end)
+			advantage, belly_components = belly_credit(belly_parts, later, belly, float(getattr(config, "credit_end_share", 0.10)), stats=horizon_stats)
+		elif horizon_parts is not None:  # (the four points, the end's the week of V_end: e5 2026-11-19)
 			advantage, horizon_components = four_point(horizon_parts, later, config.credit_horizon_weights, equalize=getattr(config, "credit_equalize", False), stats=horizon_stats)
 			horizon_known = torch.cat([torch.isfinite(horizon_parts), torch.isfinite(torch.from_numpy(np.asarray(later, dtype=np.float32)).to(device)).unsqueeze(1)], dim=1)
 		elif attributed is not None or config.credit == "schedule":  # (two units, log growth and share: each standardized before they mix)
 			advantage = torch.from_numpy(blend_credit(standardized(advantage.cpu().numpy()), standardized(later), end["weight"])).to(device)
 		else:
 			advantage = torch.from_numpy(blend_credit(advantage.cpu().numpy(), later, end["weight"])).to(device)
+	if belly_parts is not None and belly_components is None:  # (no end point: the days alone)
+		advantage, belly_components = belly_credit(belly_parts, None, belly, float(getattr(config, "credit_end_share", 0.10)), stats=horizon_stats)
 	if horizon_parts is not None and horizon_components is None:  # (no end point: the three day points)
 		advantage, horizon_components = four_point(horizon_parts, None, config.credit_horizon_weights, equalize=getattr(config, "credit_equalize", False), stats=horizon_stats)
 		horizon_known = torch.cat([torch.isfinite(horizon_parts), torch.zeros_like(horizon_parts[:, :1], dtype=torch.bool)], dim=1)
@@ -2595,6 +2707,23 @@ def ppo_update(
 	elif int(credited.sum()) > 1:
 		advantage = (advantage - advantage[credited].mean()) / (advantage[credited].std() + 1e-8)
 	advantage = torch.where(credited, advantage, torch.zeros_like(advantage))
+	if belly_components is not None and int(credited.sum()) > 1:  # (e5's agreement reading: each class at the mix against the longest known day and the week of V_end)
+		try:
+			known_days = torch.isfinite(belly_parts)
+			last_known = torch.where(known_days, torch.arange(belly_parts.shape[1], device=device).expand_as(belly_parts), torch.full_like(belly_parts, -1, dtype=torch.long)).amax(dim=1)
+			longest = torch.where(last_known >= 0, belly_parts.gather(1, last_known.clamp(min=0).unsqueeze(1)).squeeze(1), torch.full_like(advantage, float("nan")))
+			pick = lambda x: np.where(np.isfinite(x), (x - np.nanmean(x)) / (np.nanstd(x) + 1e-8), np.nan)  # noqa: E731
+			mix = np.where(credited.cpu().numpy(), advantage.detach().cpu().numpy(), np.nan)
+			ch = choices(decisions)
+			names = [a.name for a in c.ActionType]
+			classes = np.array([names[a] if k == c.DecisionKind.TURN and 0 <= a < len(names) else (f"EX_{names[a]}" if k == c.DecisionKind.EXCHANGE and 0 <= a < len(names) else f"K{int(k)}") for k, a in zip(ch["kind"], ch["action"])])
+			game = (np.asarray(streams[0]) // len(COLORS)) if streams is not None else np.arange(len(decisions))
+			columns = {"mix": mix, "longest": pick(longest.detach().cpu().numpy().astype(np.float64))}
+			if later is not None:
+				columns["end"] = pick(np.asarray(later, dtype=np.float64))
+			horizon_stats["credit_belly_agreement"] = class_agreement(classes, game, columns)
+		except Exception as error:  # (a reading: never the update's end)
+			print(f"campaign: FAILURE: the belly's agreement reading ({type(error).__name__}: {str(error)[:200]})", flush=True)
 	if horizon_known is not None and int(credited.sum()) > 1:  # (e5's item 5: a row near the end carries its known points at full size)
 		count = horizon_known.sum(dim=1)
 		all4, fewer = credited & (count == 4), credited & (count < 4)
@@ -2850,9 +2979,13 @@ def ppo_update(
 					critic_stats[f"critic_fixed_six_{tag}own_mean"], critic_stats[f"critic_fixed_end_{tag}own_mean"] = fixed_losses(out_rows, c_phi_all[rows], *args, config.growth_weight)
 				critic_stats["critic_rows_own"] = int(rows.numel())
 		else:
+			own_daily = None
+			if daily_real is not None and getattr(cm, "days", 0):  # (our own rows' daily labels for the critic's own steps: stage C)
+				td, gd = (torch.from_numpy(np.asarray(part, dtype=np.float32)).to(device) for part in daily_real)
+				own_daily = (td.nan_to_num(0.0), torch.isfinite(td).float(), gd.nan_to_num(0.0), torch.isfinite(gd).float())
 			critic_stats.update(train_critic(cm, crit, config, own_rows, c_hidden_all, c_phi_all, c_rivals, c_mask, c_share, targets_t, share_valid,
 				growth_t if growth is not None else None, growth_valid if growth is not None else None, end_t if end is not None else None, end_valid if end is not None else None,
-				head_w, lambda chunks: _prefetched(chunks, decode, device, fed, config.decode_threads), model_inputs, device))
+				head_w, lambda chunks: _prefetched(chunks, decode, device, fed, config.decode_threads), model_inputs, device, own_daily=own_daily))
 		del c_hidden_all, c_link_all, c_phi_all
 	if config.target_kl and steps:
 		if stopped:

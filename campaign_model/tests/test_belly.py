@@ -122,3 +122,122 @@ def test_the_bellys_loss_is_a_weighted_mean_on_todays_scale():
 	far = onesk.clone()
 	far[:, 4:] = 0  # (only days 0-3 known: the known days renormalized, the scale the same)
 	assert float(critic_loss(out, phi, t[:, :3], ones3, growth_abs[:, :3], ones3, end, ev, None, 0.5, daily=(t, far, growth_abs, far), belly=belly)) == pytest.approx(float(today), rel=1e-5)
+
+
+def test_the_belly_credit_weights_each_known_day_as_the_critic_and_renormalizes_a_row_short_of_days():
+	from campaign_model.train import belly_credit
+
+	n, k = 5, DAYS + 1
+	parts = torch.zeros(n, k)
+	parts[:, 3] = 1.0  # (a gain on day 3 alone)
+	parts[1, 6:] = float("nan")  # (near a capped end: days 6.. unknown)
+	parts[2] = float("nan")  # (nothing known)
+	end = np.array([0.0, 0.0, 2.0, 0.0, float("nan")], dtype=np.float32)
+	stats = {}
+	a, comps = belly_credit(parts, end, 3.0, 0.10, stats)
+	w, end_w = belly_weights(3.0, DAYS, 0.10)
+	assert float(a[0]) == pytest.approx(w[3])  # (every day and the end known: weight w_3 on the day-3 gain)
+	assert float(a[2]) == pytest.approx(2.0)  # (no day known: the end alone, renormalized)
+	assert float(a[4]) == pytest.approx(w[3] / sum(w))  # (no end: the days renormalized)
+	assert stats["credit_belly_weights"][:3] == [round(v, 4) for v in w[:3]] and stats["credit_belly_end_weight"] == pytest.approx(end_w)
+	assert len(stats["credit_belly_rms"]) == k + 1 and torch.allclose(comps[0].sum(), a[0])
+
+
+def test_an_update_in_belly_mode_credits_our_rows_by_the_daily_heads_reads_and_gates_per_day(capsys):
+	"""config.credit_belly with a daily critic: the credit from our rows' daily labels less the critic's daily baselines at
+	the learner's B, the readings (weights, each day's rms share, the gate's table per weighted day); at the first update
+	with credit_gate, a weighted day over credit_gate_ratio stops the run before any step."""
+	import copy
+
+	from campaign_model import constants as c
+	from campaign_model.config import CampaignConfig
+	from campaign_model.critic import Critic, critic_kwargs, critic_optimizer
+	from campaign_model.model import build_model
+	from campaign_model.model_v2 import PRIVILEGED_RIVALS
+	from campaign_model.tests.test_critic import SMALL
+	from campaign_model.tests.test_model_v2 import rich_inputs
+	from campaign_model.tests.test_train import decisions_for
+	from campaign_model.train import CreditGateError, model_kwargs, ppo_update
+
+	cfg = CampaignConfig(**SMALL, critic_net=True, batch_size=4, passes=1, critic_batch=4, value_weight=0.0, privileged_critic=False, credit="schedule", critic_days=DAYS, credit_belly=True)
+	torch.manual_seed(4)
+	policy = build_model(model_kwargs(cfg))
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	n = 12
+	x = rich_inputs(n, seed=4)
+	decisions = decisions_for(policy.eval(), x)
+	rng = np.random.default_rng(4)
+	targets = rng.uniform(0.3, 0.7, (n, c.N_VALUE_OFFSETS)).astype(np.float32)
+	growth = (np.log(1000.0) + rng.normal(0, 0.3, (n, c.N_VALUE_OFFSETS))).astype(np.float32)
+	daily_t = rng.uniform(0.3, 0.7, (n, DAYS + 1)).astype(np.float32)
+	daily_z = (np.log(1000.0) + rng.normal(0, 0.3, (n, DAYS + 1))).astype(np.float32)
+	daily_t[:3, 10:] = np.nan
+	none = {"rivals": np.full((n, PRIVILEGED_RIVALS), -1, np.int64), "present": np.zeros((n, PRIVILEGED_RIVALS), np.float32), "share_logit": np.zeros(n, np.float32)}
+	decode = lambda rows: {k: v[rows] for k, v in x.items()}  # noqa: E731
+
+	def run(config, gate=False, model=None):
+		m = model if model is not None else copy.deepcopy(policy)
+		crit = {"module": copy.deepcopy(critic), "optimizer": None, "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None}
+		crit["optimizer"] = critic_optimizer(crit["module"], config)
+		return m, ppo_update(m, torch.optim.Adam(m.parameters(), lr=1e-3), decisions, targets, None, config, decode=decode, growth=growth, growth_real=growth, labels=targets,
+			critic=crit, daily_real=(daily_t, daily_z), belly_value=3.0, credit_gate=gate)[0]
+
+	_, metrics = run(cfg)
+	assert metrics["credit_belly"] == 3.0 and metrics["credit_belly_last_day"] == 5 and len(metrics["credit_belly_rms"]) == DAYS + 2
+	gate = metrics["credit_belly_gate"]
+	assert [row[0] for row in gate] == [0, 1, 2, 3, 4, 5] and all(len(row[2]) == 5 for row in gate)
+	assert "credit_share2_var_ratio" not in metrics  # (the four points off: horizons replaced)
+	before = copy.deepcopy(policy)
+	with pytest.raises(CreditGateError, match="belly"):
+		run(dataclasses_replace(cfg, credit_gate_ratio=0.0), gate=True, model=before)
+	assert all(torch.equal(a, b) for a, b in zip(before.parameters(), policy.parameters()))  # (stopped before any step)
+	assert "campaign belly credit gate" in capsys.readouterr().out
+
+
+def dataclasses_replace(cfg, **kw):
+	import dataclasses
+
+	return dataclasses.replace(cfg, **kw)
+
+
+def test_our_own_rows_daily_labels_train_the_critics_daily_heads_and_stage_policy_holds_b():
+	"""Stage C's need (e5, 2026-11-20): our rows' daily labels reach the critic's own steps (a day inside the belly moves
+	on our rows alone, no pool); and with the critic frozen (campaign.stage "policy") the rule is fed nothing: B held."""
+	import copy
+	from types import SimpleNamespace
+
+	from campaign_model import constants as c
+	from campaign_model.config import CampaignConfig
+	from campaign_model.critic import Critic, critic_kwargs, critic_optimizer
+	from campaign_model.learner import CampaignLearner
+	from campaign_model.model import build_model
+	from campaign_model.model_v2 import PRIVILEGED_RIVALS
+	from campaign_model.tests.test_critic import SMALL
+	from campaign_model.tests.test_model_v2 import rich_inputs
+	from campaign_model.tests.test_train import decisions_for
+	from campaign_model.train import model_kwargs, ppo_update
+
+	cfg = CampaignConfig(**SMALL, critic_net=True, batch_size=4, passes=1, critic_batch=4, value_weight=0.0, privileged_critic=False, credit="schedule", critic_days=DAYS)
+	torch.manual_seed(6)
+	policy, critic = build_model(model_kwargs(cfg)), Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	n = 8
+	x = rich_inputs(n, seed=6)
+	decisions = decisions_for(policy.eval(), x)
+	rng = np.random.default_rng(6)
+	targets = rng.uniform(0.3, 0.7, (n, c.N_VALUE_OFFSETS)).astype(np.float32)
+	growth = (np.log(1000.0) + rng.normal(0, 0.3, (n, c.N_VALUE_OFFSETS))).astype(np.float32)
+	daily = (rng.uniform(0.2, 0.8, (n, DAYS + 1)).astype(np.float32), (np.log(1000.0) + rng.normal(0, 0.5, (n, DAYS + 1))).astype(np.float32))
+	none = {"rivals": np.full((n, PRIVILEGED_RIVALS), -1, np.int64), "present": np.zeros((n, PRIVILEGED_RIVALS), np.float32), "share_logit": np.zeros(n, np.float32)}
+	crit = {"module": critic, "optimizer": critic_optimizer(critic, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None, "belly": belly_weights(3.0, DAYS), "belly_value": 3.0}
+	before = copy.deepcopy(critic.head.direct.weight.detach())
+	ppo_update(policy, torch.optim.Adam(policy.parameters(), lr=1e-3), decisions, targets, None, cfg, decode=lambda rows: {k: v[rows] for k, v in x.items()},
+		growth=growth, growth_real=growth, labels=targets, critic=crit, daily_real=daily)
+	moved = (critic.head.direct.weight.detach() - before).abs().sum(dim=1)
+	assert float(moved[[0, 1, 3]].min()) > 0 and float(moved[12]) == 0.0  # (days 0, 1, 3 on our rows; day 12 outside the belly)
+	rule = BellyRule(belly=3.0, days=DAYS, window=2)
+	learner = SimpleNamespace(belly_rule=rule, version=5)
+	readings = {"critic_belly_readings": {"share": [0.8] * (DAYS + 1), "growth": [0.8] * (DAYS + 1), "end": 0.5}}
+	CampaignLearner.belly_observe(learner, dict(readings), judge=False)
+	assert rule.pending["end"] == []  # (stage policy: held)
+	CampaignLearner.belly_observe(learner, dict(readings), judge=True)
+	assert len(rule.pending["end"]) == 1

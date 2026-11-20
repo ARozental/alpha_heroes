@@ -1133,6 +1133,9 @@ class CampaignLearner:
 		sets = [] if getattr(self.config, "nk2_advice", 0) > 0 else None  # (the teacher's entries beyond the advice's: advice.teacher_sets)
 		decisions, targets, labels, growth, returns, advantages, errors, players, forecasts, row = [], [], [], [], [], [], [], [], [], Counter()
 		growth_real, attributed = [], {"share_now": [], "taken": []}
+		# (config.critic_days: our own rows' daily labels, for the belly's credit and the critic's own steps in stage C)
+		daily_days = int(getattr(self.config, "critic_days", 0) or 0) if getattr(self, "critic", None) is not None and (getattr(self.config, "credit_belly", False) or getattr(self.config, "stage", "joint") != "policy") else 0
+		daily_t, daily_z = [], []
 		privileged = [] if self.config.privileged_critic and getattr(self.model, "privileged", None) is not None and getattr(self, "critic", None) is None else None  # (privileged_rivals, each game's)
 		critic_parts, critic_rows = [], []  # (config.critic_net)
 		end = {"targets": [], "real": [], "step": [], "week": [], "price": []}
@@ -1206,6 +1209,11 @@ class CampaignLearner:
 			labels.append(t[fresh])
 			growth.append(grown[fresh])
 			growth_real.append(z[fresh])  # (the real log values, for loss_noise's growth credit)
+			if daily_days:
+				from .labels import daily_offsets
+
+				daily_t.append(share_change_labels(game, self.empire, offsets=daily_offsets(daily_days))[fresh])
+				daily_z.append(growth_labels(game, self.empire, offsets=daily_offsets(daily_days))[fresh])
 			returns.append((mixed - price)[fresh])
 			if self.config.credit == "attributed":  # (our share as the day starts, what we took: ppo_update makes the credit)
 				try:
@@ -1275,7 +1283,7 @@ class CampaignLearner:
 			out_of_memory = None
 			with self.model_lock:
 				try:
-					metrics, self.lr_scale = ppo_update(self.model, self.optimizer, decisions, targets, returns, replace(self.config, nk2_gather_weight=gather_weight, target_kl=self.config.target_kl * valve_k, **({"value_weight": 0.0, "privileged_critic": False} if getattr(self, "critic", None) is not None else {}), **({"passes": 0} if getattr(self.config, "stage", "joint") == "critic_own" else {})), critic=self._critic_batch(critic_parts, critic_rows) if getattr(self, "critic", None) is not None else None, device=self.device, lr_scale=self.lr_scale, weights=self.labels.weights, advantages=advantages, growth=growth, labels=labels, end=end, foresight=foresight, growth_real=np.concatenate(growth_real), attributed=attributed, teacher=self.teacher, teacher_weight=self.loss_weights()["teacher"], share_trust=self.trust(), growth_trust=self.grade_trust().get("G7", 0.0), teacher_sets=sets, loss_weights=self.loss_weights() if getattr(self.config, "loss_shares", False) else None, head_scale=self._head_scale() if getattr(self.config, "head_scale", False) else None, measure_noise=bool(self.config.noise_every) and self.version % self.config.noise_every == 0, streams=(np.concatenate(streams[0]), np.concatenate(streams[1])), clips=self.grad_clips if self.config.grad_clip_by_group else None, privileged={name: np.concatenate([part[name] for part in privileged]) for name in privileged[0]} if privileged else None, hidden=np.concatenate(hidden) if hidden else None, segment_k=self.segment_k if getattr(self.config, "credit_segments", False) else None, credit_gate=getattr(self.config, "credit_horizons", False) and getattr(self, "policy_updates", 0) == 0)
+					metrics, self.lr_scale = ppo_update(self.model, self.optimizer, decisions, targets, returns, replace(self.config, nk2_gather_weight=gather_weight, target_kl=self.config.target_kl * valve_k, **({"value_weight": 0.0, "privileged_critic": False} if getattr(self, "critic", None) is not None else {}), **({"passes": 0} if getattr(self.config, "stage", "joint") == "critic_own" else {})), critic=self._critic_batch(critic_parts, critic_rows) if getattr(self, "critic", None) is not None else None, device=self.device, lr_scale=self.lr_scale, weights=self.labels.weights, advantages=advantages, growth=growth, labels=labels, end=end, foresight=foresight, growth_real=np.concatenate(growth_real), daily_real=(np.concatenate(daily_t), np.concatenate(daily_z)) if daily_t else None, belly_value=self.belly_rule.belly if getattr(self, "belly_rule", None) is not None else None, attributed=attributed, teacher=self.teacher, teacher_weight=self.loss_weights()["teacher"], share_trust=self.trust(), growth_trust=self.grade_trust().get("G7", 0.0), teacher_sets=sets, loss_weights=self.loss_weights() if getattr(self.config, "loss_shares", False) else None, head_scale=self._head_scale() if getattr(self.config, "head_scale", False) else None, measure_noise=bool(self.config.noise_every) and self.version % self.config.noise_every == 0, streams=(np.concatenate(streams[0]), np.concatenate(streams[1])), clips=self.grad_clips if self.config.grad_clip_by_group else None, privileged={name: np.concatenate([part[name] for part in privileged]) for name in privileged[0]} if privileged else None, hidden=np.concatenate(hidden) if hidden else None, segment_k=self.segment_k if getattr(self.config, "credit_segments", False) else None, credit_gate=(getattr(self.config, "credit_horizons", False) or getattr(self.config, "credit_belly", False)) and getattr(self, "policy_updates", 0) == 0)
 				except torch.OutOfMemoryError as error:  # (handled below, once the error's frames, and their tensors, are gone)
 					import traceback
 
@@ -1319,6 +1327,7 @@ class CampaignLearner:
 						+ ", ".join(f"{name} {metrics[f'loop_share_{j + 1}']:.3f}" for j, name in enumerate(LOOP_TYPES))
 						+ f"), their mean advantage before the charge {metrics['loop_adv_before']:+.4f}; a pair's same-day repeat dialogs {loop_seen.get('repeat_dialogs', 0)}, "
 						+ f"not loops {loop_seen.get('repeat_not_loop', 0) / max(loop_seen.get('repeat_dialogs', 0), 1):.3f}, of those troops back to the last giver {loop_seen.get('repeat_not_loop_back', 0) / max(loop_seen.get('repeat_not_loop', 0), 1):.3f}", flush=True)
+				CampaignLearner.belly_observe(self, metrics, judge=getattr(self.config, "stage", "joint") != "policy")  # (the rule fed while the critic trains; B held in stage policy)
 				write_step_losses(self, metrics)  # (before the save: the checkpoint's step_counts include this update's steps; rehearsal 4 found them one update behind, so a restart's charts re-used its x)
 				self._save(self.out / "checkpoint_latest.pt")
 				stage = getattr(self.config, "stage", "joint")
@@ -1381,6 +1390,20 @@ class CampaignLearner:
 				if value == value:
 					self.writer.add_scalar(f"credit/{key[len('credit_'):]}", float(value), self.version)
 			print("campaign credit: " + "  ".join(f"{key[len('credit_'):]} {float(value):.4g}" for key, value in sorted(credit.items())), flush=True)
+		if isinstance(metrics, dict) and metrics.get("credit_belly_weights") is not None:  # (the belly's credit: its weights in use, each day's rms share of A, the agreement)
+			rms = metrics.get("credit_belly_rms") or []
+			print(f"campaign belly credit: B {metrics.get('credit_belly', float('nan')):.2f}, days 0..{metrics.get('credit_belly_last_day')} weights {metrics['credit_belly_weights']}, the end {metrics.get('credit_belly_end_weight', float('nan')):.2f}"
+				f"; each day's rms share of A {rms[: int(metrics.get('credit_belly_last_day', 0)) + 1]}, the end's {rms[-1] if rms else float('nan')}", flush=True)
+			for day, value in enumerate(rms[:-1]):
+				if value == value and value > 0:
+					self.writer.add_scalar(f"credit/belly_rms_day_{day:02d}", float(value), self.version)
+			if rms:
+				self.writer.add_scalar("credit/belly_rms_end", float(rms[-1]), self.version)
+			agree = metrics.get("credit_belly_agreement") or {}
+			if agree:
+				print("campaign belly agreement (mean (t) at the mix | the longest known day | the week of V_end): " + "  ".join(
+					f"{cls} " + " | ".join(f"{v[0]:+.3f}({v[1]:+.1f})" for v in (cols.get('mix', (float('nan'),) * 3), cols.get('longest', (float('nan'),) * 3), cols.get('end', (float('nan'),) * 3)))
+					for cls, cols in sorted(agree.items(), key=lambda kv: -kv[1].get('mix', (0, 0, 0))[2])[:12]), flush=True)
 		if isinstance(metrics, dict):
 			write_step_losses(self, metrics)
 		if getattr(self, "critic", None) is not None and isinstance(metrics, dict):  # (config.critic_net: the per-head charts, critic_heads/)
@@ -1915,14 +1938,16 @@ class CampaignLearner:
 
 		return {"belly": belly_weights(rule.belly, rule.days, rule.end_share), "belly_value": rule.belly}
 
-	def belly_observe(self, metrics):
+	def belly_observe(self, metrics, judge=True):
 		"""(config.critic_days) after a critic update: B as used on the charts (critic/poisson_parameter), this update's
-		daily held-out readings to the rule (a move: its line), and the belly's line."""
+		daily held-out readings to the rule (a move: its line), and the belly's line. judge False (campaign.stage
+		"policy": the critic frozen, its ruler cannot move; e5 2026-11-20): B held, charted, the rule fed nothing."""
 		rule = getattr(self, "belly_rule", None)
 		if rule is None or not isinstance(metrics, dict):
 			return
 		metrics["critic_poisson_parameter"] = rule.belly
-		line = rule.observe(metrics.pop("critic_belly_readings", None), self.version)
+		readings = metrics.pop("critic_belly_readings", None)
+		line = rule.observe(readings, self.version) if judge else None
 		if line:
 			print(f"campaign: {line} (v{self.version}; critic/poisson_parameter)", flush=True)
 		print(f"campaign belly: B {metrics['critic_poisson_parameter']:.2f}  total_loss_heldout {metrics.get('critic_total_loss_heldout', float('nan')):.4f} (visible {metrics.get('critic_total_loss_visible_heldout', float('nan')):.4f})"
