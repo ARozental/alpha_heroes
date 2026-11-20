@@ -241,3 +241,42 @@ def test_our_own_rows_daily_labels_train_the_critics_daily_heads_and_stage_polic
 	assert rule.pending["end"] == []  # (stage policy: held)
 	CampaignLearner.belly_observe(learner, dict(readings), judge=True)
 	assert len(rule.pending["end"]) == 1
+
+
+def test_a_window_counts_updates_when_the_held_outs_are_read_every_fifth_update():
+	"""(config.critic_heldout_every 5) the window is 20 UPDATES with 4 readings, judged on their medians; an update without
+	a reading is counted, nothing kept; a window with no reading is passed over; the count survives a restart."""
+	rule = BellyRule(belly=3.0, days=DAYS, window=20, patience=5)
+	for u in range(20):
+		rule.observe(flat() if u % 5 == 4 else None)
+	assert rule.windows == 1 and rule.best is not None and rule.count == 0
+	for u in range(7):
+		rule.observe(flat() if u % 5 == 4 else None)
+	again = BellyRule(**rule.state())
+	assert again.count == 7 and len(again.pending["end"]) == 1
+	for u in range(20):
+		rule.observe(None)  # (13 more updates end the window with its one reading; the next 7 begin another)
+	assert rule.windows == 2
+	empty = BellyRule(belly=3.0, days=DAYS, window=4)
+	for _ in range(4):
+		empty.observe(None)
+	assert empty.windows == 0 and empty.best is None  # (no reading: not judged)
+
+
+def test_the_ridge_reads_what_position_explains_out_of_fold_and_skill_is_the_critics_share_of_the_rest():
+	"""ridge_r2_daily: a day whose change position explains reads a high out-of-fold R^2, a noise day ~0; r2_days in real
+	units; skill = (R^2 critic - R^2 ridge) / (1 - R^2 ridge)."""
+	from campaign_model.train import r2_days, ridge_r2_daily
+
+	rng = np.random.default_rng(3)
+	n, k = 600, 4
+	X = rng.normal(size=(n, 14))
+	games = np.array([f"g{i % 60}" for i in range(n)], dtype=object)
+	share = np.stack([2 * X[:, 2] + rng.normal(0, 0.5, n), rng.normal(size=n), X[:, 3] + rng.normal(0, 1, n), rng.normal(size=n)], axis=1)
+	valid = np.ones((n, k))
+	ridge = ridge_r2_daily(X, games, np.arange(n), share, share, valid, valid)
+	assert ridge["share"][0] > 0.9 and abs(ridge["share"][1]) < 0.05 and 0.3 < ridge["share"][2] < 0.7
+	critic_r2 = r2_days(share, share * 0.0 + share[:, :1] * 0, valid)  # (a critic forecasting 0 everywhere: R^2 <= 0)
+	assert all(r <= 0.01 for r in critic_r2)
+	c, r = 0.5, 0.2
+	assert (c - r) / (1 - r) == pytest.approx(0.375)

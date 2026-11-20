@@ -213,4 +213,26 @@ def test_a_critic_only_update_with_daily_heads_trains_them_on_the_streams_daily_
 		assert f"critic/{name}" in tags and tracked(f"critic/{name}") == f"critic/{name}", name
 	assert tags["critic/poisson_parameter"][-1][1] == 3.0 and np.isfinite(tags["critic/total_loss_heldout"][-1][1])  # (a toy game's near-constant days: any finite value)
 	assert len(learner.belly_rule.pending["end"]) == 1 and tracked("critic_days/share_heldout_daily_03") == "critic_days/share_heldout_daily_03"
-	assert np.isfinite(float(last["critic_total_loss_heldout"])) and float(last["critic_poisson_parameter"]) == 3.0  # (V2..Vend by name go on)
+	assert np.isfinite(float(last["critic_total_loss_heldout"])) and float(last["critic_poisson_parameter"]) == 3.0
+	# (the skill reading: its ridge fitted on the first daily read and saved beside the held-out, the chart under its name)
+	assert "critic_skill_beyond_obvious_heldout" in last and tracked("critic/skill_beyond_obvious_heldout") == "critic/skill_beyond_obvious_heldout"  # (a toy held-out under 30 rows a day: nan, not charted)
+	assert (tmp_path / "nk2_heldout_daily_ridge.json").exists() and len(learner.ridge_daily["share"]) == DAYS + 1  # (V2..Vend by name go on)
+
+
+def test_a_progress_file_whose_rows_do_not_fit_its_header_is_kept_apart_and_a_new_one_begun(tmp_path):
+	"""(b1, 2026-11-20) joint10's file had a 28-field header over rows of 29 and 48 fields: extending its header in place
+	would mislabel them; such a file is renamed critic_progress_upto_v<last>.csv and a new one begun."""
+	from types import SimpleNamespace
+
+	from campaign_model import learner as L
+
+	learner = SimpleNamespace(out=tmp_path, version=9)
+	path = tmp_path / "critic_progress.csv"
+	old = ["version", "time", "seconds"] + ["x"] * 25
+	path.write_text(",".join(old) + "\n" + ",".join(["7"] + ["1"] * 28) + "\n" + ",".join(["8"] + ["1"] * 47) + "\n")
+	L.write_critic_progress(learner, {"critic_poisson_parameter": 3.25}, 2.0)
+	kept = tmp_path / "critic_progress_upto_v8.csv"
+	assert kept.exists() and len(kept.read_text().splitlines()) == 3
+	lines = path.read_text().splitlines()
+	assert lines[0] == ",".join(("version", "time", "seconds") + L.CRITIC_PROGRESS) and len(lines) == 2 and lines[1].split(",")[0] == "9"
+	assert L.CRITIC_PROGRESS.index("critic_fixed_six_pool_mean") > L.CRITIC_PROGRESS.index("nk2_over_memory")  # (every column ever added after the ones before it)

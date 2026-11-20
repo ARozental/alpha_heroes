@@ -367,6 +367,12 @@ class CampaignConfig:
 	# daily held-out (windows of belly_window updates: UP belly_step after belly_patience windows with no new best by
 	# belly_new_best, DOWN to the last B when R(B_prev) rises over its best by belly_down_rise two windows running, then no
 	# UP for belly_cooldown windows; never under belly_floor; at most the B whose 90% day is the critic's last)
+	# The held-out reads' cost (e5, 2026-11-20: the trainer the wall since the belly): the OLD held-out (charts only) read
+	# every Nth update (1 = every update; the daily one, the rule's, always every update), the old held-out's after-steps
+	# pass on or off, the rows a call of both
+	critic_heldout_old_every: int = 1
+	critic_heldout_after: bool = True
+	critic_heldout_chunk: int = 256
 	belly_start: float = 3.0
 	# The policy's credit at the same B (e5, 2026-11-20 07:04): Poisson day weights over our rows' daily gains less the
 	# critic's daily baselines, the end share on the week of V_end, one standardization (train.belly_credit); in place of

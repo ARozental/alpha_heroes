@@ -81,30 +81,37 @@ class BellyRule:
 	Never below `floor`. Before the first UP there is nothing to go down from. Nothing else moves it."""
 
 	def __init__(self, belly=3.0, days=28, end_share=0.10, growth_weight=0.5, window=20, patience=5, step=0.25, down_rise=0.02, cooldown=20, new_best=0.002,
-			floor=1.0, best=None, stale=0, prev=None, k_best=None, rises=0, cool=0, pending=None, windows=0, moves=None):
+			floor=1.0, best=None, stale=0, prev=None, k_best=None, rises=0, cool=0, pending=None, windows=0, moves=None, count=None):
 		self.belly, self.days, self.end_share, self.growth_weight = float(belly), int(days), float(end_share), float(growth_weight)
 		self.window, self.patience, self.step, self.down_rise, self.cooldown, self.new_best, self.floor = int(window), int(patience), float(step), float(down_rise), int(cooldown), float(new_best), float(floor)
 		self.best, self.stale, self.prev, self.k_best, self.rises, self.cool = best, int(stale), prev, k_best, int(rises), int(cool)
-		self.pending = pending if pending is not None else {key: [] for key in BELLY_KEYS}  # (this window's per-update readings)
+		self.pending = pending if pending is not None else {key: [] for key in BELLY_KEYS}  # (this window's readings)
+		# (the window's updates, counted apart from its readings: a window is 20 updates whatever reads them; e5 keeps the daily held-out read every update)
+		self.count = int(count) if count is not None else len(self.pending["end"])
 		self.windows, self.moves = int(windows), list(moves or [])
 		self.top = belly_max(self.days, self.end_share, self.step, self.floor)
 
 	def state(self):
 		return {"belly": self.belly, "days": self.days, "end_share": self.end_share, "growth_weight": self.growth_weight, "window": self.window, "patience": self.patience, "step": self.step,
 			"down_rise": self.down_rise, "cooldown": self.cooldown, "new_best": self.new_best, "floor": self.floor, "best": self.best, "stale": self.stale, "prev": self.prev,
-			"k_best": self.k_best, "rises": self.rises, "cool": self.cool, "pending": self.pending, "windows": self.windows, "moves": self.moves}
+			"k_best": self.k_best, "rises": self.rises, "cool": self.cool, "pending": self.pending, "windows": self.windows, "moves": self.moves, "count": self.count}
 
 	def r(self, readings, belly=None):
 		return ruler(readings, self.belly if belly is None else belly, self.days, self.end_share, self.growth_weight)
 
 	def observe(self, readings, version=None):
-		"""One update's readings ({"share": [days + 1], "growth": [days + 1], "end": float}, the daily held-out's unexplained
-		shares, nan where unknown). At a window's end: its medians judged; a move's line returned, else None."""
-		if readings is None:
+		"""One update (readings: {"share": [days + 1], "growth": [days + 1], "end": float}, the daily held-out's unexplained
+		shares, nan where unknown; None on an update that did not read the held-outs: counted, nothing kept). At a window's
+		end (window updates): the medians of its readings judged; a move's line returned, else None. A window with no
+		reading at all is passed over, not judged."""
+		self.count += 1
+		if readings is not None:
+			for key in BELLY_KEYS:
+				self.pending[key].append(readings.get(key))
+		if self.count < self.window:
 			return None
-		for key in BELLY_KEYS:
-			self.pending[key].append(readings.get(key))
-		if len(self.pending["end"]) < self.window:
+		self.count = 0
+		if not self.pending["end"]:
 			return None
 		medians = {key: np.nanmedian(np.asarray([np.asarray(v, dtype=np.float64) for v in self.pending[key]], dtype=np.float64), axis=0).tolist() if key != "end" else float(np.nanmedian(np.asarray(self.pending[key], dtype=np.float64)))
 			for key in BELLY_KEYS}

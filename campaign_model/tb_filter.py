@@ -19,6 +19,7 @@ WHITELIST = {
 	# (the belly, the user 2026-11-19 20:42: "a few top level things like parameter value and total critic loss"; the
 	# daily held-out's R(B) and flat mean, both heads; the daily fixed ruler)
 	**{f"critic/{name}": f"critic/{name}" for name in ("poisson_parameter", "total_loss_heldout", "total_loss_visible_heldout", "all_days_heldout", "all_days_visible_heldout",
+		"skill_beyond_obvious_heldout", "skill_beyond_obvious_visible_heldout",
 		"fixed_daily_pool", "fixed_daily_visible_pool", "fixed_daily_pool_heldout_daily")},
 	"critic/unexplained_pool_heldout_daily": "critic_fit/unexplained_pool_heldout_daily",
 	# (e5, 2026-11-19: unexplained_own reads the V7 forecasts' calibration, 1.5x too wide, and hides their ranking, corr

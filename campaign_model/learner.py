@@ -263,13 +263,16 @@ CRITIC_PROGRESS = (  # (critic_progress.csv's columns, campaign.stage "critic": 
 	"critic_rows_pool", "critic_steps_pool", "critic_loss_pool_mean", "critic_loss_visible_pool_mean", "critic_loss_pool_heldout", "critic_loss_visible_pool_heldout",
 	"critic_loss_pool_first", "critic_loss_pool_last", "critic_unexplained_pool", "critic_unexplained_pool_heldout", "critic_unexplained_visible_pool_heldout",
 	"critic_unexplained_pool_heldout_after", "critic_grad_pool", "critic_clipped_pool", "critic_oom_retries", "card_free_gb", "host_available_gb",
-	"critic_fixed_six_pool_mean", "critic_fixed_six_pool_heldout", "critic_fixed_six_visible_pool_mean", "critic_fixed_six_visible_pool_heldout", "critic_fixed_end_pool_mean", "critic_fixed_end_pool_heldout", "critic_fixed_end_visible_pool_mean", "critic_fixed_end_visible_pool_heldout",
 	"nk2_games_in", "nk2_dropped", "nk2_held_out", "nk2_games_per_minute", "nk2_buffer_before", "nk2_buffer_after", "nk2_rows_taken", "nk2_rows_wanted",
 	"nk2_over_memory",  # (a file written before it keeps its columns: new ones only after, the header extended in place)
+	# (the fixed ruler's: credit4 put them before nk2_games_in, so the file's rows changed layout under its header; moved here
+	# 2026-11-20 so every column ever added is after the ones before it)
+	"critic_fixed_six_pool_mean", "critic_fixed_six_pool_heldout", "critic_fixed_six_visible_pool_mean", "critic_fixed_six_visible_pool_heldout", "critic_fixed_end_pool_mean", "critic_fixed_end_pool_heldout", "critic_fixed_end_visible_pool_mean", "critic_fixed_end_visible_pool_heldout",
 	# (config.critic_days: the daily heads' fixed-ruler and held-out readings)
 	"critic_fixed_daily_pool_mean", "critic_fixed_daily_visible_pool_mean", "critic_fixed_daily_pool_heldout_daily", "critic_unexplained_pool_heldout_daily",
 	"critic_heads/unexplained_Vdays_heldout_daily", "critic_heads/unexplained_Gdays_heldout_daily",
 	"critic_poisson_parameter", "critic_total_loss_heldout", "critic_total_loss_visible_heldout", "critic_all_days_heldout", "critic_all_days_visible_heldout",
+	"critic_skill_beyond_obvious_heldout", "critic_skill_beyond_obvious_visible_heldout",
 )
 
 
@@ -338,12 +341,20 @@ def write_critic_progress(learner, metrics, seconds):
 		path = learner.out / "critic_progress.csv"
 		new = not path.exists()
 		header = ",".join(("version", "time", "seconds") + CRITIC_PROGRESS)
-		if not new:  # (columns added at the end since the file began: its header extended in place, the rows as they were)
+		if not new:
 			lines = path.read_text().splitlines()
-			if lines and lines[0] != header and header.startswith(lines[0] + ","):
-				part = path.with_suffix(".part")
-				part.write_text("\n".join([header] + lines[1:]) + "\n")
-				part.rename(path)
+			old = lines[0].split(",") if lines else []
+			if lines and lines[0] != header:
+				same_layout = all(len(line.split(",")) == len(old) for line in lines[1:])
+				if same_layout and header.startswith(lines[0] + ","):  # (columns added at the end since the file began: its header extended in place)
+					part = path.with_suffix(".part")
+					part.write_text("\n".join([header] + lines[1:]) + "\n")
+					part.rename(path)
+				else:  # (rows that do not fit their header: the file kept apart as it is, a new one begun; b1 2026-11-20)
+					last = lines[-1].split(",")[0] if len(lines) > 1 else "0"
+					path.rename(path.with_name(f"critic_progress_upto_v{last}.csv"))
+					new = True
+					print(f"campaign: critic_progress.csv's rows did not fit its header: kept as critic_progress_upto_v{last}.csv, a new file begun", flush=True)
 		with open(path, "a") as f:
 			if new:
 				f.write(header + "\n")
@@ -1327,6 +1338,7 @@ class CampaignLearner:
 						+ ", ".join(f"{name} {metrics[f'loop_share_{j + 1}']:.3f}" for j, name in enumerate(LOOP_TYPES))
 						+ f"), their mean advantage before the charge {metrics['loop_adv_before']:+.4f}; a pair's same-day repeat dialogs {loop_seen.get('repeat_dialogs', 0)}, "
 						+ f"not loops {loop_seen.get('repeat_not_loop', 0) / max(loop_seen.get('repeat_dialogs', 0), 1):.3f}, of those troops back to the last giver {loop_seen.get('repeat_not_loop_back', 0) / max(loop_seen.get('repeat_not_loop', 0), 1):.3f}", flush=True)
+				CampaignLearner.keep_ridge(self, metrics)
 				CampaignLearner.belly_observe(self, metrics, judge=getattr(self.config, "stage", "joint") != "policy")  # (the rule fed while the critic trains; B held in stage policy)
 				write_step_losses(self, metrics)  # (before the save: the checkpoint's step_counts include this update's steps; rehearsal 4 found them one update behind, so a restart's charts re-used its x)
 				self._save(self.out / "checkpoint_latest.pt")
@@ -1817,6 +1829,8 @@ class CampaignLearner:
 			self.nk2_heldout_batch = assemble(stream.heldout, rng=np.random.default_rng(0))
 		batch["pool_heldout"] = self.nk2_heldout_batch
 		batch["pool_heldout_daily"] = CampaignLearner.daily_heldout_batch(self)
+		if not CampaignLearner.heldout_due(self):  # (config.critic_heldout_old_every: the OLD held-out read every Nth update; the daily one, the rule's, every update)
+			batch["pool_heldout"] = None
 		batch.update(CampaignLearner.belly_inputs(self))
 		return batch
 
@@ -1841,11 +1855,17 @@ class CampaignLearner:
 			hosts = self.nk2_hosts = Counter()
 		hosts[str(item.get("host", "?"))] += 1  # (the games by machine since the last report: the stream's line)
 		keep = int(getattr(self.config, "nk2_keep_games", 0))
-		if keep and groups and self.nk2_stream.games_seen <= keep:  # (config.nk2_keep_games: the first games' groups as labelled, a ridge's rows)
+		folder = self.out / "nk2_kept" if keep else None
+		if keep and groups and getattr(self, "nk2_kept_count", None) is None:  # (the files already there: a restart goes on from them)
+			self.nk2_kept_count = len(list(folder.glob("groups_*.pkl"))) if folder.exists() else 0
+		if keep and groups and self.nk2_kept_count < keep:  # (config.nk2_keep_games: the run's first games' groups as labelled, a ridge's rows)
 			try:
-				folder = self.out / "nk2_kept"
 				folder.mkdir(parents=True, exist_ok=True)
-				with open(folder / f"groups_{item['key']}.pkl", "wb") as f:  # (one pickle a group, critic_store's old block format)
+				# (a game's key restarts with the process: the file stamped with this process's start, never overwritten; b1 2026-11-20)
+				stamp = getattr(self, "nk2_kept_stamp", None) or time.strftime("%Y%m%d-%H%M%S")
+				self.nk2_kept_stamp = stamp
+				self.nk2_kept_count += 1
+				with open(folder / f"groups_{stamp}_{item['key']}.pkl", "wb") as f:  # (one pickle a group, critic_store's old block format)
 					for group in groups:
 						pickle.dump(group, f, protocol=pickle.HIGHEST_PROTOCOL)
 			except Exception as error:  # noqa: BLE001 (a reading's rows: never the run's end)
@@ -1889,8 +1909,9 @@ class CampaignLearner:
 		if self.nk2_heldout_batch is None and self.nk2_stream.heldout:
 			self.nk2_heldout_batch = assemble(self.nk2_stream.heldout, rng=np.random.default_rng(0))
 		self.critic_oom = getattr(self, "critic_oom", None) or {"retries": 0}
-		crit = {"module": self.critic, "optimizer": self.critic_optimizer, "pool": pool, "pool_heldout": self.nk2_heldout_batch, "pool_heldout_daily": CampaignLearner.daily_heldout_batch(self), "oom": self.critic_oom,
-			**CampaignLearner.belly_inputs(self)}
+		due = CampaignLearner.heldout_due(self)  # (config.critic_heldout_old_every: the OLD held-out read every Nth update; the daily one, the rule's, every update)
+		crit = {"module": self.critic, "optimizer": self.critic_optimizer, "pool": pool, "pool_heldout": self.nk2_heldout_batch if due else None,
+			"pool_heldout_daily": CampaignLearner.daily_heldout_batch(self), "oom": self.critic_oom, **CampaignLearner.belly_inputs(self)}
 		updates = getattr(self, "head_scale_updates", 0)
 		scale = None
 		if getattr(self.config, "head_scale", False):
@@ -1904,6 +1925,7 @@ class CampaignLearner:
 			print(f"campaign critic update {self.version + 1}: out of GPU memory, its {len(groups)} game-days dropped: {str(error)[:300]}", flush=True)
 			return False
 		self.version += 1
+		CampaignLearner.keep_ridge(self, metrics)
 		CampaignLearner.belly_observe(self, metrics)
 		if metrics.get("head_var") is not None:
 			self.head_var, self.head_scale_updates = metrics.pop("head_var"), updates + 1
@@ -1928,15 +1950,41 @@ class CampaignLearner:
 		write_critic_progress(self, metrics, seconds)
 		return True
 
+	def heldout_due(self):
+		"""(config.critic_heldout_old_every, e5 2026-11-20: the trainer the wall since the belly) whether this update (self.version
+		+ 1) reads the OLD held-out (its charts only): every Nth, 1 = every update. The daily held-out, which the belly's rule
+		reads, is read every update (a window's median over 4 readings would put the rule on noise: e5)."""
+		every = max(1, int(getattr(self.config, "critic_heldout_old_every", 1) or 1))
+		return (int(getattr(self, "version", 0)) + 1) % every == 0
+
 	def belly_inputs(self):
 		"""(config.critic_days) the belly's day weights and end weight at the live B (belly.belly_weights) and B, for the
-		critic's loss and the charts; {} without a belly."""
+		critic's loss and the charts, and the skill reading's ridge (fitted once on the daily held-out: its file beside it);
+		{} without a belly."""
 		rule = getattr(self, "belly_rule", None)
 		if rule is None:
 			return {}
 		from .belly import belly_weights
 
-		return {"belly": belly_weights(rule.belly, rule.days, rule.end_share), "belly_value": rule.belly}
+		if getattr(self, "ridge_daily", None) is None and getattr(self, "out", None) is not None:
+			path = Path(self.out) / "nk2_heldout_daily_ridge.json"
+			if path.exists():
+				self.ridge_daily = json.loads(path.read_text())
+		return {"belly": belly_weights(rule.belly, rule.days, rule.end_share), "belly_value": rule.belly, "ridge_daily": getattr(self, "ridge_daily", None)}
+
+	def keep_ridge(self, metrics):
+		"""The skill reading's ridge a critic update fitted (its first daily held-out read): kept, and saved beside the
+		held-out (nk2_heldout_daily_ridge.json) so a restart reads it back."""
+		ridge = metrics.pop("ridge_daily", None) if isinstance(metrics, dict) else None
+		if ridge is None:
+			return
+		self.ridge_daily = ridge
+		try:
+			(Path(self.out) / "nk2_heldout_daily_ridge.json").write_text(json.dumps(ridge))
+			print("campaign: the skill reading's ridge on the daily held-out (position and momentum, 5 folds by game), R2 a day: share "
+				+ " ".join(f"{v:.3f}" for v in ridge["share"][:8]) + " ... growth " + " ".join(f"{v:.3f}" for v in ridge["growth"][:8]) + " ...", flush=True)
+		except Exception as error:  # noqa: BLE001
+			print(f"campaign: the skill ridge not saved ({type(error).__name__}: {str(error)[:120]})", flush=True)
 
 	def belly_observe(self, metrics, judge=True):
 		"""(config.critic_days) after a critic update: B as used on the charts (critic/poisson_parameter), this update's
@@ -1952,7 +2000,7 @@ class CampaignLearner:
 			print(f"campaign: {line} (v{self.version}; critic/poisson_parameter)", flush=True)
 		print(f"campaign belly: B {metrics['critic_poisson_parameter']:.2f}  total_loss_heldout {metrics.get('critic_total_loss_heldout', float('nan')):.4f} (visible {metrics.get('critic_total_loss_visible_heldout', float('nan')):.4f})"
 			f"  all_days_heldout {metrics.get('critic_all_days_heldout', float('nan')):.4f} (visible {metrics.get('critic_all_days_visible_heldout', float('nan')):.4f})"
-			f"  window {len(rule.pending['end'])}/{rule.window}, judged {rule.windows}, best R {rule.best if rule.best is not None else float('nan'):.4f}, no new best {rule.stale}"
+			f"  window {rule.count}/{rule.window} ({len(rule.pending['end'])} read), judged {rule.windows}, best R {rule.best if rule.best is not None else float('nan'):.4f}, no new best {rule.stale}"
 			+ (f", cool-down {rule.cool}" if rule.cool else "") + (f", B_prev {rule.prev:.2f} (its best {rule.k_best:.4f})" if rule.prev is not None else ""), flush=True)
 
 	def daily_heldout_batch(self):
@@ -2434,6 +2482,7 @@ CRITIC_CHARTS = (
 	# (the belly, the user's three charts on the daily held-out: B, R(B) of the outputs' unexplained shares, their flat mean)
 	("poisson_parameter", "critic_poisson_parameter"), ("total_loss_heldout", "critic_total_loss_heldout"), ("total_loss_visible_heldout", "critic_total_loss_visible_heldout"),
 	("all_days_heldout", "critic_all_days_heldout"), ("all_days_visible_heldout", "critic_all_days_visible_heldout"),
+	("skill_beyond_obvious_heldout", "critic_skill_beyond_obvious_heldout"), ("skill_beyond_obvious_visible_heldout", "critic_skill_beyond_obvious_visible_heldout"),
 	# (config.critic_days: the daily heads' fixed ruler on the stream's rows and the daily held-out, the latter's unexplained)
 	("fixed_daily_pool", "critic_fixed_daily_pool_mean"), ("fixed_daily_visible_pool", "critic_fixed_daily_visible_pool_mean"),
 	("fixed_daily_pool_heldout_daily", "critic_fixed_daily_pool_heldout_daily"), ("unexplained_pool_heldout_daily", "critic_unexplained_pool_heldout_daily"),

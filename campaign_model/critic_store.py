@@ -94,7 +94,7 @@ def assemble(groups, rivals_width=None, rng=None):
 
 	width = rivals_width or PRIVILEGED_RIVALS
 	rng = rng if rng is not None else np.random.default_rng()
-	decisions, train = [], []
+	decisions, train, games = [], [], []
 	parts = {"rivals": [], "present": [], "share_logit": [], "targets": [], "growth": [], "end": []}
 	groups = list(groups)
 	daily = next((g["targets_daily"].shape[1] for g in groups if "targets_daily" in g), 0)  # (the daily heads' width; a group without them: nan)
@@ -103,6 +103,7 @@ def assemble(groups, rivals_width=None, rng=None):
 	for g in (choose(g, rng) for g in groups):
 		base, k, m = len(decisions), g["trained"], len(g["rows"])
 		decisions += g["rows"]
+		games += [str(g["game"])] * m  # (each row's game: the skill reading's momentum and folds)
 		train += range(base, base + k)
 		rivals = np.full((m, width), -1, np.int64)
 		rivals[:k] = np.where(g["rivals"] >= 0, g["rivals"] + base, -1)
@@ -125,4 +126,4 @@ def assemble(groups, rivals_width=None, rng=None):
 			parts[name].append(value)
 	if not decisions:
 		return None
-	return {"decisions": decisions, "train": np.asarray(train, np.int64), **{name: np.concatenate(values) for name, values in parts.items()}}
+	return {"decisions": decisions, "train": np.asarray(train, np.int64), "games": np.asarray(games, dtype=object), **{name: np.concatenate(values) for name, values in parts.items()}}

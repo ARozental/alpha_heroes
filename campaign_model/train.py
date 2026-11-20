@@ -30,7 +30,7 @@ import random
 import threading
 import time
 import traceback
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 
 import numpy as np
 import torch
@@ -1289,6 +1289,76 @@ def fixed_daily(out, phi, daily, growth_weight):
 		return float((mean(share, sv) + growth_weight * mean(grown, gv)) / (1.0 + growth_weight))
 
 
+SKILL_FOLDS = 5  # (the ridge's folds by game: each row's forecast from the folds that do not hold its game)
+
+
+def skill_features(pool, share_logit, log_phi, players):
+	"""(the skill reading; e5 2026-11-19 ASK 4's yardstick) each held-out row's position and momentum [m, 14]: day, share,
+	its logit, our log value, the players, our rank by share that day, the share's and the value's change over the last 2
+	and 5 days (from the same player's rows in the held-out), and 4 flags where a change is unknown. share_logit, log_phi,
+	players: numpy [m] (the true share's logit as the day began, the critic's Phi, g_players)."""
+	m = len(pool["decisions"])
+	trained = set(int(i) for i in pool["train"])
+	games = pool.get("games")
+	at = defaultdict(dict)
+	for i in trained:
+		d = pool["decisions"][i]
+		at[(games[i], d.color)][int(d.day)] = (float(share_logit[i]), float(log_phi[i]))
+	by_day = defaultdict(list)
+	for (g, _), days in at.items():
+		for day, (s_, _) in days.items():
+			by_day[(g, day)].append(s_)
+	X = np.zeros((m, 14))
+	for i in range(m):
+		d = pool["decisions"][i]
+		g, day = games[i], int(d.day)
+		s0, v0 = float(share_logit[i]), float(log_phi[i])
+		past = at.get((g, d.color), {})
+		ds = [s0 - past[day - k][0] if day - k in past else np.nan for k in (2, 5)]
+		dv = [v0 - past[day - k][1] if day - k in past else np.nan for k in (2, 5)]
+		raw = [day, 1 / (1 + np.exp(-s0)), s0, v0, float(players[i]), float(sum(1 for x in by_day[(g, day)] if x > s0))] + ds + dv
+		X[i] = [0.0 if not np.isfinite(x) else x for x in raw] + [float(not np.isfinite(x)) for x in raw[6:]]
+	return X
+
+
+def r2_days(real, predicted, valid):
+	"""Each day's R^2 [days + 1] in real units over its valid rows (numpy); nan with fewer than 30."""
+	out = []
+	for k in range(real.shape[1]):
+		v = valid[:, k] > 0
+		if v.sum() < 30:
+			out.append(float("nan"))
+			continue
+		y, p = real[v, k], predicted[v, k]
+		out.append(float(1 - ((y - p) ** 2).sum() / max(((y - y.mean()) ** 2).sum(), 1e-12)))
+	return out
+
+
+def ridge_r2_daily(X, games, rows, share_real, growth_real, share_valid, growth_valid, alpha=1.0):
+	"""(the skill reading) the ridge on X's position and momentum, SKILL_FOLDS folds by game, each row's forecast from the
+	folds without its game: its R^2 a day for share and growth on `rows` (the held-out's trained rows). Fitted once a
+	held-out and kept (learner: nk2_heldout_daily_ridge.json)."""
+	import zlib
+
+	fold = np.array([zlib.crc32(str(g).encode()) % SKILL_FOLDS for g in games[rows]])
+	Xr = X[rows]
+	result = {}
+	for name, real, valid in (("share", share_real, share_valid), ("growth", growth_real, growth_valid)):
+		pred = np.full_like(real, np.nan)
+		for k in range(real.shape[1]):
+			ok = valid[:, k] > 0
+			for f in range(SKILL_FOLDS):
+				tr, te = ok & (fold != f), ok & (fold == f)
+				if tr.sum() < 30 or te.sum() == 0:
+					continue
+				mu, sd = Xr[tr].mean(axis=0), Xr[tr].std(axis=0) + 1e-9
+				A = np.c_[np.ones(tr.sum()), (Xr[tr] - mu) / sd]
+				w = np.linalg.solve(A.T @ A + alpha * np.eye(A.shape[1]), A.T @ real[tr, k])
+				pred[te, k] = np.c_[np.ones(te.sum()), (Xr[te] - mu) / sd] @ w
+		result[name] = r2_days(real, np.nan_to_num(pred), valid * np.isfinite(pred))
+	return result
+
+
 def critic_daily_fit(out, rows, phi, daily):
 	"""(config.critic_days) each daily head's fresh excess loss over a constant guess's on these rows ({"share": [days + 1],
 	"growth": [...]}, nan where a day has no row), and their means: the daily held-out's readings."""
@@ -1410,10 +1480,46 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		if not head:
 			stats["critic_belly_readings"] = readings
 
+	ridge_cache = {"ridge": crit.get("ridge_daily")}  # (the skill reading's ridge: fitted once a held-out, the learner keeps it)
+
+	def skill_charts(head, out_h, held, h_t, h_phi, h_players):
+		"""(e5 for the user, 2026-11-20: "is the critic learning what matters") on the daily held-out's trained rows, each
+		day's skill beyond the obvious: (R^2 critic - R^2 ridge) / (1 - R^2 ridge), R^2 in REAL units (the share's logit
+		change, the log growth over our value at the decision; not the unexplained share), the ridge on position and
+		momentum (ridge_r2_daily, fitted once); critic/skill_beyond_obvious_<head>heldout = their mean over the days with
+		weight at B, w_k x (share + g growth) / (1 + g); 0 = no better than position and momentum, higher is better."""
+		if belly_value is None:
+			return
+		from .belly import belly_weights
+
+		rows = np.asarray(held["train"], dtype=np.int64)
+		r_t = torch.as_tensor(rows, device=h_phi.device)
+		log_phi = h_phi[r_t].double().clamp(min=PHI_FLOOR).log()
+		share_real = (h_t["targets_daily"][r_t].double() * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP).cpu().numpy()
+		growth_real = (h_t["growth_daily"][r_t].double() - log_phi.unsqueeze(1)).clamp(-GROWTH_CAP, GROWTH_CAP).cpu().numpy()
+		sv, gv = h_t["share_daily_valid"][r_t].cpu().numpy(), h_t["growth_daily_valid"][r_t].cpu().numpy()
+		if ridge_cache["ridge"] is None:
+			X = skill_features(held, h_t["share_logit"].float().cpu().numpy(), h_phi.double().clamp(min=PHI_FLOOR).log().cpu().numpy(), h_players.cpu().numpy())
+			ridge_cache["ridge"] = ridge_r2_daily(X, held["games"], rows, share_real, growth_real, sv, gv)
+			stats["ridge_daily"] = ridge_cache["ridge"]
+		ridge = ridge_cache["ridge"]
+		share_pred = (torch.sigmoid(out_h["value_daily_logit"][r_t].double()) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP).cpu().numpy()
+		growth_pred = (torch.sigmoid(out_h["growth_daily_logit"][r_t].double()) * 2 * GROWTH_CAP - GROWTH_CAP).cpu().numpy()
+		skill = {}
+		for name, real, pred, valid in (("share", share_real, share_pred, sv), ("growth", growth_real, growth_pred, gv)):
+			critic_r2 = r2_days(real, pred, valid)
+			skill[name] = [(c - r) / (1 - r) if c == c and r == r and r < 1 else float("nan") for c, r in zip(critic_r2, ridge[name])]
+		weights, _ = belly_weights(float(belly_value), len(skill["share"]) - 1, float(getattr(config, "belly_end_share", 0.10)))
+		g = float(config.growth_weight)
+		parts = [(w, (s_ + g * gr) / (1 + g)) for w, s_, gr in zip(weights, skill["share"], skill["growth"]) if w > 0 and s_ == s_ and gr == gr]
+		stats[f"critic_skill_beyond_obvious_{head}heldout"] = sum(w * v for w, v in parts) / sum(w for w, _ in parts) if parts else float("nan")
+		if not head:
+			stats["critic_days_skill_share"], stats["critic_days_skill_growth"] = skill["share"], skill["growth"]
+
 	def read_heldout(held, suffix, heads_name):
 		"""A held-out block's readings before the steps (the critic never trains on it): unexplained, each head's, the loss;
 		the visible head's the same; under critic_*_pool_heldout<suffix> (the NK2 stream's held-out: "")."""
-		h_t, h_hidden, h_phi, _, h_m, h_players = pool_states(cm, held, device, config, oom=crit.get("oom"), players=True, chunk=128 if thin else 256)
+		h_t, h_hidden, h_phi, _, h_m, h_players = pool_states(cm, held, device, config, oom=crit.get("oom"), players=True, chunk=128 if thin else int(getattr(config, "critic_heldout_chunk", 256) or 256))
 		h_out = critic_outputs(cm, h_hidden, h_phi, h_t["rivals"], h_t["mask"], h_t["share_logit"].float())
 		h_rows = torch.arange(h_m, device=device)
 		stats[f"critic_unexplained_pool_heldout{suffix}"] = critic_unexplained(h_out, h_rows, h_t["targets"], h_t["share_valid"])
@@ -1428,6 +1534,8 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		if h_daily is not None:  # (each daily head's unexplained share, and their means: the fixed-ruler's daily series)
 			fits = critic_daily_fit(h_out, h_rows, h_phi, h_daily)
 			belly_charts("", fits, fit.get("Vend", float("nan")), suffix)
+			if suffix == "_daily" and "games" in held:
+				skill_charts("", h_out, held, h_t, h_phi, h_players)
 			stats[f"critic_fixed_daily_pool_heldout{suffix}"] = fixed_daily(h_out, h_phi, h_daily, config.growth_weight)
 			for name, letter in (("share", "V"), ("growth", "G")):
 				kept = [v for v in fits[name] if v == v]
@@ -1442,6 +1550,8 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 				stats[f"critic_loss_visible_pool_heldout{suffix}"] = float(critic_loss(h_free, h_phi, h_t["targets"], h_t["share_valid"], *h_args, head_w, config.growth_weight, share_now=h_sl, daily=h_daily, belly=belly if h_daily is not None else None))
 				if h_daily is not None and "value_daily_logit" in h_free:
 					belly_charts("visible_", critic_daily_fit(h_free, h_rows, h_phi, h_daily), free_fit.get("Vend", float("nan")), suffix)
+					if suffix == "_daily" and "games" in held:
+						skill_charts("visible_", h_free, held, h_t, h_phi, h_players)
 				stats[f"critic_fixed_six_visible_pool_heldout{suffix}"], stats[f"critic_fixed_end_visible_pool_heldout{suffix}"] = fixed_losses(h_free, h_phi, h_t["targets"], h_t["share_valid"], *h_args, config.growth_weight)
 		stats[f"critic_rows_pool_heldout{suffix}"] = int(h_m)
 
@@ -1575,7 +1685,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			if name in ("own", "pool"):
 				stats[f"critic_steps_{name}"] = len(values)
 				stats[f"critic_pass_{name}"] = [round(v, 4) for v in values]  # (each minibatch's loss in order: the log's pass line)
-	if heldout is not None and len(heldout["decisions"]) and not thin:  # (the held-out tenth again after the steps: does the pass's gain reach games it never saw?)
+	if heldout is not None and len(heldout["decisions"]) and not thin and getattr(config, "critic_heldout_after", True):  # (the held-out tenth again after the steps: does the pass's gain reach games it never saw? off: e5 2026-11-20, its one reading not worth a pass)
 		h_t, h_hidden, h_phi, _, h_m = pool_states(cm, heldout, device, config, oom=crit.get("oom"))
 		h_out = critic_outputs(cm, h_hidden, h_phi, h_t["rivals"], h_t["mask"], h_t["share_logit"].float())
 		stats["critic_unexplained_pool_heldout_after"] = critic_unexplained(h_out, torch.arange(h_m, device=device), h_t["targets"], h_t["share_valid"])
