@@ -201,3 +201,23 @@ def test_one_input_on_a_device_is_that_input_of_them_all():
 	every = inputs_on_device(wire)
 	for name, *_ in IN_LAYOUT:
 		assert torch.equal(input_on_device(wire, name), every[name]), name
+
+
+def test_the_teachers_shadow_messages_are_set_aside_never_decisions():
+	"""config.nk2_teacher_shadow (a test): the client's draw beside every record, "<COLOR>~kept" its records and
+	"<COLOR>:keep" its serials a day: collect keeps them in game.shadow; the decisions are every record's alone."""
+	x = random_inputs(3, seed=4)
+	game = collect({"g:RED": [message(x, 3)], "g:RED~kept": [message(x, 2)], "g:RED:keep": [b"[[1, [1, 3]]]"], "g:ledger": [b'{"day": 1}']})
+	assert len(game.decisions) == 3 and game.damaged == 0 and set(game.ledgers) == {1}
+	assert set(game.shadow) == {"RED~kept", "RED:keep"} and game.shadow["RED:keep"] == [b"[[1, [1, 3]]]"]
+
+
+def test_the_teachers_draw_settings_come_from_the_config_and_the_games_seed():
+	"""config.nk2_teacher_keep r: the client's environment (r, a seed from the game's, the shadow switch); 0: nothing."""
+	from campaign_model.config import CampaignConfig
+	from campaign_model.play import teacher_keep_settings
+
+	assert teacher_keep_settings(CampaignConfig(), 5) == ()
+	on = dict(teacher_keep_settings(CampaignConfig(nk2_teacher_keep=2), 5))
+	assert on == {"ALPHA_MAP_TEACHER_KEEP": "2", "ALPHA_MAP_TEACHER_SEED": str(5 * 7919 + 23), "ALPHA_MAP_TEACHER_SHADOW": "0"}
+	assert dict(teacher_keep_settings(CampaignConfig(nk2_teacher_keep=2, nk2_teacher_shadow=True), 5))["ALPHA_MAP_TEACHER_SHADOW"] == "1"

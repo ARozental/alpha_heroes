@@ -810,7 +810,8 @@ std::string AlphaMapAI::teacherJson() const
 	std::string unmatched;
 	for(const auto & [kind, count] : teacherUnmatched)
 		unmatched += (unmatched.empty() ? "\"" : ", \"") + kind + "\": " + std::to_string(count);
-	return ", \"teacher\": {\"matched\": " + std::to_string(teacherMatched) + ", \"approximate\": " + std::to_string(teacherApproximate) + ", \"unmatched\": {" + unmatched + "}}";
+	const auto keep = teacherKeep > 0 ? ", \"keep\": {\"r\": " + std::to_string(teacherKeep) + ", \"days\": " + std::to_string(keepDays) + ", \"seen\": " + std::to_string(keepSeenAll) + ", \"kept\": " + std::to_string(keepKeptAll) + "}" : std::string();
+	return ", \"teacher\": {\"matched\": " + std::to_string(teacherMatched) + ", \"approximate\": " + std::to_string(teacherApproximate) + ", \"unmatched\": {" + unmatched + "}" + keep + "}";
 }
 
 void AlphaMapAI::noEffect(const Choice & choice)
@@ -832,19 +833,34 @@ void AlphaMapAI::sendRecords(bool final)
 	if(recordSocket.empty())
 		return;
 	std::vector<Record> pending;
+	std::vector<Record> shadowKept; // (ALPHA_MAP_TEACHER_SHADOW: the draw's records beside every record)
+	std::string shadowSerials;
 	std::vector<std::string> fought;
 	{
 		std::scoped_lock lock(recordsMutex);
 		if(final && done)
 			return; // sent already
-		pending.swap(records);
+		if(teacherKeep > 0) // (the teacher's day draws: only finished days go, every one at the end)
+		{
+			if(final || cb->getDate(Date::DAY) != keepDay)
+				closeKeepDay();
+			if(keepShadow)
+			{
+				shadowKept.swap(keptDone);
+				shadowSerials.swap(keptSerials);
+			}
+			else
+				pending.swap(keptDone);
+		}
+		if(teacherKeep <= 0 || keepShadow)
+			pending.swap(records);
 		fought.swap(battles);
 		done = done || final;
 	}
 	const auto color = boost::to_upper_copy(playerID.toString());
 	try
 	{
-		if(!pending.empty())
+		if(!pending.empty() || !shadowKept.empty())
 		{
 			// "AMZ2" (ALPHA_MAP_RECORD_FORMAT=2, asked by a trainer that reads it): the count, then each decision
 			// (campaign_model/records.py) with its inputs zlib-compressed on their own at level 1, which the trainer keeps as
@@ -898,34 +914,43 @@ void AlphaMapAI::sendRecords(bool final)
 				packed.resize(size);
 				return packed;
 			};
-			std::string payload;
-			if(recordsPerDecision)
+			auto pack = [&](const std::vector<Record> & list)
 			{
-				payload = "AMZ2";
-				put<uint32_t>(payload, static_cast<uint32_t>(pending.size()));
-				for(const auto & r : pending)
+				std::string payload;
+				if(recordsPerDecision)
 				{
-					header(payload, r);
-					const auto packed = deflate(r.inputs);
-					put<uint32_t>(payload, static_cast<uint32_t>(packed.size()));
-					payload += packed;
+					payload = "AMZ2";
+					put<uint32_t>(payload, static_cast<uint32_t>(list.size()));
+					for(const auto & r : list)
+					{
+						header(payload, r);
+						const auto packed = deflate(r.inputs);
+						put<uint32_t>(payload, static_cast<uint32_t>(packed.size()));
+						payload += packed;
+					}
 				}
-			}
-			else
-			{
-				std::string raw = "AMR1";
-				put<uint32_t>(raw, static_cast<uint32_t>(pending.size()));
-				for(const auto & r : pending)
+				else
 				{
-					header(raw, r);
-					raw += r.inputs;
+					std::string raw = "AMR1";
+					put<uint32_t>(raw, static_cast<uint32_t>(list.size()));
+					for(const auto & r : list)
+					{
+						header(raw, r);
+						raw += r.inputs;
+					}
+					payload = "AMZ1";
+					put<uint32_t>(payload, static_cast<uint32_t>(raw.size()));
+					payload += deflate(raw);
 				}
-				payload = "AMZ1";
-				put<uint32_t>(payload, static_cast<uint32_t>(raw.size()));
-				payload += deflate(raw);
-			}
-			sendToRecordServer(recordSocket, gameKey + ":" + color + "#" + std::to_string(recordsSent++), payload);
+				return payload;
+			};
+			if(!pending.empty())
+				sendToRecordServer(recordSocket, gameKey + ":" + color + "#" + std::to_string(recordsSent++), pack(pending));
+			if(!shadowKept.empty()) // (ALPHA_MAP_TEACHER_SHADOW: the draw's records, apart; campaign_model/records.collect sets them aside)
+				sendToRecordServer(recordSocket, gameKey + ":" + color + "~kept#" + std::to_string(keptSent++), pack(shadowKept));
 		}
+		if(!shadowSerials.empty()) // (and the serials it kept a day: [[day, [serial, ...]], ...])
+			sendToRecordServer(recordSocket, gameKey + ":" + color + ":keep#" + std::to_string(keptSent), "[" + shadowSerials + "]");
 		for(const auto & battleJson : fought) // (after the records: the decisions they point to are in)
 			sendToRecordServer(recordSocket, gameKey + ":" + color + ":battle#" + std::to_string(battlesSent++), battleJson);
 		if(final)

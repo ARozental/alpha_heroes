@@ -40,7 +40,70 @@ void AlphaMapAI::initTeacher(std::shared_ptr<Environment> environmentPtr, std::s
 	recordsPerDecision = environment("ALPHA_MAP_RECORD_FORMAT", "1") == "2";
 	gameKey = sessionKey(environment("ALPHA_MAP_GAME_KEY", "game"));
 	dayCap = std::stoi(environment("ALPHA_MAP_DAYS", "0"));
-	logAi->info("AlphaMapAI %s: recording Nullkiller2 as the teacher, day cap %d", playerID.toString(), dayCap);
+	teacherKeep = std::max(0, std::stoi(environment("ALPHA_MAP_TEACHER_KEEP", "0")));
+	keepShadow = teacherKeep > 0 && environment("ALPHA_MAP_TEACHER_SHADOW", "0") == "1";
+	keepRng.seed(std::stoull(environment("ALPHA_MAP_TEACHER_SEED", "0")) * 1000003ULL + static_cast<uint64_t>(playerID.getNum()));
+	logAi->info("AlphaMapAI %s: recording Nullkiller2 as the teacher, day cap %d, records kept a day %d%s", playerID.toString(), dayCap, teacherKeep, keepShadow ? " (shadow: every record too)" : "");
+}
+
+int AlphaMapAI::keepSlot(int today)
+{
+	if(teacherKeep <= 0)
+		return -2;
+	if(today != keepDay)
+	{
+		closeKeepDay();
+		keepDay = today;
+		keepSeen = 0;
+		++keepDays;
+	}
+	++keepSeen;
+	++keepSeenAll;
+	if(keepSeen <= teacherKeep)
+		return keepSeen - 1;
+	const int j = std::uniform_int_distribution<int>(1, keepSeen)(keepRng);
+	return j <= teacherKeep ? j - 1 : -1;
+}
+
+void AlphaMapAI::closeKeepDay()
+{
+	if(keptToday.empty())
+		return;
+	std::sort(keptToday.begin(), keptToday.end(), [](const Record & a, const Record & b) { return a.serial < b.serial; });
+	if(keepShadow)
+	{
+		std::string serials;
+		for(const auto & r : keptToday)
+			serials += (serials.empty() ? "" : ", ") + std::to_string(r.serial);
+		keptSerials += (keptSerials.empty() ? "[" : ", [") + std::to_string(keepDay) + ", [" + serials + "]]";
+	}
+	keepKeptAll += static_cast<int64_t>(keptToday.size());
+	for(auto & r : keptToday)
+		keptDone.push_back(std::move(r));
+	keptToday.clear();
+}
+
+void AlphaMapAI::keepTeacherRecord(Record && entry, const Inputs & inputs)
+{
+	const int slot = keepSlot(entry.day);
+	const bool every = slot == -2 || keepShadow;
+	if(!every && slot < 0)
+		return; // (not drawn: never copied, compressed or sent)
+	entry.inputs = inputs.wire();
+	if(slot >= 0)
+	{
+		Record kept;
+		if(every)
+			kept = entry; // (shadow: a copy for the draw, the record itself goes as before)
+		else
+			kept = std::move(entry);
+		if(slot == static_cast<int>(keptToday.size()))
+			keptToday.push_back(std::move(kept));
+		else
+			keptToday[slot] = std::move(kept);
+	}
+	if(every)
+		records.push_back(std::move(entry));
 }
 
 void AlphaMapAI::teacherTurnStarts()
@@ -139,11 +202,10 @@ void AlphaMapAI::observe(const CPackForServer * pack, bool byPlayer)
 					entry.decisionsToday = decisionsToday;
 					entry.flags = observedFlag;
 					entry.choice.index = static_cast<int>(option - decision.answers.begin());
-					entry.inputs = decision.inputs.wire();
 					entry.serial = entry.choice.record = ++recordSerial;
 					serial = entry.serial;
 					chosen = entry.choice;
-					records.push_back(std::move(entry));
+					keepTeacherRecord(std::move(entry), decision.inputs); // (every record, or the day's draw: ALPHA_MAP_TEACHER_KEEP)
 					++teacherMatched;
 				}
 			}
@@ -192,14 +254,13 @@ void AlphaMapAI::observe(const CPackForServer * pack, bool byPlayer)
 		entry.decisionsToday = decisionsToday;
 		entry.flags = observedFlag;
 		entry.choice = choice;
-		entry.inputs = decision.inputs.wire();
 		uint64_t serial = 0;
 		{
 			std::scoped_lock lock(recordsMutex);
 			entry.serial = choice.record = ++recordSerial;
 			entry.choice.record = entry.serial;
 			serial = entry.serial;
-			records.push_back(std::move(entry));
+			keepTeacherRecord(std::move(entry), decision.inputs); // (every record, or the day's draw: ALPHA_MAP_TEACHER_KEEP)
 			++teacherMatched;
 			teacherApproximate += exact ? 0 : 1;
 		}

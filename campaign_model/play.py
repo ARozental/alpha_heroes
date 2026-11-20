@@ -39,6 +39,15 @@ class GameInfo:
 	host: str = ""  # the machine that played it (socket.gethostname(); "" in a GameInfo from before the field, 2026-11-14)
 
 
+def teacher_keep_settings(config, seed):
+	"""(config.nk2_teacher_keep) the teacher client's draw of r records a player-day as a game's environment: r, the
+	draw's seed (the game's: each player's own stream in the client) and the shadow test's switch; () with r 0."""
+	r = int(getattr(config, "nk2_teacher_keep", 0) or 0)
+	if r <= 0:
+		return ()
+	return (("ALPHA_MAP_TEACHER_KEEP", str(r)), ("ALPHA_MAP_TEACHER_SEED", str(int(seed) * 7919 + 23)), ("ALPHA_MAP_TEACHER_SHADOW", "1" if getattr(config, "nk2_teacher_shadow", False) else "0"))
+
+
 def nk2_settings(config, seed=None):
 	"""Schema 19's switch as a game's environment (a tuple of pairs, for play's settings): Nullkiller2's view as the
 	model's inputs (config.nk2_inputs) with its gather advice (ALPHA_MAP_GATHER_ADVICE); a training game (its seed given) goes without it at config.nk2_input_dropout,

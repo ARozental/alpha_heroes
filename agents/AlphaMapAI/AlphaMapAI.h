@@ -182,6 +182,33 @@ class AlphaMapAI : public CAdventureAI
 	std::mutex recordsMutex;
 	std::vector<Record> records;
 	uint64_t recordSerial = 0;
+	// The teacher's records kept a player-day (ALPHA_MAP_TEACHER_KEEP, from Python's config.nk2_teacher_keep; e5 for the
+	// user, 2026-11-20: the client encoded, copied, compressed and sent ~34 a player-day and the trainer's slim kept 2): a
+	// uniform draw of r of each day's records as they come (a reservoir: the i-th of the day kept if i <= r, else in slot
+	// j ~ U(1..i) if j <= r, else dropped before its copy), so the rest is never copied, compressed or sent. A day's draw
+	// is sent once the date has moved on (a question answered in another player's turn is the same day's), every draw at
+	// the end. 0: every record (as before). ALPHA_MAP_TEACHER_SEED: the draw's seed (the game's, with the player's id).
+	// ALPHA_MAP_TEACHER_SHADOW (a test): every record sent as before AND the draw's records beside them ("<COLOR>~kept")
+	// with their serials a day ("keep"), so one game gives both paths (campaign_model/tests: the training rows equal)
+	int teacherKeep = 0;
+	bool keepShadow = false;
+	std::mt19937_64 keepRng;
+	int keepDay = -1;
+	int keepSeen = 0;
+	int keepDays = 0; // (the days drawn, the records seen and kept: the summary's "keep")
+	int64_t keepSeenAll = 0;
+	int64_t keepKeptAll = 0;
+	std::vector<Record> keptToday; // (the day's draw: its slots)
+	std::vector<Record> keptDone; // (finished days' draws, in serial order: the next send's)
+	std::string keptSerials; // (shadow: "[day, [serials]], ..." of the finished days, the next send's)
+	int keptSent = 0;
+	/// Under recordsMutex: a record of `today` drawn: -2 every record is kept (no draw), -1 dropped, else its slot
+	int keepSlot(int today);
+	/// Under recordsMutex: the day's draw (if any) finished: into keptDone, in serial order
+	void closeKeepDay();
+	/// Under recordsMutex: a matched record of the teacher's (its serial set) placed: the draw's slot and, when every record
+	/// goes, records; its inputs copied (wire) only where it goes
+	void keepTeacherRecord(Record && entry, const Inputs & inputs);
 	// The battles our heroes fight, for the trainer's foresight labels (campaign_model/records.py): at battleStart both
 	// sides' armies and heroes, keyed to the decision that led there (the record serial before it); at battleEnd the
 	// outcome and casualties; sent with the records

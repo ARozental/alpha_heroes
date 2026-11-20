@@ -758,14 +758,14 @@ class Runner:
 		import random as random_module
 
 		from campaign_model.nk2_stream import history_problem, slim
-		from campaign_model.play import GameRun, make_map, nk2_settings, time_scale, window_settings
+		from campaign_model.play import GameRun, make_map, nk2_settings, teacher_keep_settings, time_scale, window_settings
 		from battle_model import play as battle_play
 
 		config = self.config.campaign
 		key, players, seed, days = spec["key"], spec["players"], spec["seed"], spec["days"]
 		begun = time.time()
 		map_name = make_map(seed, players, spec["size"], config.levels, config.water)[0]
-		settings = window_settings(config) + nk2_settings(config, seed)
+		settings = window_settings(config) + nk2_settings(config, seed) + teacher_keep_settings(config, seed)  # (the last: the client's draw, config.nk2_teacher_keep)
 		cap, over = float(getattr(config, "nk2_game_gb", 2.0)), None
 		try:
 			self.game = GameRun(battle_play.SOCKET_DIR / "teacher-none.sock", map_name, days, seed, max_seconds=config.game_seconds * time_scale(spec["size"]), battle_ai="BattleAI", game_key=key, settings=settings, niceness=config.niceness, teacher=True)

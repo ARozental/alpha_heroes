@@ -82,6 +82,9 @@ class Game:
 	record_bytes: int = 0
 	damaged: int = 0  # records messages and ledger snapshots that could not be read (left out)
 	days: int = 0  # the day cap it was played to (0: none known): reaching it is the game's end (labels.end_labels)
+	# (config.nk2_teacher_shadow, a test) the client's draw beside every record: "<COLOR>~kept" its records' payloads,
+	# "<COLOR>:keep" its serials a day ([[day, [serial, ...]], ...] JSON); never decisions
+	shadow: dict = field(default_factory=dict)
 
 
 def read_accept(buffer, offset, flags):
@@ -163,6 +166,8 @@ def collect(messages):
 					game.ledgers[snapshot["day"]] = snapshot
 			elif parts[-1] == "done":
 				game.done[parts[-2]] = json.loads(payload) if payload else {}
+			elif parts[-1] == "keep" or parts[-1].endswith("~kept"):  # (the teacher's shadow test: set aside)
+				game.shadow.setdefault(parts[-1] if parts[-1] != "keep" else f"{parts[-2]}:keep", []).append(payload)
 			elif parts[-1] == "battle":
 				try:
 					game.battles.setdefault(parts[-2], []).append(json.loads(payload))

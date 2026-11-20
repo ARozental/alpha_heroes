@@ -379,6 +379,11 @@ class CampaignConfig:
 	# The update's take: its rows' states from the critic's trunk this many rows a call (e5's profile, 2026-11-20: 256 a
 	# call ~1,250 rows/s, 1,024 ~2,900: the eager overhead); 256 as before
 	critic_take_chunk: int = 256
+	# The stream's before-step reading (critic_unexplained_pool, its visible twin) every this many critic updates (e5 for
+	# the user, 2026-11-20: "you can stop tracking stuff that makes us much slower"): off its updates the take's trunk runs
+	# only on the rows whose states the steps read (the rivals', ~half the take), the trained rows' Phi alone for the head
+	# weights. 1: every update, as before
+	critic_stream_reading_every: int = 1
 	belly_start: float = 3.0
 	# The policy's credit at the same B (e5, 2026-11-20 07:04): Poisson day weights over our rows' daily gains less the
 	# critic's daily baselines, the end share on the week of V_end, one standardization (train.belly_credit); in place of
@@ -395,6 +400,13 @@ class CampaignConfig:
 	belly_floor: float = 1.0
 	nk2_game_gb: float = 2.0  # an NK2 game's own memory (its process tree) above this ends it, a counted failure, its run directory kept (0: no cap)
 	nk2_keep_games: int = 0  # the first this many stream games' groups, as labelled, kept in run_dir/campaign/nk2_kept (a ridge's rows)
+	# The teacher's records kept a player-day IN THE CLIENT (e5 for the user, 2026-11-20: the client encoded, copied,
+	# compressed and sent ~34 a player-day for the slim to keep 2): AlphaMapAI's uniform draw of r of each day's records
+	# as they come (agents/AlphaMapAI/Observe.cpp keepSlot), the rest never copied, compressed or sent; the slim then
+	# keeps what arrives. 0: every record (as before). nk2_teacher_shadow (a test): every record AND the draw's, apart
+	# (records.Game.shadow), so one game gives both paths
+	nk2_teacher_keep: int = 0
+	nk2_teacher_shadow: bool = False
 	# The run's stage (e5 for the user, 2026-11-19): "critic", the critic alone on the NK2 stream (no own games, no policy
 	# step, no link; an update when the stream holds a take above its floor); "policy", the policy alone on our games, the
 	# critic frozen; "critic_own", the critic alone on our policy's games (the policy plays, frozen: no policy step);
