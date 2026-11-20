@@ -157,7 +157,7 @@ def test_the_critic_progress_header_grows_in_place_and_the_rows_stay(tmp_path):
 	assert lines[1].split(",")[3] == "0.5" and lines[2].split(",")[3 + L.CRITIC_PROGRESS.index("critic_fixed_daily_pool_mean")] == "0.25"
 
 
-def test_a_critic_only_update_with_daily_heads_trains_them_on_the_streams_daily_labels_and_reads_the_second_held_out(tmp_path):
+def test_a_critic_only_update_with_daily_heads_trains_them_on_the_streams_daily_labels_and_reads_the_second_held_out(tmp_path, capsys):
 	"""campaign.stage "critic" with config.critic_days: the stream's games labelled daily, the first game to the old
 	held-out, the second to the daily one; an update trains the daily heads (far days move, not only the view), reads
 	both held-outs (the daily one: each day's unexplained share, their means, the fixed daily ruler), writes the daily
@@ -215,6 +215,7 @@ def test_a_critic_only_update_with_daily_heads_trains_them_on_the_streams_daily_
 	assert len(learner.belly_rule.pending["end"]) == 1 and tracked("critic_days/share_heldout_daily_03") == "critic_days/share_heldout_daily_03"
 	assert np.isfinite(float(last["critic_total_loss_heldout"])) and float(last["critic_poisson_parameter"]) == 3.0
 	# (the skill reading: its ridge fitted on the first daily read and saved beside the held-out, the chart under its name)
+	assert any(line.startswith("campaign critic seconds: taken ") for line in capsys.readouterr().out.splitlines())
 	assert "critic_skill_beyond_obvious_heldout" in last and tracked("critic/skill_beyond_obvious_heldout") == "critic/skill_beyond_obvious_heldout"  # (a toy held-out under 30 rows a day: nan, not charted)
 	assert (tmp_path / "nk2_heldout_daily_ridge.json").exists() and len(learner.ridge_daily["share"]) == DAYS + 1  # (V2..Vend by name go on)
 

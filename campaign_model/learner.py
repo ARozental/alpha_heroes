@@ -1918,8 +1918,14 @@ class CampaignLearner:
 			scale = {"var": getattr(self, "head_var", None), "ramp": min(1.0, updates / HEAD_SCALE_RAMP)}  # (measured on the stream's rows, never held: e5 2026-11-19)
 		none = torch.zeros(0, dtype=torch.long, device=self.device)
 		memory = [("taken", rss_gb())]  # (the update's memory by stage, this process's RSS: e5's question of 2026-11-19)
+		clock = [("start", started), ("taken", time.time())]  # (the update's seconds by stage: e5's split, 2026-11-20)
+
+		def mark(stage):
+			memory.append((stage, rss_gb()))
+			clock.append((stage, time.time()))
+
 		try:
-			metrics = train_critic(self.critic, crit, self.config, none, *([None] * 12), lambda chunks: iter(()), None, self.device, head_scale=scale, marks=lambda stage: memory.append((stage, rss_gb())))
+			metrics = train_critic(self.critic, crit, self.config, none, *([None] * 12), lambda chunks: iter(()), None, self.device, head_scale=scale, marks=mark)
 		except torch.OutOfMemoryError as error:  # (its rows were taken: used once, never again)
 			torch.cuda.empty_cache()
 			print(f"campaign critic update {self.version + 1}: out of GPU memory, its {len(groups)} game-days dropped: {str(error)[:300]}", flush=True)
@@ -1936,6 +1942,7 @@ class CampaignLearner:
 			self._save(self.out / "checkpoint_latest.pt")
 			if self.version % CRITIC_KEEP_EVERY == 0:
 				self._save(self.out / f"checkpoint_{self.version:05d}.pt")
+		clock.append(("saved", time.time()))
 		seconds = time.time() - started
 		metrics["host_available_gb"] = host_available_gb()
 		n_groups = len(groups)
@@ -1945,6 +1952,7 @@ class CampaignLearner:
 		if all(value == value for _, value in memory):
 			print("campaign critic memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
 		print(f"campaign critic update {self.version}: {n_groups} game-days, {metrics.get('critic_rows_pool', 0)} rows, {metrics.get('critic_steps_pool', 0)} steps, {seconds:.0f} s", flush=True)
+		print("campaign critic seconds: " + "  ".join(f"{stage} {now - before:.1f}" for (_, before), (stage, now) in zip(clock, clock[1:])), flush=True)  # (taken: the take and its labels' assembly; states: the take's forward; heldout: both reads; steps; saved: rule, charts, checkpoint)
 		self.writer.add_scalar("campaign/update_seconds", seconds, self.version)
 		CampaignLearner._report_critic(self, metrics)
 		write_critic_progress(self, metrics, seconds)
