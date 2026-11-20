@@ -1406,9 +1406,14 @@ def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256):
 			value = torch.from_numpy(np.asarray(pool[k])).to(device)
 			pool_t[valid], pool_t[k] = torch.isfinite(value).float(), value.float().nan_to_num(0.0)
 	decode_pool = pool.get("decode") or (lambda rows_: decode_inputs([pool["decisions"][i] for i in rows_]))  # noqa: E731 (a test's own inputs: pool["decode"])
+	if pool.get("decode") is None and getattr(config, "critic_wire_decode", False) and converts_on_device(device):
+		# (e5's profile, 2026-11-20: the numpy decode ~164 rows a CPU-second, the update's wall with the games on the CPU;
+		# the bytes as recorded to the card and cut and converted there, as ppo_update's, ~8x less CPU a row)
+		decode_pool = lambda rows_: wire_for([pool["decisions"][i] for i in rows_], device)  # noqa: E731
+		decode_pool.convert = inputs_on_device
 	p_hidden, p_phi, p_players = torch.zeros(m, cm.dim, device=device), torch.zeros(m, device=device), torch.zeros(m, device=device)
 	with torch.no_grad():  # (the pool's states for its rows' rivals, and its fit before the steps)
-		for rows, inputs in _prefetched([np.arange(i, min(i + chunk, m)) for i in range(0, m, chunk)], decode_pool, device, threads=config.decode_threads):
+		for rows, inputs in _prefetched([np.arange(i, min(i + chunk, m)) for i in range(0, m, chunk)], decode_pool, device, convert=getattr(decode_pool, "convert", None), threads=config.decode_threads):
 			_, h, p = trunk_in_halves(cm, inputs, oom)
 			p_hidden[rows], p_phi[rows], p_players[rows] = h.float(), p.float(), inputs["g_players"].float()
 	if players:  # (each row's g_players: the free head's share prior)
@@ -1566,7 +1571,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		trained = np.asarray(pool["train"], dtype=np.int64) if pool.get("train") is not None else np.arange(m)
 		perm = np.random.permutation(trained)
 		pool_chunks = [perm[i : i + size] for i in range(0, len(perm), size)]
-		pool_iter = _prefetched(pool_chunks, decode_pool, device, threads=config.decode_threads)
+		pool_iter = _prefetched(pool_chunks, decode_pool, device, convert=getattr(decode_pool, "convert", None), threads=config.decode_threads)
 		stats["critic_rows_pool"] = int(len(trained))
 		if head_w is None and head_scale is not None:  # (campaign.stage "critic": the heads' weights from the stream's rows)
 			head_w, stats["head_var"], stats["head_weights"] = stream_head_weights(pool_t, p_phi, trained, head_scale, config, device)

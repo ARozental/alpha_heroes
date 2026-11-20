@@ -236,3 +236,30 @@ def test_a_progress_file_whose_rows_do_not_fit_its_header_is_kept_apart_and_a_ne
 	lines = path.read_text().splitlines()
 	assert lines[0] == ",".join(("version", "time", "seconds") + L.CRITIC_PROGRESS) and len(lines) == 2 and lines[1].split(",")[0] == "9"
 	assert L.CRITIC_PROGRESS.index("critic_fixed_six_pool_mean") > L.CRITIC_PROGRESS.index("nk2_over_memory")  # (every column ever added after the ones before it)
+
+
+def test_the_critic_paths_wire_decode_gives_the_numpy_decodes_inputs_and_states(monkeypatch):
+	"""campaign.critic_wire_decode (e5's profile, 2026-11-20: the numpy decode the update's wall): the bytes as recorded,
+	cut and converted (records.inputs_on_device), equal decode_inputs' field for field, and pool_states' states with it
+	equal those without (forced on here on the CPU: on CUDA by converts_on_device)."""
+	from campaign_model import train
+	from campaign_model.critic_store import assemble, game_groups
+	from campaign_model.records import decode_inputs, decode_wire, inputs_on_device
+	from campaign_model.tests.test_critic_store import CHANGE, small_game
+	from campaign_model.tests.test_model import encoded
+
+	x = rich_inputs(8, seed=5)
+	game = small_game(days=6, inputs=[encoded(x, b) for b in range(8)])
+	rows = game.decisions[:6]
+	a, b = decode_inputs(rows), inputs_on_device(torch.from_numpy(np.asarray(decode_wire(rows))))
+	assert set(a) == set(b) and all(np.array_equal(a[k], b[k].numpy()) and str(torch.from_numpy(a[k]).dtype) == str(b[k].dtype) for k in a)
+	cfg = CampaignConfig(**SMALL, critic_net=True)
+	torch.manual_seed(2)
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg))).eval()
+	pool = assemble(game_groups(game, "g", dataclasses.replace(CHANGE, critic_days=DAYS), rng=np.random.default_rng(1)), rng=np.random.default_rng(0))
+	plain = train.pool_states(critic, pool, torch.device("cpu"), cfg)
+	monkeypatch.setattr(train, "converts_on_device", lambda device: True)
+	monkeypatch.setattr(train, "wire_for", lambda decisions, device: torch.from_numpy(np.asarray(decode_wire(decisions))))
+	wired = train.pool_states(critic, pool, torch.device("cpu"), dataclasses.replace(cfg, critic_wire_decode=True))
+	assert getattr(wired[3], "convert", None) is not None and getattr(plain[3], "convert", None) is None
+	assert torch.equal(plain[1], wired[1]) and torch.equal(plain[2], wired[2])

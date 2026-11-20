@@ -373,6 +373,9 @@ class CampaignConfig:
 	critic_heldout_old_every: int = 1
 	critic_heldout_after: bool = True
 	critic_heldout_chunk: int = 256
+	# The critic path's decode (e5's profile, 2026-11-20): on CUDA the decisions' bytes as recorded to the card and cut and
+	# converted there (train.wire_for + records.inputs_on_device, as ppo_update's), not the numpy decode on CPU threads
+	critic_wire_decode: bool = False
 	belly_start: float = 3.0
 	# The policy's credit at the same B (e5, 2026-11-20 07:04): Poisson day weights over our rows' daily gains less the
 	# critic's daily baselines, the end share on the week of V_end, one standardization (train.belly_credit); in place of
