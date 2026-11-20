@@ -39,6 +39,26 @@ class GameInfo:
 	host: str = ""  # the machine that played it (socket.gethostname(); "" in a GameInfo from before the field, 2026-11-14)
 
 
+def cpu_list(text):
+	"""A CPU list ("2-23", "0,1", "4-7,10") as its CPUs in order; [] for ""."""
+	cpus = []
+	for part in str(text or "").replace(" ", "").split(","):
+		if not part:
+			continue
+		if "-" in part:
+			lo, hi = part.split("-", 1)
+			cpus += list(range(int(lo), int(hi) + 1))
+		else:
+			cpus.append(int(part))
+	return cpus
+
+
+def client_cpu_settings(config, slot):
+	"""(config.nk2_client_cpus) a slot's client kept on one CPU of the list (the slot's, round), as a game's environment."""
+	cpus = cpu_list(getattr(config, "nk2_client_cpus", ""))
+	return (("ALPHA_CLIENT_CPUS", str(cpus[slot % len(cpus)])),) if cpus else ()
+
+
 def teacher_keep_settings(config, seed):
 	"""(config.nk2_teacher_keep) the teacher client's draw of r records a player-day as a game's environment: r, the
 	draw's seed (the game's: each player's own stream in the client) and the shadow test's switch; () with r 0."""

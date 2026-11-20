@@ -409,3 +409,22 @@ def test_with_the_narrow_row_an_nk2_games_kept_records_are_narrowed_where_it_pla
 	assert item["wide_rows"] == 0 and all(is_narrow(d) for d in item["game"].decisions)
 	a, b = decode_inputs(plain["game"].decisions), decode_inputs(item["game"].decisions)
 	assert all(np.array_equal(a[k], b[k]) for k in a)
+
+
+def test_a_slots_nk2_client_is_kept_on_its_cpu_when_the_list_is_set(tmp_path, monkeypatch):
+	"""config.nk2_client_cpus (e5 for the user, 2026-11-20): slot w<i>'s game environment says ALPHA_CLIENT_CPUS = the list's
+	i-th CPU (round); empty: no such setting (free, as before)."""
+	import dataclasses
+
+	from campaign_model.play import cpu_list
+
+	assert cpu_list("2-5,9") == [2, 3, 4, 5, 9] and cpu_list("") == []
+	runner, made = nk2_runner(tmp_path, monkeypatch, history_game())
+	spec = runner.sample_nk2(random.Random(1), 0, 1)
+	list(runner.nk2(spec))
+	assert "ALPHA_CLIENT_CPUS" not in dict(made["settings"])
+	runner, made = nk2_runner(tmp_path, monkeypatch, history_game())
+	runner.config = dataclasses.replace(runner.config, campaign=dataclasses.replace(runner.config.campaign, nk2_client_cpus="2-23"))
+	runner.name = "w21"
+	list(runner.nk2(spec))
+	assert dict(made["settings"])["ALPHA_CLIENT_CPUS"] == "23"

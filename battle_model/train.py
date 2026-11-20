@@ -1174,6 +1174,12 @@ def train(config, resume=False):
 	if device.type == "cuda" and config.tf32:  # (the trainer's matmuls, both models': every graph is captured after this)
 		torch.backends.cuda.matmul.allow_tf32 = True
 		torch.backends.cudnn.allow_tf32 = True
+	learner_cpus = getattr(getattr(config, "campaign", None), "learner_cpus", "")
+	if learner_cpus and hasattr(os, "sched_setaffinity"):  # (campaign.learner_cpus: this process and what it starts after, the loader workers among them)
+		from campaign_model.play import cpu_list
+
+		os.sched_setaffinity(0, cpu_list(learner_cpus))
+		print(f"cpus: the trainer kept on {sorted(os.sched_getaffinity(0))}", flush=True)
 	if device.type == "cuda" and config.cuda_memory_fraction > 0:
 		torch.cuda.set_per_process_memory_fraction(config.cuda_memory_fraction, device.index if device.index is not None else torch.cuda.current_device())  # (an index: "cuda" alone is refused)
 		print(f"cuda: this process holds {config.cuda_memory_fraction:.0%} of the GPU's {torch.cuda.get_device_properties(device).total_memory / 2**30:.1f} GB at most", flush=True)

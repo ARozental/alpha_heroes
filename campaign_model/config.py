@@ -405,6 +405,12 @@ class CampaignConfig:
 	# user, 2026-11-20: a smoother card): a short sleep after each read chunk and each step so the update ends at ~90% of
 	# the time the stream takes to bring an update's games; the same rows in the same order; nothing with no slack
 	critic_pace: bool = False
+	# CPU lists (Linux, "2-23" or "0,1"; e5 for the user, 2026-11-20: pinned clients stop TBB's cross-CPU waste, the CPUs
+	# freed going to the trainer): nk2_client_cpus, each NK2 slot's client kept on one CPU of the list (slot i: the list's
+	# i-th, round), headless.sh's ALPHA_CLIENT_CPUS; learner_cpus, the trainer's process (and the loader workers it starts)
+	# kept on these. Empty: free, as before
+	nk2_client_cpus: str = ""
+	learner_cpus: str = ""
 	belly_start: float = 3.0
 	# The policy's credit at the same B (e5, 2026-11-20 07:04): Poisson day weights over our rows' daily gains less the
 	# critic's daily baselines, the end share on the week of V_end, one standardization (train.belly_credit); in place of
