@@ -775,6 +775,9 @@ class CampaignLearner:
 					self.critic_own_weight = min(float(saved.get("critic_own_weight", 1.0)), float(getattr(config, "critic_own_cap", CRITIC_OWN_CAP)))  # (a lowered cap from the first update)
 					print(f"campaign: the critic resumed ({sum(p.numel() for p in self.critic.parameters())} parameters){f'; new, from 0: {len(added)} tensors ({added[0].split(chr(46))[0]}), its own optimizer group' if added else ''}", flush=True)
 				del saved
+			from .critic import rates_line
+
+			print(f"campaign: the critic's rates in use: {rates_line(self.critic_optimizer)} (the line's critic_lr, critic_head_lr)", flush=True)
 			self.model.link_outputs = True
 			self.model.link_before_again = bool(getattr(config, "link_before_again", False))  # (stage B: the link at the critic's point)
 			self._resumed_critic = resumed_critic

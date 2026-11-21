@@ -201,13 +201,36 @@ def critic_optimizer(critic, config, free=True):
 	ids = {id(p) for p in head + free_params}
 	body = [p for p in critic.parameters() if id(p) not in ids]
 	fused = bool(getattr(config, "critic_fused_adam", False))  # (e5 for the user, 2026-11-20: one kernel a step, 1.2 ms against 27)
+	rates = critic_rates(config)
 	opt = torch.optim.AdamW([
-		{"params": body, "name": "critic_body", "lr": float(getattr(config, "critic_lr", 1e-4)), "weight_decay": 0.0},
-		{"params": head, "name": "critic_head", "lr": float(config.learning_rate * config.value_lr_factor), "weight_decay": 0.0},
+		{"params": body, "name": "critic_body", "lr": rates["critic_body"], "weight_decay": 0.0},
+		{"params": head, "name": "critic_head", "lr": rates["critic_head"], "weight_decay": 0.0},
 	], **({"fused": True} if fused else {}))
 	if free and free_params:
-		opt.add_param_group({"params": free_params, "name": "critic_free", "lr": float(config.learning_rate * config.value_lr_factor), "weight_decay": 0.0})
+		opt.add_param_group({"params": free_params, "name": "critic_free", "lr": rates["critic_free"], "weight_decay": 0.0})
 	return opt
+
+
+def critic_rates(config):
+	"""Each critic group's rate from the config: the body at critic_lr, the privileged and the free heads at
+	critic_head_lr (0: learning_rate x value_lr_factor, the value group's, as before)."""
+	head = float(getattr(config, "critic_head_lr", 0.0) or 0.0) or float(config.learning_rate * config.value_lr_factor)
+	return {"critic_body": float(getattr(config, "critic_lr", 1e-4)), "critic_head": head, "critic_free": head}
+
+
+def rates_as_configured(opt, config):
+	"""The groups' rates set from the config (torch's load_state_dict takes each group's rate from the saved state: a
+	resume ran at the saved rate whatever the line said, e5 2026-11-21); a group without a name as loaded."""
+	rates = critic_rates(config)
+	for group in opt.param_groups:
+		if group.get("name") in rates:
+			group["lr"] = rates[group["name"]]
+	return opt
+
+
+def rates_line(opt):
+	"""'critic_body 4e-06, critic_head 4e-06, critic_free 4e-06': the rates in use, the restart's gate reads it."""
+	return ", ".join(f"{group.get('name', '?')} {group['lr']:.3g}" for group in opt.param_groups)
 
 
 DAILY_ROWS = ("head.direct.weight", "head.read.weight", "free.value_heads.weight", "free.value_heads.bias", "free.growth_heads.weight", "free.growth_heads.bias")
@@ -270,11 +293,11 @@ def load_critic(critic, config, saved_critic, saved_optimizer):
 	if groups == 3 or not hasattr(critic, "free"):
 		opt = critic_optimizer(critic, config)
 		opt.load_state_dict(saved_optimizer)
-		return critic, fused_as_configured(opt, config), missing
+		return critic, fused_as_configured(rates_as_configured(opt, config), config), missing
 	opt = critic_optimizer(critic, config, free=False)
 	opt.load_state_dict(saved_optimizer)
-	opt.add_param_group({"params": list(critic.free.parameters()), "name": "critic_free", "lr": float(config.learning_rate * config.value_lr_factor), "weight_decay": 0.0})
-	return critic, fused_as_configured(opt, config), missing
+	opt.add_param_group({"params": list(critic.free.parameters()), "name": "critic_free", "lr": critic_rates(config)["critic_free"], "weight_decay": 0.0})
+	return critic, fused_as_configured(rates_as_configured(opt, config), config), missing
 
 
 def fused_as_configured(opt, config):

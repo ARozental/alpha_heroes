@@ -332,6 +332,10 @@ class CampaignConfig:
 	critic_cell_dim: int = 0  # (0: the policy's model_cell_dim)
 	critic_layers: int = 0  # (0: the policy's model_layers)
 	critic_lr: float = 1e-4  # the critic's body; its head at learning_rate x value_lr_factor (the value group's)
+	# The critic's heads' rate (the privileged head and the free head; e5 for the user, 2026-11-21: stage A at 4e-6,
+	# "divide it by 5"), apart from the policy's learning_rate. 0: learning_rate x value_lr_factor (as before). Both
+	# rates are the line's at every start: a resumed optimizer's saved rates are replaced (critic.rates_as_configured)
+	critic_head_lr: float = 0.0
 	critic_batch: int = 64  # the critic's rows a step (its gradient over them)
 	link_weight: float = 1.0  # the link loss's weight in the policy's loss (sized on a smoke: its gradient on the body ~ the policy loss's)
 	# The link on the loss shares (config.loss_shares: its weight x the balancer's, steered to its share). False (the

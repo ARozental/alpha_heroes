@@ -506,3 +506,30 @@ def test_pacing_sleeps_only_with_slack_and_spreads_it_evenly(monkeypatch):
 	assert L.CampaignLearner.pacer(me) is None
 	me.config = CampaignConfig()
 	assert L.CampaignLearner.pacer(me) is None
+
+
+def test_a_resumed_critic_takes_the_lines_rates_not_the_saved_ones():
+	"""(e5 for the user, 2026-11-21: "train the critic (stage 1) with 4e-6") torch's load_state_dict brings each group's
+	saved rate back; load_critic sets them from the line: the body at critic_lr, both heads at critic_head_lr (0: the
+	value group's learning_rate x value_lr_factor, as before), fused or not; the moments as saved."""
+	from campaign_model.critic import critic_rates, load_critic, rates_line
+
+	cfg = CampaignConfig(**SMALL, critic_net=True, critic_lr=2e-5, learning_rate=1e-5, value_lr_factor=2.0)
+	torch.manual_seed(5)
+	base = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	opt = critic_optimizer(base, cfg)
+	assert [g["lr"] for g in opt.param_groups] == [2e-5, 2e-5, 2e-5]
+	for p in base.parameters():
+		p.grad = torch.randn_like(p) * 1e-3
+	opt.step()
+	saved_c, saved_o = copy.deepcopy(base.state_dict()), copy.deepcopy(opt.state_dict())
+	for fused in (False, True):
+		slow = dataclasses.replace(cfg, critic_lr=4e-6, critic_head_lr=4e-6, critic_fused_adam=fused)
+		c2, o2, _ = load_critic(Critic(**critic_kwargs(cfg, model_kwargs(cfg))), slow, copy.deepcopy(saved_c), copy.deepcopy(saved_o))
+		assert {g["name"]: g["lr"] for g in o2.param_groups} == {"critic_body": 4e-6, "critic_head": 4e-6, "critic_free": 4e-6}
+		assert rates_line(o2) == "critic_body 4e-06, critic_head 4e-06, critic_free 4e-06"
+		first = next(iter(o2.state.values()))
+		assert torch.equal(first["exp_avg_sq"], next(iter(opt.state.values()))["exp_avg_sq"])  # (Adam's moments as saved)
+	assert critic_rates(cfg) == {"critic_body": 2e-5, "critic_head": 2e-5, "critic_free": 2e-5}  # (critic_head_lr 0: as before)
+	_, same, _ = load_critic(Critic(**critic_kwargs(cfg, model_kwargs(cfg))), cfg, copy.deepcopy(saved_c), copy.deepcopy(saved_o))
+	assert [g["lr"] for g in same.param_groups] == [2e-5, 2e-5, 2e-5]
