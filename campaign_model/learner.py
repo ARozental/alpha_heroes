@@ -886,16 +886,13 @@ class CampaignLearner:
 			if np.isfinite(score):
 				self.teacher_weight, self.teacher_share = teacher_weight_for(score), teacher_share_for(score)
 				print(f"campaign: the teacher's weight {self.teacher_weight:.2f} (its gradient share {self.teacher_share:.2f} with config.loss_shares) from the last eval's score {score:.3f}", flush=True)
-		# Each finished game is on disk from its arrival until the checkpoint of the update that trained on it is saved,
-		# and a resumed run takes them back: a stop (a crash, the memory guard, a restart) loses no finished game (until
-		# 2026-11-01 each restart lost the ~20-40 finished games waiting for their update)
+		# Each finished game is on disk from its arrival until the checkpoint of the update that trained on it is saved
+		# (a waiting game's inputs live only there: strip_inputs). A stop drops them: our own games are never carried
+		# over a restart (the user, 2026-11-20: "we should carry it for NK2 games only, not for self play ever"; until
+		# then a resumed run took them back, _reload_spool, since 2026-11-01). NK2's own games: nk2_buffer_carry
 		self.spool = self.out / "finished"
 		self.spool.mkdir(exist_ok=True)
-		if resume:
-			self._reload_spool()
-		else:
-			for path in self.spool.glob("*.pkl"):
-				path.unlink()
+		self._drop_spool(resume)
 
 	# ---- games ----
 
@@ -911,27 +908,14 @@ class CampaignLearner:
 		except OSError as error:
 			print(f"campaign: FAILURE: a finished game not written to {self.spool}: {error}", flush=True)
 
-	def _reload_spool(self):
-		"""The finished games a stopped run had not trained on, back in the queue (oldest first), labeled again."""
-		for tmp in self.spool.glob("*.tmp"):  # (cut off as it was written: the game's in-memory copy was its only one)
-			tmp.unlink()
-		paths = sorted(self.spool.glob("*.pkl"))
-		for path in paths:
-			try:
-				with path.open("rb") as f:
-					game, info = pickle.load(f)
-			except Exception as error:
-				print(f"campaign: FAILURE: {path.name} unreadable, left out: {str(error)[:200]}", flush=True)
-				path.unlink()
-				continue
-			game.spool_path = str(path)
-			if getattr(self, "labeler", None):
-				game.labels_version = self.version
-				self.label_futures[id(game)] = self.labeler.submit(label_source(game), self.features_cpu, empire=self.empire)
-			strip_inputs(game)
-			self.finished.append((game, info))
-		if paths:
-			print(f"campaign: {len(self.finished)} finished games from before the stop back in the queue ({sum(len(g.decisions) for g, _ in self.finished)} decisions)", flush=True)
+	def _drop_spool(self, resume):
+		"""The finished games a stopped run had not trained on, deleted (never taken back: our own games are not carried
+		over a restart, the user's rule of 2026-11-20); a resumed run says how many, and the .tmp a stop cut off."""
+		games, cut = sorted(self.spool.glob("*.pkl")), sorted(self.spool.glob("*.tmp"))
+		for path in games + cut:
+			path.unlink()
+		if resume and games:
+			print(f"campaign: {len(games)} finished games of our own from before the stop dropped (never carried over a restart: the user, 2026-11-20)", flush=True)
 
 	def start(self):
 		"""The games are the supply's (battle_model/supply.py); here only the learner thread, in its modes."""

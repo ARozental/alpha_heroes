@@ -1,5 +1,5 @@
-"""No stop loses data: a finished campaign game is on disk until the update that trained on it is checkpointed, and a
-resumed learner takes the rest back; the battles not trained on yet are saved at the stop and taken back."""
+"""A finished campaign game is on disk until the update that trained on it is checkpointed, and a resumed learner drops
+the rest (never carried over a restart: the user, 2026-11-20); the battles not trained on yet are saved at the stop and taken back."""
 
 import threading
 from types import SimpleNamespace
@@ -14,7 +14,9 @@ def learner(tmp_path):
 	return spooled
 
 
-def test_finished_games_survive_a_stop_until_trained(tmp_path):
+def test_our_own_finished_games_are_never_carried_over_a_restart(tmp_path, capsys):
+	# (the user, 2026-11-20: "we should carry it for NK2 games only, not for self play ever") a stop drops the games
+	# still waiting for their update; the resumed run trains on none of them and says how many it dropped
 	first = learner(tmp_path)
 	games = [SimpleNamespace(decisions=[SimpleNamespace(inputs=b"x") for _ in range(n)]) for n in (3, 5, 7)]
 	for game in games:
@@ -23,12 +25,14 @@ def test_finished_games_survive_a_stop_until_trained(tmp_path):
 	(tmp_path / "123-cut.tmp").write_bytes(b"cut off")  # a write cut by the stop
 	# the run stops; the next process of it:
 	resumed = learner(tmp_path)
-	resumed._reload_spool()
-	assert [len(game.decisions) for game, _ in resumed.finished] == [5, 7]
-	assert [info["key"] for _, info in resumed.finished] == [5, 7]
-	assert not list(tmp_path.glob("*.tmp"))
-	unspool(game for game, _ in resumed.finished)
-	assert not list(tmp_path.glob("*.pkl"))
+	resumed._drop_spool(resume=True)
+	assert resumed.finished == [] and resumed.label_futures == {}
+	assert not list(tmp_path.glob("*.pkl")) and not list(tmp_path.glob("*.tmp"))
+	assert "2 finished games of our own from before the stop dropped" in capsys.readouterr().out
+	fresh = learner(tmp_path)  # (a fresh run: the same, silently)
+	fresh._spool_game(SimpleNamespace(decisions=[SimpleNamespace(inputs=b"y")]), {"key": 1})
+	fresh._drop_spool(resume=False)
+	assert not list(tmp_path.glob("*.pkl")) and capsys.readouterr().out == ""
 
 
 def test_the_battle_buffer_survives_a_stop(tmp_path):
