@@ -403,8 +403,9 @@ class CampaignConfig:
 	# (with nk2_narrow) the update's trained rows kept narrow on the card from the states pass to the end of the steps (no
 	# second decode), and the daily held-out narrowed once and kept on the card (no decode, no copy for its reads)
 	critic_card_cache: bool = False
-	# (campaign.stage "critic" only) the card's cache kept between updates, not emptied after each (learner.py: it made
-	# the card's memory go ~1 -> 20 GB every update); with cuda_memory_fraction's cap and expandable_segments
+	# (campaign.stage "critic" and "policy"; train.keeps_cache) the card's cache kept between updates, not emptied after
+	# each (learner.py, ppo_update's end: it made the card's memory go ~1 -> 20 GB every update); with
+	# cuda_memory_fraction's cap and expandable_segments. Stage policy since 2026-11-21 (e5 for the user: fixed there too)
 	critic_keep_cache: bool = False
 	# (campaign.stage "critic") the update's work spread over the games' cycle when the trainer waits for games (e5 for the
 	# user, 2026-11-20: a smoother card): a short sleep after each read chunk and each step so the update ends at ~90% of

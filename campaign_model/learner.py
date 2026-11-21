@@ -62,7 +62,7 @@ from .labeler import Labeler
 from .model import build_model
 from .play import choice_hidden
 from .records import NO_EFFECT, TEACHER, decode_fields, decode_inputs
-from .train import GRAD_GROUPS, HEAD_SCALE_RAMP, _prefetched, fit_moments, load_optimizer, make_optimizer, migrate_subtypes, model_kwargs, pooled_evidence, ppo_update, segment_shrinkage, usable
+from .train import GRAD_GROUPS, HEAD_SCALE_RAMP, _prefetched, keeps_cache, fit_moments, load_optimizer, make_optimizer, migrate_subtypes, model_kwargs, pooled_evidence, ppo_update, segment_shrinkage, usable
 
 TYPES = [a.name.lower() for a in c.ActionType]
 FORESIGHT_COLUMNS = tuple(f"foresight_{head}_{part}" for head in ("move", "answer") for part in ("battle", "score", "parts")) + ("foresight_hero_alive", "foresight_hero_army", "foresight_turn", "foresight_plan", "foresight_move_tiles", "foresight_move_win", "foresight_move_stake")
@@ -1161,9 +1161,9 @@ class CampaignLearner:
 					print(f"campaign: the gpu mode's wait failed ({type(error).__name__}: {str(error)[:120]})", flush=True)
 		# The GPU's cache emptied after every update, done or not, in both modes (e5, 2026-11-18: joint9's second update
 		# after each restart ran out of memory, eight times, with 23.4 GB reserved between updates). config.critic_keep_cache
-		# (the critic stage only; e5 for the user, 2026-11-20: the card's memory flat, not 1 -> 20 GB an update) keeps it,
-		# under cuda_memory_fraction's cap
-		keep = getattr(self.config, "critic_keep_cache", False) and getattr(self.config, "stage", "joint") == "critic"
+		# (the critic stage and the policy stage; e5 for the user, 2026-11-20 and 2026-11-21: the card's memory flat, not
+		# 1 -> 20 GB an update) keeps it, under cuda_memory_fraction's cap (train.keeps_cache)
+		keep = keeps_cache(self.config)
 		if getattr(getattr(self, "device", None), "type", None) == "cuda" and not keep:
 			try:
 				torch.cuda.empty_cache()

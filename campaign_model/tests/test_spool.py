@@ -65,3 +65,23 @@ def test_a_waiting_games_inputs_live_on_disk_only(tmp_path):
 	unspooled = SimpleNamespace(decisions=[SimpleNamespace(inputs=b"x")])
 	strip_inputs(unspooled)  # no spool file: the inputs stay
 	assert unspooled.decisions[0].inputs == b"x" and label_source(unspooled) is unspooled
+
+
+def test_the_cards_cache_is_kept_in_the_critic_and_policy_stages_only(monkeypatch):
+	# (e5 for the user, 2026-11-21: the card's memory fixed in stage 2 too) critic_keep_cache keeps the cache after the
+	# policy's update (ppo_update's end, the learner's) as after the critic's; the peak's statistics reset either way
+	from types import SimpleNamespace
+
+	import torch
+
+	from campaign_model.train import gpu_held, keeps_cache
+
+	assert keeps_cache(SimpleNamespace(critic_keep_cache=True, stage="critic")) and keeps_cache(SimpleNamespace(critic_keep_cache=True, stage="policy"))
+	assert not keeps_cache(SimpleNamespace(critic_keep_cache=True, stage="joint")) and not keeps_cache(SimpleNamespace(critic_keep_cache=False, stage="policy"))
+	calls = []
+	monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: 3 * 2**20)
+	monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device: calls.append("reset"))
+	monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("empty"))
+	cuda = SimpleNamespace(type="cuda")
+	assert gpu_held(cuda, release=True, empty=False) == 3.0 and calls == ["reset"]
+	assert gpu_held(cuda, release=True) == 3.0 and calls == ["reset", "reset", "empty"]

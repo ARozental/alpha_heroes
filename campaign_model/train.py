@@ -653,7 +653,14 @@ def value_fit(predicted, actual):
 	return {"value_corr": float(np.corrcoef(p, a)[0, 1]) if p.std() > 0 and a.std() > 0 else 0.0, "value_spread": float(p.std()), "label_spread": float(a.std())}
 
 
-def gpu_held(device, release=False):
+def keeps_cache(config):
+	"""(config.critic_keep_cache; e5 for the user, 2026-11-20 and 2026-11-21: the card's memory flat, a fixed level under
+	cuda_memory_fraction's cap) the card's cache kept between updates in the critic stage and in the policy stage, not
+	emptied after each; elsewhere (joint, critic_own: unmeasured) emptied as before."""
+	return bool(getattr(config, "critic_keep_cache", False)) and getattr(config, "stage", "joint") in ("critic", "policy")
+
+
+def gpu_held(device, release=False, empty=True):
 	"""On Apple's GPU: the memory the process holds there (MB); release: its cached blocks freed after. The batches'
 	shapes vary (windows only for the heroes present) and MPS keeps a block of every size it saw: the update held ~8 GB
 	more than it used (2026-10-28), next to the battle learner's, and the machine swapped. Freeing them every step
@@ -663,7 +670,8 @@ def gpu_held(device, release=False):
 		held = torch.cuda.max_memory_allocated(device) / 2**20
 		if release:
 			torch.cuda.reset_peak_memory_stats(device)
-			torch.cuda.empty_cache()
+			if empty:  # (keeps_cache: the peak's statistics reset, the cache kept)
+				torch.cuda.empty_cache()
 		return held
 	if device.type != "mps":
 		return 0.0
@@ -3087,7 +3095,7 @@ def ppo_update(
 			noise = {}
 			traceback.print_exc()
 			print("campaign: the loss noise not measured (the error above)", flush=True)
-		if device.type == "cuda":
+		if device.type == "cuda" and not keeps_cache(config):
 			torch.cuda.empty_cache()
 	totals, steps, stopped, update_kl, recent = Counter(), 0, False, 0.0, deque(maxlen=KL_WINDOW)
 	step_norms, step_bound = [], []  # each step's gradient norms before the clip ([total, GRAD_GROUPS']) and which clips bound
@@ -3264,7 +3272,7 @@ def ppo_update(
 				break
 		decoded.close()  # (its thread ends, its decoded batches freed)
 	model.eval()
-	gpu_mb = max(gpu_mb, gpu_held(device, release=True))  # (CUDA: the peak logged, the cache released: the other GPU process keeps its headroom)
+	gpu_mb = max(gpu_mb, gpu_held(device, release=True, empty=not keeps_cache(config)))  # (CUDA: the peak logged, the cache released: the other GPU process keeps its headroom; config.critic_keep_cache in stage policy: kept)
 	if crit is not None:  # (the critic's own steps: its rows of this update and the pool's)
 		crit["oom"] = c_oom
 		with torch.no_grad():  # (the per-head readings on our rows, before the critic's steps as the prepass read them, at the update's head weights: TensorBoard's critic_heads/)
