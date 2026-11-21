@@ -189,7 +189,7 @@ def test_an_update_in_belly_mode_credits_our_rows_by_the_daily_heads_reads_and_g
 	assert "credit_share2_var_ratio" not in metrics  # (the four points off: horizons replaced)
 	before = copy.deepcopy(policy)
 	with pytest.raises(CreditGateError, match="belly"):
-		run(dataclasses_replace(cfg, credit_gate_ratio=0.0), gate=True, model=before)
+		run(dataclasses_replace(cfg, credit_gate_ratio=0.0, credit_gate_min_games=1), gate=True, model=before)
 	assert all(torch.equal(a, b) for a, b in zip(before.parameters(), policy.parameters()))  # (stopped before any step)
 	assert "campaign belly credit gate" in capsys.readouterr().out
 	# (e5 for the user, 2026-11-21) the daily heads' fit on our rows each update, the learner's belly trust's; with no
@@ -340,3 +340,59 @@ def test_a_held_rule_never_steps_up_and_the_hold_is_never_saved():
 	assert again.hold is False
 	line = window(again, flat())
 	assert line and "UP 3.50 -> 3.75" in line
+
+
+def test_the_belly_gate_judges_each_cell_by_its_spread_over_games_and_reads_the_weighted_total(capsys):
+	"""(e5 for the user, 2026-11-21: the 1.2 gate was a coin flip on one draw) each weighted day's share and growth cells
+	resampled over games: the value equals var(real - baseline) / var(real) on all rows; a cell stops the run only
+	when its 5th percentile is over the line (a clearly noisier baseline does; a draw near the line does not); a day
+	known in too few games is printed and not judged; the weighted total combines the days as the credit does."""
+	from campaign_model.train import CreditGateError, belly_gate_bootstrap
+
+	rng = np.random.default_rng(3)
+	weights = belly_weights(3.5, 8)[0]  # (days 0..6 weighted)
+	n_games, per = 120, 40
+	games = np.repeat(np.arange(n_games), per)
+	n, K = games.size, len(weights)
+	game_effect = rng.normal(0, 1, (n_games, K))[games]
+	real_s = game_effect + rng.normal(0, 1, (n, K))
+	f_s = 0.5 * real_s + rng.normal(0, 0.5, (n, K))  # (a good share forecast)
+	real_g = game_effect + rng.normal(0, 1, (n, K))
+	f_g = 0.5 * real_g + rng.normal(0, 0.5, (n, K))
+	f_g[:, 3] = rng.normal(0, 0.7, n) * real_g[:, 3].std()  # (day 3's growth forecast: noise of 0.7 the real's spread, taken whole: ratio ~1.5)
+	real_g[:, 6] = np.where(games < 10, real_g[:, 6], np.nan)  # (day 6 known in 10 games only)
+	f_g[:, 6] = rng.normal(0, 3, n)  # (awful, but too few games to judge)
+	w_mix = np.full(n, 0.3)
+	rows, total = belly_gate_bootstrap(real_s, f_s, real_g, f_g, w_mix, weights, games, 0.4, 0.4, "none", 1.2)
+	cell = {(name, k): (v, p5, p95, n_rows, g, judged) for name, k, w, v, p5, p95, n_rows, g, judged in rows}
+	assert len(rows) == 14
+	x, f = real_s[:, 1], f_s[:, 1]
+	assert cell[("share", 1)][0] == pytest.approx(np.var(x - 0.4 * f) / np.var(x), rel=1e-9)
+	x, f = real_g[:, 2], f_g[:, 2]
+	assert cell[("growth", 2)][0] == pytest.approx(np.var(x - f) / np.var(x), rel=1e-9)
+	assert cell[("growth", 3)][1] > 1.2 and cell[("share", 1)][2] < 1.0  # (clearly noisier; clearly cleaner)
+	assert cell[("growth", 6)][4] == 10 and not cell[("growth", 6)][5]  # (10 games: not judged)
+	with pytest.raises(CreditGateError, match="growth day 3"):
+		belly_gate_bootstrap(real_s, f_s, real_g, f_g, w_mix, weights, games, 0.4, 0.4, "none", 1.2, check=True)
+	out = capsys.readouterr().out
+	assert "NOT JUDGED: under 30 games" in out and "THE WEIGHTED TOTAL" in out
+	# a cell whose single draw is over the line but whose spread is not: no stop
+	near = f_g.copy()
+	near[:, 3] = 0.25 * real_g[:, 3] + rng.normal(0, 0.83, n_games)[games] * real_g[:, 3].std()  # (a game-level error: the ratio ~1.25, wide over 40 games)
+	small = games < 40
+	rows2, _ = belly_gate_bootstrap(real_s[small], f_s[small], real_g[small], near[small], w_mix[small], weights, games[small], 0.4, 0.4, "none", 1.2)
+	v, p5 = next((v, p5) for name, k, w, v, p5, p95, *_ in rows2 if (name, k) == ("growth", 3))
+	assert p5 < 1.2 < v  # (one draw over the line, its spread across it)
+	belly_gate_bootstrap(real_s[small], f_s[small], real_g[small], near[small], w_mix[small], weights, games[small], 0.4, 0.4, "none", 1.2, check=True)  # (no stop)
+	# the weighted total as the credit's days part: rows' known days at the belly's weights, w(day) between the two
+	num_r = num_s = den = 0.0
+	ok = np.isfinite(real_s) & np.isfinite(f_s) & np.isfinite(real_g) & np.isfinite(f_g)
+	wk = np.asarray(weights)[None, :]
+	res = w_mix[:, None] * (real_s - 0.4 * f_s) + (1 - w_mix[:, None]) * (real_g - f_g)
+	real = w_mix[:, None] * real_s + (1 - w_mix[:, None]) * real_g
+	num_s, num_r, den = (np.where(ok, wk * res, 0).sum(1), np.where(ok, wk * real, 0).sum(1), np.where(ok, wk, 0).sum(1))
+	have = den > 0
+	assert total[0] == pytest.approx(np.var(num_s[have] / den[have]) / np.var(num_r[have] / den[have]), rel=1e-9)
+	assert total[1] <= total[0] <= total[2] and total[4] == n_games
+	none, _ = belly_gate_bootstrap(real_s, f_s, real_g, f_g, w_mix, weights, games, 0.4, 0.4, "all", 1.2, check=True)  # (all fitted: nothing judged, no stop)
+	assert not any(r[-1] for r in none)

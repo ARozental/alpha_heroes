@@ -2177,6 +2177,118 @@ def belly_gate(stats, weights, calibrated, ratio_max=1.2, share_trust=0.0, trust
 	return rows
 
 
+BELLY_GATE_RESAMPLES = 200  # (the gate's bootstrap over games: e5's word, 2026-11-21)
+BELLY_GATE_MIN_GAMES = 30  # (a cell whose day is known in fewer games is printed and marked, not judged)
+
+
+def _moments(groups, n_groups, *columns):
+	"""Per-group sums [G, 1 + 2 len + pairs]: the count, each column's sum and sum of squares, and the first column's
+	cross sums with the others (float64)."""
+	out = [np.bincount(groups, minlength=n_groups).astype(np.float64)]
+	for col in columns:
+		out += [np.bincount(groups, weights=col, minlength=n_groups), np.bincount(groups, weights=col * col, minlength=n_groups)]
+	for col in columns[1:]:
+		out.append(np.bincount(groups, weights=columns[0] * col, minlength=n_groups))
+	return np.stack(out, axis=1)
+
+
+def _ratio(m, coef):
+	"""var(x - coef f) / var(x) from moments [..., 6] (n, Sx, Sxx, Sf, Sff, Sxf); nan where var(x) is 0 or n < 3."""
+	n = m[..., 0]
+	with np.errstate(invalid="ignore", divide="ignore"):
+		mx, mf = m[..., 1] / n, m[..., 3] / n
+		vx, vf, cov = m[..., 2] / n - mx * mx, m[..., 4] / n - mf * mf, m[..., 5] / n - mx * mf
+		r = 1.0 - 2.0 * coef * cov / vx + coef * coef * vf / vx
+	return np.where((n >= 3) & (vx > 1e-15), r, np.nan)
+
+
+def belly_gate_bootstrap(real_share, f_share, real_growth, f_growth, w_mix, weights, games, share_trust, trust_floor, calibrated, ratio_max=1.2,
+	resamples=BELLY_GATE_RESAMPLES, min_games=BELLY_GATE_MIN_GAMES, seed=0, check=False):
+	"""(e5 for the user, 2026-11-21: the gate at 1.2 was a coin flip, growth7 1.13 / 1.12 / 1.20 / 0.87 over four
+	tables) the belly gate judged on its spread over GAMES: each weighted day's two cells (the share at the gate's
+	trust max(trust, floor) as belly_gate does, the growth as run: its forecast whole), each resampled over the update's
+	games (resamples, seeded); a cell stops the run (check) only when its 5th percentile is above ratio_max; a cell
+	whose day is known in under min_games games is printed and marked, not judged; calibrated "all": nothing judged.
+	Also the weighted total: the credit's days part as it runs (each row's known days at the belly's weights, the
+	share's weight w(day) against the growth's) with the baselines against without, var(with) / var(without), and its
+	interval (judged as a reading only). Arrays [n, K] in real units (nan unknown); w_mix [n]; games [n] ints.
+	(rows: [(name, day, weight, value, p5, p95, rows, games, judged)], total (value, p5, p95, rows, games))."""
+	mode = calibration_mode(calibrated)
+	t_run, t_gate = float(share_trust), max(float(share_trust), float(trust_floor))
+	games = np.asarray(games)
+	_, g = np.unique(games, return_inverse=True)
+	G = int(g.max()) + 1 if g.size else 0
+	rng = np.random.default_rng(seed)
+	counts = rng.multinomial(G, np.full(G, 1.0 / G), size=resamples).astype(np.float64) if G else np.zeros((resamples, 0))
+	rows, bad = [], []
+	coef_of = {}
+	for k, w in enumerate(weights):
+		if w <= 0:
+			continue
+		for name, x, f in (("share", real_share[:, k], f_share[:, k]), ("growth", real_growth[:, k], f_growth[:, k])):
+			known = np.isfinite(x) & np.isfinite(f)
+			gk = g[known]
+			m = _moments(gk, G, x[known].astype(np.float64), f[known].astype(np.float64))
+			fitted = (mode == "all") or (mode == "growth" and name == "growth")
+			if fitted:  # (calibrated: alpha + beta f, beta in [0, 1] fitted on the update's rows)
+				tot = m.sum(axis=0)
+				n_ = max(tot[0], 1.0)
+				vx, vf, cov = tot[2] / n_ - (tot[1] / n_) ** 2, tot[4] / n_ - (tot[3] / n_) ** 2, tot[5] / n_ - tot[1] * tot[3] / n_ ** 2
+				coef = float(min(1.0, max(0.0, cov / vf))) if vf > 1e-15 else 0.0
+				coefs = (coef,)
+			elif name == "share":
+				coefs = (t_run, t_gate)
+			else:
+				coefs = (1.0,)
+			coef_of[(name, k)] = coefs[0]
+			value = max(float(_ratio(m.sum(axis=0), c)) for c in coefs)
+			boot = np.max(np.stack([_ratio(counts @ m, c) for c in coefs]), axis=0)
+			boot = boot[np.isfinite(boot)]
+			p5, p95 = (float(np.percentile(boot, 5)), float(np.percentile(boot, 95))) if boot.size else (float("nan"), float("nan"))
+			n_games = int(np.unique(gk).size)
+			judged = not fitted and mode != "all" and n_games >= min_games
+			rows.append((name, k, float(w), value, p5, p95, int(known.sum()), n_games, judged))
+			if judged and p5 == p5 and p5 > ratio_max:
+				bad.append((f"{name} day {k}", value, p5))
+	# the weighted total: the days' part of the credit with the baselines against the real gains alone
+	num_res = np.zeros(len(g)); num_real = np.zeros(len(g)); den = np.zeros(len(g))
+	om = np.asarray(w_mix, dtype=np.float64)
+	for k, w in enumerate(weights):
+		if w <= 0:
+			continue
+		xs, fs, xg, fg = (np.asarray(a[:, k], dtype=np.float64) for a in (real_share, f_share, real_growth, f_growth))
+		ok = np.isfinite(xs) & np.isfinite(fs) & np.isfinite(xg) & np.isfinite(fg)
+		res = om * (xs - coef_of[("share", k)] * fs) + (1 - om) * (xg - coef_of[("growth", k)] * fg)
+		real = om * xs + (1 - om) * xg
+		num_res += np.where(ok, w * res, 0.0); num_real += np.where(ok, w * real, 0.0); den += np.where(ok, w, 0.0)
+	have = den > 0
+	a_res, a_real = num_res[have] / den[have], num_real[have] / den[have]
+	gt = g[have]
+	mt = np.stack([np.bincount(gt, minlength=G).astype(np.float64), np.bincount(gt, weights=a_real, minlength=G), np.bincount(gt, weights=a_real ** 2, minlength=G),
+		np.bincount(gt, weights=a_res, minlength=G), np.bincount(gt, weights=a_res ** 2, minlength=G)], axis=1) if G else np.zeros((0, 5))
+
+	def total_ratio(m):
+		n = m[..., 0]
+		with np.errstate(invalid="ignore", divide="ignore"):
+			vr = m[..., 2] / n - (m[..., 1] / n) ** 2
+			vs = m[..., 4] / n - (m[..., 3] / n) ** 2
+			return np.where((n >= 3) & (vr > 1e-15), vs / vr, np.nan)
+
+	tv = float(total_ratio(mt.sum(axis=0))) if G else float("nan")
+	tb = total_ratio(counts @ mt) if G else np.array([])
+	tb = tb[np.isfinite(tb)]
+	total = (tv, float(np.percentile(tb, 5)) if tb.size else float("nan"), float(np.percentile(tb, 95)) if tb.size else float("nan"), int(have.sum()), int(np.unique(gt).size))
+	if check:
+		print(f"campaign belly credit gate (the policy's first update, before any step; {mode}; the share at trust {t_gate:.2f}, as run {t_run:.2f}; {resamples} resamples over {G} games; "
+			f"a cell stops only if its 5th percentile is over {ratio_max}): cell day weight | ratio [p5, p95] rows games", flush=True)
+		for name, k, w, v, p5, p95, n_rows, n_games, judged in rows:
+			print(f"  {name:6s} {k:2d} {w:.3f} | {v:.3f} [{p5:.3f}, {p95:.3f}] {n_rows} {n_games}{'' if judged else '  (NOT JUDGED: ' + ('fitted' if mode != 'none' and (mode == 'all' or name == 'growth') else f'under {min_games} games') + ')'}", flush=True)
+		print(f"  THE WEIGHTED TOTAL (the days' part of the credit with the critic's baselines over without): {total[0]:.3f} [{total[1]:.3f}, {total[2]:.3f}] {total[3]} rows {total[4]} games (under 1: the critic makes the credit cleaner)", flush=True)
+		if bad and mode != "all":
+			raise CreditGateError(f"THE CREDIT GATE (the belly, bootstrap over games): the baselines add variance on {', '.join(f'{n} (ratio {v:.2f}, 5th percentile {p:.2f})' for n, v, p in bad)} (over {ratio_max}): stopped before the policy's first step; the user's word")
+	return rows, total
+
+
 def belly_credit(parts, end_part, lam, end_share, stats=None):
 	"""The belly credit (config.credit_belly at the learner's B; e5 for the user, 2026-11-19 20:33, 2026-11-20 07:04): A = the sum over the row's known
 	days of w_k x part_k plus the end's weight x the end point, over the sum of those weights (a row lacking a day: that
@@ -2917,8 +3029,18 @@ def ppo_update(
 			from .belly import belly_weights
 
 			# (the gate's table per day over the weighted days, kept apart from the credit line; checked at the first update)
-			horizon_stats["credit_belly_gate"] = belly_gate(d_stats, belly_weights(belly, days - 1, float(getattr(config, "credit_end_share", 0.10)))[0], getattr(config, "credit_calibrated", False),
-				float(getattr(config, "credit_gate_ratio", 1.2)), share_trust=float(share_trust), trust_floor=float(getattr(config, "trust_floor", 0.4)), check=credit_gate)
+			b_weights = belly_weights(belly, days - 1, float(getattr(config, "credit_end_share", 0.10)))[0]
+			horizon_stats["credit_belly_gate"] = belly_gate(d_stats, b_weights, getattr(config, "credit_calibrated", False),
+				float(getattr(config, "credit_gate_ratio", 1.2)), share_trust=float(share_trust), trust_floor=float(getattr(config, "trust_floor", 0.4)), check=False)
+			if credit_gate:  # (the gate judged on its spread over games: e5's word, 2026-11-21)
+				real_s = torch.from_numpy(np.asarray(daily_real[0], dtype=np.float32)).to(device) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP
+				fc_s = torch.sigmoid(c_out["value_daily_logit"].float()) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP
+				real_g = (torch.from_numpy(np.asarray(daily_real[1], dtype=np.float32)).to(device) - log_phi.unsqueeze(1)).clamp(-GROWTH_CAP, GROWTH_CAP)
+				fc_g = torch.sigmoid(c_out["growth_daily_logit"].float()) * 2 * GROWTH_CAP - GROWTH_CAP
+				row_games = (np.asarray(streams[0]) // len(COLORS)) if streams is not None else np.arange(len(decisions))
+				cells, total = belly_gate_bootstrap(*(t.detach().cpu().numpy() for t in (real_s, fc_s, real_g, fc_g, w)), b_weights, row_games, share_trust, float(getattr(config, "trust_floor", 0.4)),
+					getattr(config, "credit_calibrated", False), float(getattr(config, "credit_gate_ratio", 1.2)), min_games=int(getattr(config, "credit_gate_min_games", BELLY_GATE_MIN_GAMES)), check=True)
+				horizon_stats["credit_belly_gate_boot"], horizon_stats["credit_belly_gate_total"] = cells, total
 		if horizons:  # (each horizon's terms at the critic's own V_k and G_k; the 7-day point as the line above when uncalibrated)
 			h_value, h_growth = (c_out["value_logit"].float(), c_out["growth_logit"].float()) if crit is not None else (value_all, growth_all)
 			h_share, h_grow, horizon_stats = horizon_terms(targets, growth_real, h_value, h_growth, log_phi, share_trust, calibrated=getattr(config, "credit_calibrated", False))

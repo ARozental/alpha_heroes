@@ -472,6 +472,7 @@ class CampaignConfig:
 	# weights so each point's rms share of the advantage is its weight's share; stage B's line sets it
 	credit_equalize: bool = False
 	credit_gate_ratio: float = 1.2  # (the policy's first update: an uncalibrated baseline's variance ratio above this stops the run)
+	credit_gate_min_games: int = 30  # (credit_belly's gate, a bootstrap over games: a cell known in fewer games printed, not judged; e5 2026-11-21)
 	# One init (the user, 2026-11-19): a new run's critic body set to the policy's own tensors at construction
 	critic_body_from_policy: bool = False
 	# Stage B (campaign.stage "policy"): the critic frozen (no step: its baselines and the link's targets only); at the
