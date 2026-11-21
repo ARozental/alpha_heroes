@@ -658,6 +658,9 @@ class CampaignLearner:
 		self.optimizers_reset = ""  # (config.reset_optimizers: the last mark applied)
 		self.loss_scale, self.teacher_share = None, None  # (config.loss_shares) {"log_norm", "weight"} of the terms; the teacher's share
 		self.trust_ema = None  # (config.trust_memory) trust's slow average, trust() floors it at config.trust_floor
+		# (config.credit_belly; e5 for the user, 2026-11-21) the trust from the critic's daily heads at the belly's weights,
+		# not V5 / V7: each day's fit parts pooled as value_pool's, their explained variance, its slow average apart
+		self.belly_pool, self.belly_ev, self.belly_trust_ema = None, None, None
 		self.head_residual, self.head_var_slow, self.head_residual_updates = None, None, 0  # (config.head_scale_by "residual") the heads' running fresh excess, the variances that scale it, the updates since it began
 		self.head_weights_frozen = None  # (config.head_scale_freeze: the value heads' weights held, once that version is reached)
 		# (config.value_jump_stop) the value-loss guard: why the updates are held (None: they run), the updates' games
@@ -704,6 +707,7 @@ class CampaignLearner:
 			self.loss_scale, self.teacher_share = state.get("loss_scale"), state.get("teacher_share")
 			self.step_counts.update(state.get("step_counts") or {})
 			self.trust_ema = state.get("trust_ema")
+			self.belly_pool, self.belly_ev, self.belly_trust_ema = state.get("belly_pool"), state.get("belly_ev"), state.get("belly_trust_ema")
 			self.head_residual, self.head_var_slow, self.head_residual_updates = state.get("head_residual"), state.get("head_var_slow"), state.get("head_residual_updates", 0)
 			self.head_weights_frozen = state.get("head_weights_frozen")
 			self.grad_clips, self.clip_samples = state.get("grad_clips"), state.get("clip_samples", [])
@@ -1368,7 +1372,7 @@ class CampaignLearner:
 			out_of_memory = None
 			with self.model_lock:
 				try:
-					metrics, self.lr_scale = ppo_update(self.model, self.optimizer, decisions, targets, returns, replace(self.config, nk2_gather_weight=gather_weight, target_kl=self.config.target_kl * valve_k, **({"value_weight": 0.0, "privileged_critic": False} if getattr(self, "critic", None) is not None else {}), **({"passes": 0} if getattr(self.config, "stage", "joint") == "critic_own" else {})), critic=self._critic_batch(critic_parts, critic_rows) if getattr(self, "critic", None) is not None else None, device=self.device, lr_scale=self.lr_scale, weights=self.labels.weights, advantages=advantages, growth=growth, labels=labels, end=end, foresight=foresight, growth_real=np.concatenate(growth_real), daily_real=(np.concatenate(daily_t), np.concatenate(daily_z)) if daily_t else None, belly_value=self.belly_rule.belly if getattr(self, "belly_rule", None) is not None else None, attributed=attributed, teacher=self.teacher, teacher_weight=self.loss_weights()["teacher"], share_trust=self.trust(), growth_trust=self.grade_trust().get("G7", 0.0), teacher_sets=sets, loss_weights=self.loss_weights() if getattr(self.config, "loss_shares", False) else None, head_scale=self._head_scale() if getattr(self.config, "head_scale", False) else None, measure_noise=bool(self.config.noise_every) and self.version % self.config.noise_every == 0, streams=(np.concatenate(streams[0]), np.concatenate(streams[1])), clips=self.grad_clips if self.config.grad_clip_by_group else None, privileged={name: np.concatenate([part[name] for part in privileged]) for name in privileged[0]} if privileged else None, hidden=np.concatenate(hidden) if hidden else None, segment_k=self.segment_k if getattr(self.config, "credit_segments", False) else None, credit_gate=(getattr(self.config, "credit_horizons", False) or getattr(self.config, "credit_belly", False)) and getattr(self, "policy_updates", 0) == 0)
+					metrics, self.lr_scale = ppo_update(self.model, self.optimizer, decisions, targets, returns, replace(self.config, nk2_gather_weight=gather_weight, target_kl=self.config.target_kl * valve_k, **({"value_weight": 0.0, "privileged_critic": False} if getattr(self, "critic", None) is not None else {}), **({"passes": 0} if getattr(self.config, "stage", "joint") == "critic_own" else {})), critic=self._critic_batch(critic_parts, critic_rows) if getattr(self, "critic", None) is not None else None, device=self.device, lr_scale=self.lr_scale, weights=self.labels.weights, advantages=advantages, growth=growth, labels=labels, end=end, foresight=foresight, growth_real=np.concatenate(growth_real), daily_real=(np.concatenate(daily_t), np.concatenate(daily_z)) if daily_t else None, belly_value=self.belly_rule.belly if getattr(self, "belly_rule", None) is not None else None, attributed=attributed, teacher=self.teacher, teacher_weight=self.loss_weights()["teacher"], share_trust=CampaignLearner.credit_trust(self), growth_trust=self.grade_trust().get("G7", 0.0), teacher_sets=sets, loss_weights=self.loss_weights() if getattr(self.config, "loss_shares", False) else None, head_scale=self._head_scale() if getattr(self.config, "head_scale", False) else None, measure_noise=bool(self.config.noise_every) and self.version % self.config.noise_every == 0, streams=(np.concatenate(streams[0]), np.concatenate(streams[1])), clips=self.grad_clips if self.config.grad_clip_by_group else None, privileged={name: np.concatenate([part[name] for part in privileged]) for name in privileged[0]} if privileged else None, hidden=np.concatenate(hidden) if hidden else None, segment_k=self.segment_k if getattr(self.config, "credit_segments", False) else None, credit_gate=(getattr(self.config, "credit_horizons", False) or getattr(self.config, "credit_belly", False)) and getattr(self, "policy_updates", 0) == 0)
 				except torch.OutOfMemoryError as error:  # (handled below, once the error's frames, and their tensors, are gone)
 					import traceback
 
@@ -1479,7 +1483,8 @@ class CampaignLearner:
 		if isinstance(metrics, dict) and metrics.get("credit_belly_weights") is not None:  # (the belly's credit: its weights in use, each day's rms share of A, the agreement)
 			rms = metrics.get("credit_belly_rms") or []
 			print(f"campaign belly credit: B {metrics.get('credit_belly', float('nan')):.2f}, days 0..{metrics.get('credit_belly_last_day')} weights {metrics['credit_belly_weights']}, the end {metrics.get('credit_belly_end_weight', float('nan')):.2f}"
-				f"; each day's rms share of A {rms[: int(metrics.get('credit_belly_last_day', 0)) + 1]}, the end's {rms[-1] if rms else float('nan')}", flush=True)
+				f"; each day's rms share of A {rms[: int(metrics.get('credit_belly_last_day', 0)) + 1]}, the end's {rms[-1] if rms else float('nan')}"
+				f"; the share trust next {CampaignLearner.trust(self):.3f} (the daily heads' explained variance at the weights {getattr(self, 'belly_ev', None) if getattr(self, 'belly_ev', None) is not None else float('nan'):.4f})", flush=True)
 			for day, value in enumerate(rms[:-1]):
 				if value == value and value > 0:
 					self.writer.add_scalar(f"credit/belly_rms_day_{day:02d}", float(value), self.version)
@@ -1611,7 +1616,8 @@ class CampaignLearner:
 
 	def _note_value_ev(self, metrics):
 		"""The heads the step's estimate uses (V5, V7): their explained variance, its parts pooled over ~10 updates
-		(labels.pooled_ev)."""
+		(labels.pooled_ev). config.credit_belly: the daily heads' fit too (_note_belly_ev), whatever V5 / V7 have."""
+		CampaignLearner._note_belly_ev(self, metrics)
 		pools, evs = [], []
 		for i, k in enumerate(c.VALUE_OFFSETS[1:]):
 			pool, ev = pooled_ev(self.value_pool[i] if self.value_pool else None, metrics[f"value_parts_d{k}"])
@@ -1620,12 +1626,41 @@ class CampaignLearner:
 		if any(pool is None for pool in pools):
 			return  # (no real shares measured yet)
 		self.value_pool, self.value_ev = pools, evs
-		today, memory = self.trust_today(), self.config.trust_memory
+		today, memory = CampaignLearner.trust_today(self, belly=False), self.config.trust_memory
 		self.trust_ema = today if getattr(self, "trust_ema", None) is None else memory * self.trust_ema + (1 - memory) * today
 
-	def trust_today(self):
+	def _note_belly_ev(self, metrics):
+		"""(config.credit_belly) the critic's daily share heads' fit on our rows (ppo_update's value_parts_daily), each
+		day's parts pooled over ~10 updates (labels.pooled_ev), the belly's explained variance at the critic's weights at B
+		(train.belly_ev) and its slow average (trust_memory), the belly's trust's (e5 for the user, 2026-11-21)."""
+		from .belly import belly_weights
+		from .train import belly_ev
+
+		parts = metrics.get("value_parts_daily") if isinstance(metrics, dict) else None
+		rule = getattr(self, "belly_rule", None)
+		if not getattr(self.config, "credit_belly", False) or not parts or rule is None:
+			return
+		old = getattr(self, "belly_pool", None)
+		pools, evs = [], []
+		for k, now in enumerate(parts):
+			pool, ev = pooled_ev(old[k] if old and k < len(old) else None, now)
+			pools.append(pool)
+			evs.append(ev if pool is not None else None)
+		ev = belly_ev(evs, belly_weights(rule.belly, len(parts) - 1, float(getattr(self.config, "credit_end_share", 0.10)))[0])
+		self.belly_pool = pools
+		if ev is None:
+			return
+		self.belly_ev = ev
+		today, memory = CampaignLearner.trust_today(self), self.config.trust_memory
+		self.belly_trust_ema = today if getattr(self, "belly_trust_ema", None) is None else memory * self.belly_trust_ema + (1 - memory) * today
+
+	def trust_today(self, belly=True):
 		"""How far the value heads' fit would have the credit trust them, 0..1: their smoothed explained variance over the
-		share prior's (the worse of V5 and V7: ppo_update's value_ev) over trust_full_ev."""
+		share prior's (the worse of V5 and V7: ppo_update's value_ev) over trust_full_ev. config.credit_belly (belly):
+		the daily heads' at the belly's weights (belly_ev) in place of V5 / V7's."""
+		if belly and getattr(self.config, "credit_belly", False):
+			ev = getattr(self, "belly_ev", None)
+			return 0.0 if ev is None else float(min(1.0, max(0.0, ev / self.config.trust_full_ev)))
 		if self.value_ev is None:
 			return 0.0
 		return float(min(1.0, max(0.0, min(self.value_ev) / self.config.trust_full_ev)))
@@ -1637,11 +1672,24 @@ class CampaignLearner:
 		0.25 and the credit went three quarters Monte Carlo, the noise slowing the re-fit's own signal. The credit check
 		(credit_check) applies apart, in labels.horizon_advantages: a fit this good on the whole can still price a quick
 		gain that costs by day 7, which shows as the step's error by action type."""
+		if getattr(self.config, "credit_belly", False):  # (the belly's own: the daily heads it reads, never V5 / V7)
+			if getattr(self, "belly_ev", None) is None:
+				return 0.0
+			average = getattr(self, "belly_trust_ema", None)
+			value = average if self.config.trust_memory > 0 and average is not None else CampaignLearner.trust_today(self)
+			return float(max(self.config.trust_floor, value))
 		if self.value_ev is None:
 			return 0.0  # (nothing measured yet: no ground for the floor either, the credit leans on the real outcome)
 		average = getattr(self, "trust_ema", None)
-		value = average if self.config.trust_memory > 0 and average is not None else self.trust_today()
+		value = average if self.config.trust_memory > 0 and average is not None else CampaignLearner.trust_today(self)
 		return float(max(self.config.trust_floor, value))
+
+	def credit_trust(self):
+		"""The share trust ppo_update's credit takes: trust(); None under config.credit_belly while the belly's is not
+		measured (the policy's first update: ppo_update reads it from its own rows, train.belly_first_trust)."""
+		if getattr(self.config, "credit_belly", False) and getattr(self, "belly_ev", None) is None:
+			return None
+		return CampaignLearner.trust(self)
 
 	def _note_head_ev(self, forecasts):
 		"""Each head's explained variance at the day starts (start_forecasts), its parts pooled over ~10 updates
@@ -2224,7 +2272,7 @@ class CampaignLearner:
 
 		state = {key: value.detach().cpu() for key, value in self.model.state_dict().items()}
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
-		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "policy_updates": int(getattr(self, "policy_updates", 0)), "optimizers_reset": str(getattr(self, "optimizers_reset", "")), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {})),
+		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "policy_updates": int(getattr(self, "policy_updates", 0)), "optimizers_reset": str(getattr(self, "optimizers_reset", "")), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "belly_pool": getattr(self, "belly_pool", None), "belly_ev": getattr(self, "belly_ev", None), "belly_trust_ema": getattr(self, "belly_trust_ema", None), "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {})),
 			"belly_rule": self.belly_rule.state() if getattr(self, "belly_rule", None) is not None else None} if getattr(self, "critic", None) is not None else {})}, path)
 
 	# ---- the loss shares (config.loss_shares) ----

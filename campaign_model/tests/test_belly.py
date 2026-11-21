@@ -175,12 +175,12 @@ def test_an_update_in_belly_mode_credits_our_rows_by_the_daily_heads_reads_and_g
 	none = {"rivals": np.full((n, PRIVILEGED_RIVALS), -1, np.int64), "present": np.zeros((n, PRIVILEGED_RIVALS), np.float32), "share_logit": np.zeros(n, np.float32)}
 	decode = lambda rows: {k: v[rows] for k, v in x.items()}  # noqa: E731
 
-	def run(config, gate=False, model=None):
+	def run(config, gate=False, model=None, trust=1.0):
 		m = model if model is not None else copy.deepcopy(policy)
 		crit = {"module": copy.deepcopy(critic), "optimizer": None, "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None}
 		crit["optimizer"] = critic_optimizer(crit["module"], config)
 		return m, ppo_update(m, torch.optim.Adam(m.parameters(), lr=1e-3), decisions, targets, None, config, decode=decode, growth=growth, growth_real=growth, labels=targets,
-			critic=crit, daily_real=(daily_t, daily_z), belly_value=3.0, credit_gate=gate)[0]
+			critic=crit, daily_real=(daily_t, daily_z), belly_value=3.0, credit_gate=gate, share_trust=trust)[0]
 
 	_, metrics = run(cfg)
 	assert metrics["credit_belly"] == 3.0 and metrics["credit_belly_last_day"] == 5 and len(metrics["credit_belly_rms"]) == DAYS + 2
@@ -192,6 +192,52 @@ def test_an_update_in_belly_mode_credits_our_rows_by_the_daily_heads_reads_and_g
 		run(dataclasses_replace(cfg, credit_gate_ratio=0.0), gate=True, model=before)
 	assert all(torch.equal(a, b) for a, b in zip(before.parameters(), policy.parameters()))  # (stopped before any step)
 	assert "campaign belly credit gate" in capsys.readouterr().out
+	# (e5 for the user, 2026-11-21) the daily heads' fit on our rows each update, the learner's belly trust's; with no
+	# trust measured (share_trust None), the first update's from its own rows: 12 rows a day, under the minimum: the floor
+	assert len(metrics["value_parts_daily"]) == DAYS + 1 and metrics["value_rows_daily"][12] == n - 3
+	_, first = run(cfg, trust=None)
+	assert first["credit_belly_first_trust"] == cfg.trust_floor and first["credit_belly_first_ev"] != first["credit_belly_first_ev"]
+	assert "the first trust 0.400" in capsys.readouterr().out
+
+
+def test_the_belly_trust_reads_the_weighted_days_never_v5_or_v7():
+	"""(e5 for the user, 2026-11-21) under credit_belly the share baseline's trust is the critic's daily heads' explained
+	variance on our rows at the belly's weights (days outside the belly and the end left out), over trust_full_ev,
+	floored, slowly averaged; V5 / V7's fit never enters. Unmeasured: credit_trust None (ppo_update reads its own rows);
+	the first update's trust from its own rows, a weighted day with too few known rows left out, else the floor."""
+	from types import SimpleNamespace
+
+	from campaign_model.config import CampaignConfig
+	from campaign_model.learner import CampaignLearner
+	from campaign_model.train import belly_ev, belly_first_trust, belly_value_parts
+
+	w = belly_weights(3.5, DAYS)[0]
+	assert w[7] == 0.0 and w[6] > 0
+	evs = [0.2] * 7 + [-5.0] * (DAYS - 6)  # (day 7 on: badly fit, weight 0)
+	assert belly_ev(evs, w) == pytest.approx(0.2)
+	assert belly_ev([None] * (DAYS + 1), w) is None
+	assert belly_ev([0.1, None, 0.3] + [0.0] * (DAYS - 2), [1.0, 1.0, 1.0] + [0.0] * (DAYS - 2)) == pytest.approx(0.2)
+	parts = [(0.8, 1.0)] * (DAYS + 1)  # (each day explains 0.2)
+	assert belly_first_trust(parts, [500] * (DAYS + 1), w, 0.4, 0.4) == (pytest.approx(0.5), pytest.approx(0.2))
+	assert belly_first_trust(parts, [500] * (DAYS + 1), w, 0.4, 0.6)[0] == 0.6  # (floored)
+	assert belly_first_trust(parts, [10] * (DAYS + 1), w, 0.4, 0.4) == (0.4, None)  # (too few rows: the floor)
+	logits = torch.zeros(50, DAYS + 1)
+	targets = np.full((50, DAYS + 1), 0.5, np.float32)
+	targets[:, 0] = np.linspace(0.3, 0.7, 50)
+	targets[:20, 3] = np.nan
+	fit, rows = belly_value_parts(logits, targets)
+	assert rows[3] == 30 and fit[0][0] == pytest.approx(fit[0][1]) and fit[0][1] > 0  # (a constant forecast explains nothing)
+
+	cfg = CampaignConfig(credit_belly=True, critic_days=DAYS)
+	learner = SimpleNamespace(config=cfg, belly_rule=BellyRule(belly=3.5, days=DAYS), value_ev=[-3.0, -3.0], trust_ema=None, belly_pool=None, belly_ev=None, belly_trust_ema=None)
+	assert CampaignLearner.credit_trust(learner) is None and CampaignLearner.trust(learner) == 0.0
+	CampaignLearner._note_belly_ev(learner, {"value_parts_daily": [(0.7, 1.0)] * 7 + [(9.0, 1.0)] * (DAYS - 6)})
+	assert learner.belly_ev == pytest.approx(0.3)  # (days 0-6 only: day 7 on, explaining -8, weigh nothing)
+	assert CampaignLearner.trust(learner) == pytest.approx(0.75) and CampaignLearner.credit_trust(learner) == pytest.approx(0.75)  # (0.3 / trust_full_ev 0.4; V5 / V7's -3 nowhere)
+	CampaignLearner._note_belly_ev(learner, {"value_parts_daily": [(0.9, 1.0)] * (DAYS + 1)})
+	assert 0.1 < learner.belly_ev < 0.3 and learner.belly_trust_ema == pytest.approx(0.98 * 0.75 + 0.02 * CampaignLearner.trust_today(learner))
+	off = SimpleNamespace(config=CampaignConfig(critic_days=DAYS), belly_rule=learner.belly_rule, value_ev=[0.2, 0.3], trust_ema=None, belly_ev=0.39, belly_trust_ema=None)
+	assert CampaignLearner.trust(off) == pytest.approx(0.5)  # (credit_belly off: V5 / V7 as before, the worse 0.2 / 0.4)
 
 
 def dataclasses_replace(cfg, **kw):

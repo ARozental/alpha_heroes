@@ -2200,6 +2200,43 @@ def belly_credit(parts, end_part, lam, end_share, stats=None):
 	return advantage, components
 
 
+BELLY_TRUST_MIN_ROWS = 200  # (the first policy update's trust from its own rows: a weighted day with fewer known rows is left out)
+
+
+def belly_value_parts(value_daily_logit, daily_targets):
+	"""(config.credit_belly) the critic's daily share heads' fit on these rows, day by day: [(var(real - forecast),
+	var(real)), ...] [days], in the labels' encoding (as value_parts_d<k>: explained variance is unchanged by the
+	linear map to real units), nan where a day has fewer than 2 known rows; and each day's known rows."""
+	forecast = torch.sigmoid(value_daily_logit.float()).detach().cpu().numpy()
+	real = np.asarray(daily_targets, dtype=np.float32)
+	days = min(forecast.shape[1], real.shape[1])
+	return [residual_variances(forecast[:, k], real[:, k]) for k in range(days)], [int(np.isfinite(real[:, k]).sum()) for k in range(days)]
+
+
+def belly_ev(evs, weights):
+	"""The belly's explained variance: each weighted day's explained variance at the belly's own weights (the critic's
+	at the same B; the end apart, it is not a share baseline), over the weights of the days that have one; None when
+	none has (e5 for the user, 2026-11-21: the share baseline built from days 0..6 is not scaled by a head it never
+	reads, V7)."""
+	total = used = 0.0
+	for ev, w in zip(evs, weights):
+		if w > 0 and ev is not None and np.isfinite(ev):
+			total, used = total + w * float(ev), used + w
+	return total / used if used > 0 else None
+
+
+def belly_first_trust(parts, rows, weights, trust_full_ev, trust_floor, min_rows=BELLY_TRUST_MIN_ROWS):
+	"""(config.credit_belly) the trust of the policy's first update, before the learner has measured one: the belly's
+	explained variance on this update's own rows (the critic as the gate reads it) over trust_full_ev, floored at
+	trust_floor; a weighted day with under min_rows known rows left out, and the floor when none is left. (trust, ev
+	or None)."""
+	evs = [1.0 - r / v if n >= min_rows and np.isfinite(r) and np.isfinite(v) and v > 0 else None for (r, v), n in zip(parts, rows)]
+	ev = belly_ev(evs, weights)
+	if ev is None:
+		return float(trust_floor), None
+	return float(max(trust_floor, min(1.0, max(0.0, ev / trust_full_ev)))), ev
+
+
 def class_agreement(classes, game, columns, min_rows=BELLY_CLASS_MIN):
 	"""(e5's agreement reading) each class's mean and game-clustered t of each column ({name: [n] standardized credit},
 	nan rows left out): {class: {name: (mean, t, rows)}}, classes of min_rows or more."""
@@ -2821,6 +2858,19 @@ def ppo_update(
 	if belly > 0 and daily_real is not None and config.credit == "schedule" and crit is not None and "value_daily_logit" in c_out:
 		horizons = False
 	horizon_stats = {}
+	belly_parts_fit = None
+	if belly > 0 and daily_real is not None and crit is not None and "value_daily_logit" in c_out:  # (the learner's belly trust: the daily heads' fit on our rows, each update)
+		from .belly import belly_weights
+
+		belly_parts_fit, belly_rows = belly_value_parts(c_out["value_daily_logit"], daily_real[0])
+		horizon_stats["value_parts_daily"], horizon_stats["value_rows_daily"] = belly_parts_fit, belly_rows
+	if share_trust is None:  # (the learner has measured none: config.credit_belly's first policy update reads its own rows; else the real outcome alone, as before)
+		share_trust = 0.0
+		if belly_parts_fit is not None:
+			share_trust, first_ev = belly_first_trust(belly_parts_fit, belly_rows, belly_weights(belly, len(belly_parts_fit) - 1, float(getattr(config, "credit_end_share", 0.10)))[0], float(getattr(config, "trust_full_ev", 0.4)), float(getattr(config, "trust_floor", 0.4)))
+			horizon_stats["credit_belly_first_trust"], horizon_stats["credit_belly_first_ev"] = share_trust, first_ev if first_ev is not None else float("nan")
+			print(f"campaign belly credit: the first trust {share_trust:.3f} from this update's own rows (the belly's explained variance {first_ev if first_ev is not None else float('nan'):.4f}"
+				+ (f" over trust_full_ev {float(getattr(config, 'trust_full_ev', 0.4)):.2f}, floored at {float(getattr(config, 'trust_floor', 0.4)):.2f})" if first_ev is not None else f"; too few rows a weighted day, under {BELLY_TRUST_MIN_ROWS}: the floor)"), flush=True)
 	if config.credit == "schedule" and growth_real is not None:  # (config.credit: the share's weight grows by the day)
 		real7 = torch.from_numpy(np.asarray(growth_real, dtype=np.float32)[:, -1]).to(device)
 		grow = (real7 - log_phi).clamp(-GROWTH_CAP, GROWTH_CAP) - (torch.sigmoid(growth_now) * 2 * GROWTH_CAP - GROWTH_CAP)
