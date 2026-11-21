@@ -751,7 +751,8 @@ class CampaignLearner:
 				from .belly import BellyRule
 
 				self.belly_rule = BellyRule(belly=config.belly_start, days=config.critic_days, end_share=config.belly_end_share, growth_weight=config.growth_weight, window=config.belly_window,
-					patience=config.belly_patience, step=config.belly_step, down_rise=config.belly_down_rise, cooldown=config.belly_cooldown, new_best=config.belly_new_best, floor=config.belly_floor)
+					patience=config.belly_patience, step=config.belly_step, down_rise=config.belly_down_rise, cooldown=config.belly_cooldown, new_best=config.belly_new_best, floor=config.belly_floor,
+					hold=bool(getattr(config, "belly_hold", False)))
 			resumed_critic = False
 			if resume and latest.exists():
 				saved = torch.load(latest, map_location=device, weights_only=False)
@@ -761,6 +762,10 @@ class CampaignLearner:
 
 					self.belly_rule = BellyRule(**saved["belly_rule"])
 					print(f"campaign: the belly resumed at B {self.belly_rule.belly:.2f} ({self.belly_rule.windows} windows judged, {len(self.belly_rule.moves)} moves)", flush=True)
+				if self.belly_rule is not None:
+					self.belly_rule.hold = bool(getattr(config, "belly_hold", False))  # (the line's, at every start)
+					if self.belly_rule.hold:
+						print(f"campaign: the belly HELD at B {self.belly_rule.belly:.2f}: no UP while campaign.belly_hold is set (DOWN as before)", flush=True)
 				if "critic" in saved:
 					self.critic, self.critic_optimizer, added = load_critic(self.critic, config, saved["critic"], saved["critic_optimizer"])
 					self.critic_own_weight = min(float(saved.get("critic_own_weight", 1.0)), float(getattr(config, "critic_own_cap", CRITIC_OWN_CAP)))  # (a lowered cap from the first update)

@@ -430,6 +430,9 @@ class CampaignConfig:
 	belly_cooldown: int = 20
 	belly_new_best: float = 0.002
 	belly_floor: float = 1.0
+	# (the user, 2026-11-20 19:29: "lets not raise the poisson_parameter for some time") B is not raised while set: the
+	# rule's UP never fires (its windows, its best and DOWN as before); read at every start, never saved with the rule
+	belly_hold: bool = False
 	nk2_game_gb: float = 2.0  # an NK2 game's own memory (its process tree) above this ends it, a counted failure, its run directory kept (0: no cap)
 	nk2_keep_games: int = 0  # the first this many stream games' groups, as labelled, kept in run_dir/campaign/nk2_kept (a ridge's rows)
 	# The teacher's records kept a player-day IN THE CLIENT (e5 for the user, 2026-11-20: the client encoded, copied,

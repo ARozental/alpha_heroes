@@ -280,3 +280,17 @@ def test_the_ridge_reads_what_position_explains_out_of_fold_and_skill_is_the_cri
 	assert all(r <= 0.01 for r in critic_r2)
 	c, r = 0.5, 0.2
 	assert (c - r) / (1 - r) == pytest.approx(0.375)
+
+
+def test_a_held_rule_never_steps_up_and_the_hold_is_never_saved():
+	"""config.belly_hold (the user, 2026-11-20 19:29): held, the same flat windows that step B up move nothing; the
+	rule's state carries no hold (each start sets it from the line), and a restored, unheld rule steps up as before."""
+	rule = BellyRule(belly=3.5, days=DAYS, window=4, patience=5, hold=True)
+	for _ in range(12):
+		assert window(rule, flat()) is None
+	assert rule.belly == 3.5 and rule.stale >= 5
+	assert "hold" not in rule.state()
+	again = BellyRule(**rule.state())
+	assert again.hold is False
+	line = window(again, flat())
+	assert line and "UP 3.50 -> 3.75" in line

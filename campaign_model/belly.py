@@ -81,7 +81,8 @@ class BellyRule:
 	Never below `floor`. Before the first UP there is nothing to go down from. Nothing else moves it."""
 
 	def __init__(self, belly=3.0, days=28, end_share=0.10, growth_weight=0.5, window=20, patience=5, step=0.25, down_rise=0.02, cooldown=20, new_best=0.002,
-			floor=1.0, best=None, stale=0, prev=None, k_best=None, rises=0, cool=0, pending=None, windows=0, moves=None, count=None):
+			floor=1.0, best=None, stale=0, prev=None, k_best=None, rises=0, cool=0, pending=None, windows=0, moves=None, count=None, hold=False):
+		self.hold = bool(hold)  # (config.belly_hold, the user 2026-11-20: no UP while held; DOWN as before; never saved: each start sets it from the line)
 		self.belly, self.days, self.end_share, self.growth_weight = float(belly), int(days), float(end_share), float(growth_weight)
 		self.window, self.patience, self.step, self.down_rise, self.cooldown, self.new_best, self.floor = int(window), int(patience), float(step), float(down_rise), int(cooldown), float(new_best), float(floor)
 		self.best, self.stale, self.prev, self.k_best, self.rises, self.cool = best, int(stale), prev, k_best, int(rises), int(cool)
@@ -139,7 +140,7 @@ class BellyRule:
 				self.best, self.stale = self.r(medians), 0
 				self.moves.append({"version": version, "to": self.belly, "why": "down"})
 				return line
-		if self.stale >= self.patience and self.cool == 0 and self.belly + self.step <= self.top + 1e-9:  # (UP)
+		if not self.hold and self.stale >= self.patience and self.cool == 0 and self.belly + self.step <= self.top + 1e-9:  # (UP; never while held)
 			line = f"belly UP {self.belly:.2f} -> {self.belly + self.step:.2f}: {self.stale} windows with no new best (best R {self.best:.4f})"
 			self.prev, self.k_best = self.belly, self.best
 			self.belly = self.belly + self.step
