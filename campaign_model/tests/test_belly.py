@@ -185,13 +185,14 @@ def test_an_update_in_belly_mode_credits_our_rows_by_the_daily_heads_reads_and_g
 	_, metrics = run(cfg)
 	assert metrics["credit_belly"] == 3.0 and metrics["credit_belly_last_day"] == 5 and len(metrics["credit_belly_rms"]) == DAYS + 2
 	gate = metrics["credit_belly_gate"]
-	assert [row[0] for row in gate] == [0, 1, 2, 3, 4, 5] and all(len(row[2]) == 5 for row in gate)
+	assert [row[0] for row in gate] == [0, 1, 2, 3, 4, 5] and all(len(row[2]) == 6 for row in gate)
 	assert "credit_share2_var_ratio" not in metrics  # (the four points off: horizons replaced)
 	before = copy.deepcopy(policy)
 	with pytest.raises(CreditGateError, match="belly"):
 		run(dataclasses_replace(cfg, credit_gate_ratio=0.0, credit_gate_min_games=1), gate=True, model=before)
 	assert all(torch.equal(a, b) for a, b in zip(before.parameters(), policy.parameters()))  # (stopped before any step)
-	assert "campaign belly credit gate" in capsys.readouterr().out
+	out = capsys.readouterr().out
+	assert "campaign belly credit gate" in out and "campaign belly credit readings" in out and "fit(beta)" in out  # (the per-day readings beside the bootstrap gate)
 	# (e5 for the user, 2026-11-21) the daily heads' fit on our rows each update, the learner's belly trust's; with no
 	# trust measured (share_trust None), the first update's from its own rows: 12 rows a day, under the minimum: the floor
 	assert len(metrics["value_parts_daily"]) == DAYS + 1 and metrics["value_rows_daily"][12] == n - 3

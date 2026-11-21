@@ -2146,11 +2146,13 @@ def four_point(parts, end_part, weights, equalize=False, stats=None):
 BELLY_CLASS_MIN = 30  # (the belly credit's agreement table: a class of this many rows or more)
 
 
-def belly_gate(stats, weights, calibrated, ratio_max=1.2, share_trust=0.0, trust_floor=0.4, check=False):
+def belly_gate(stats, weights, calibrated, ratio_max=1.2, share_trust=0.0, trust_floor=0.4, check=False, judge=True):
 	"""(e5, 2026-11-20 07:04) the credit gate's table per day in the belly: for each day with weight, its weight and each
 	term's rho, s, variance ratio (the share's at the trust the run will use, max(trust, floor), as credit_gate_check's),
-	the fit's ratio and the rows; printed at the policy's first update. check: a weighted day's ratio above ratio_max
-	stops the run (CreditGateError) unless calibrated "all", as credit_gate_check does on the four points.
+	the fit's ratio and the rows; printed at the policy's first update. check: printed, and (judge) a weighted day's
+	ratio above ratio_max stops the run (CreditGateError) unless calibrated "all", as credit_gate_check does on the four
+	points; judge False (the bootstrap gate judges: belly_gate_bootstrap): the table a reading (e5, 2026-11-21: the
+	correlation, the ratio at the trust in use and at the fitted scale, per day, to tell a wrong scale from no ranking).
 	[(day, weight, share (rho, s, ratio, fit_ratio, n), growth (...))]."""
 	mode = calibration_mode(calibrated)
 	t = max(float(share_trust), float(trust_floor))
@@ -2161,18 +2163,19 @@ def belly_gate(stats, weights, calibrated, ratio_max=1.2, share_trust=0.0, trust
 		cells = []
 		for name in ("share", "growth"):
 			tag = f"credit_{name}{k}"
-			rho, s_, ratio, fit, n = (stats.get(f"{tag}_{key}", float("nan")) for key in ("rho", "s", "var_ratio", "fit_ratio", "n"))
+			rho, s_, ratio, fit, n, beta = (stats.get(f"{tag}_{key}", float("nan")) for key in ("rho", "s", "var_ratio", "fit_ratio", "n", "fit_beta"))
 			if name == "share" and mode != "all" and rho == rho and s_ == s_:
 				ratio = max(ratio, 1.0 - 2.0 * t * rho * s_ + t * t * s_ * s_) if ratio == ratio else 1.0 - 2.0 * t * rho * s_ + t * t * s_ * s_
 			if ratio == ratio and ratio > ratio_max:
 				bad.append((f"{name} day {k}", ratio))
-			cells.append((rho, s_, ratio, fit, int(n) if n == n else 0))
+			cells.append((rho, s_, ratio, fit, int(n) if n == n else 0, float(beta)))
 		rows.append((k, float(w), cells[0], cells[1]))
 	if check:
-		print(f"campaign belly credit gate (the policy's first update, before any step; {mode}; the share terms at trust {t:.2f}): day weight | share rho s ratio fit n | growth rho s ratio fit n", flush=True)
+		print(f"campaign belly credit {'gate' if judge else 'readings'} (the policy's first update, before any step; {mode}; the share terms at trust {t:.2f}): day weight | share rho s ratio fit(beta) n | growth rho s ratio fit(beta) n"
+			+ ("" if judge else "  [a reading: rho the forecast's correlation with the outcome, ratio at the trust in use, fit at the least-squares scale beta in [0, 1]; the bootstrap gate judges]"), flush=True)
 		for k, w, sh, gr in rows:
-			print(f"  {k:2d} {w:.3f} | " + " | ".join(f"{c[0]:+.3f} {c[1]:.2f} {c[2]:.2f} {c[3]:.2f} {c[4]}" for c in (sh, gr)), flush=True)
-		if bad and mode != "all":
+			print(f"  {k:2d} {w:.3f} | " + " | ".join(f"{c[0]:+.3f} {c[1]:.2f} {c[2]:.2f} {c[3]:.2f}({c[5]:.2f}) {c[4]}" for c in (sh, gr)), flush=True)
+		if bad and mode != "all" and judge:
 			raise CreditGateError(f"THE CREDIT GATE (the belly): the baselines add variance on {', '.join(f'{n} (ratio {v:.2f})' for n, v in bad)} (over {ratio_max}): stopped before the policy's first step; campaign.credit_calibrated=growth (or all) or the user's word")
 	return rows
 
@@ -3031,7 +3034,7 @@ def ppo_update(
 			# (the gate's table per day over the weighted days, kept apart from the credit line; checked at the first update)
 			b_weights = belly_weights(belly, days - 1, float(getattr(config, "credit_end_share", 0.10)))[0]
 			horizon_stats["credit_belly_gate"] = belly_gate(d_stats, b_weights, getattr(config, "credit_calibrated", False),
-				float(getattr(config, "credit_gate_ratio", 1.2)), share_trust=float(share_trust), trust_floor=float(getattr(config, "trust_floor", 0.4)), check=False)
+				float(getattr(config, "credit_gate_ratio", 1.2)), share_trust=float(share_trust), trust_floor=float(getattr(config, "trust_floor", 0.4)), check=credit_gate, judge=False)
 			if credit_gate:  # (the gate judged on its spread over games: e5's word, 2026-11-21)
 				real_s = torch.from_numpy(np.asarray(daily_real[0], dtype=np.float32)).to(device) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP
 				fc_s = torch.sigmoid(c_out["value_daily_logit"].float()) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP
