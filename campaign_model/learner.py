@@ -778,7 +778,10 @@ class CampaignLearner:
 			from .nk2_stream import NK2Stream
 
 			self.nk2_stream = NK2Stream(config.nk2_heldout_games, config.nk2_heldout_rows, config.nk2_floor_games, heldout_path=self.out / "nk2_heldout.pkl",
-				daily_heldout_path=(self.out / "nk2_heldout_daily.pkl") if int(getattr(config, "critic_days", 0) or 0) > 0 else None)
+				daily_heldout_path=(self.out / "nk2_heldout_fresh.pkl") if getattr(config, "nk2_heldout_fresh", False) else (self.out / "nk2_heldout_daily.pkl") if int(getattr(config, "critic_days", 0) or 0) > 0 else None)
+			# (config.nk2_heldout_fresh, stage scorer, e5 2026-11-22: the stream's second held-out slot (the critic's daily one,
+			# unread by the scorer) takes this start's first new games, their seeds never drawn before; it becomes the scorer's
+			# headline once fixed, the first held-out (seeds every start drew again) kept as "seen seeds"; training goes on)
 			CampaignLearner.take_carried_nk2(self, resume)
 			print(f"campaign: the critic's NK2 stream: {config.nk2_games} games at once here, {config.nk2_remote} loader workers for remote slots, {config.nk2_days} days a game; an update takes {config.nk2_rows or 'by critic_pool_share'} rows leaving {config.nk2_floor_games} games in the buffer, no game starts past {config.nk2_buffer_cap_games}; the held-out {'read from ' + str(self.out / 'nk2_heldout.pkl') if self.nk2_stream.heldout is not None else f'the first {config.nk2_heldout_games} games ({config.nk2_heldout_rows} rows)'}", flush=True)
 		if getattr(config, "critic_net", False):
@@ -898,6 +901,8 @@ class CampaignLearner:
 		if getattr(config, "stage", "joint") == "scorer":  # (the scorer served once the server is here; phase 2's arm S asks for it from the first game)
 			CampaignLearner._serve_scorer(self)
 			stream = getattr(self, "nk2_stream", None)
+			if getattr(config, "nk2_heldout_fresh", False) and stream is not None:
+				print(f"campaign: stage scorer: the fresh held-out (config.nk2_heldout_fresh): {'read from ' + str(stream.daily_heldout_path.name) if stream.daily_heldout is not None else 'from the first ' + str(stream.heldout_games) + ' new games of this start (their seeds never drawn before)'}; the first held-out kept as seen seeds", flush=True)
 			if stream is not None and stream.heldout is None and stream.buffer:  # (a carried buffer over the cap starts no new game: the held-out from its games)
 				used = stream.heldout_from_buffer()
 				print(f"campaign: stage scorer: the held-out made from {used} of the carried buffer's games ({sum(g['trained'] for g in stream.heldout or [])} rows; out of the buffer, never trained on)", flush=True)
@@ -2057,8 +2062,17 @@ class CampaignLearner:
 		except Exception as error:  # noqa: BLE001 (one game: never the run's end)
 			print(f"campaign: FAILURE: the NK2 game {item.get('key')} did not label ({type(error).__name__}: {str(error)[:200]})", flush=True)
 			return
+		stream = self.nk2_stream
+		fresh = bool(getattr(self.config, "nk2_heldout_fresh", False))
+		filling = lambda: stream.daily_heldout is None if fresh else stream.heldout is None  # noqa: E731 (the recorded held-out still filling)
+		if filling() and item.get("seed") is not None:  # (the held-out's games while it fills: their map, seed, players, size; e5 2026-11-22)
+			meta = self.nk2_heldout_meta = getattr(self, "nk2_heldout_meta", None) or {}
+			meta[str(item["key"])] = {k: item.get(k) for k in ("map", "seed", "players", "size")}
 		if groups:
-			self.nk2_stream.put(item["key"], groups)
+			was = filling()
+			stream.put(item["key"], groups)
+			if was and not filling() and getattr(self, "nk2_heldout_meta", None):
+				CampaignLearner._write_heldout_games(self)
 		hosts = getattr(self, "nk2_hosts", None)
 		if hosts is None:
 			hosts = self.nk2_hosts = Counter()
@@ -2179,20 +2193,32 @@ class CampaignLearner:
 		pool = assemble(groups) if groups else None
 		if pool is None:
 			return False
+		fresh = self.nk2_stream.daily_heldout if getattr(self.config, "nk2_heldout_fresh", False) else None
+		if fresh and not getattr(self, "scorer_heldout_is_fresh", False):  # (the fresh held-out fixed: the headline; the one before it the seen seeds' ruler)
+			if self.scorer_heldout is not None:
+				self.scorer_heldout3 = self.scorer_heldout
+			elif self.nk2_stream.heldout:
+				self.scorer_heldout3 = heldout_set(self.critic, self.nk2_stream.heldout, self.scorer_scales, self.config, self.device)
+			self.scorer_heldout = heldout_set(self.critic, fresh, self.scorer_scales, self.config, self.device)
+			self.scorer_heldout_is_fresh = True
+			print(f"campaign scorer: the held-out: {len(self.scorer_heldout['decisions'])} pairs from never-drawn seeds (the headline from here); the seen seeds' {len(self.scorer_heldout3['decisions']) if self.scorer_heldout3 else 0} pairs a ruler beside it", flush=True)
 		if self.scorer_heldout is None and self.nk2_stream.heldout:
 			self.scorer_heldout = heldout_set(self.critic, self.nk2_stream.heldout, self.scorer_scales, self.config, self.device)
-			print(f"campaign scorer: the held-out: {len(self.scorer_heldout['decisions'])} pairs (fixed, never trained on)", flush=True)
-		old = self.out / "nk2_heldout_old.pkl"  # (e5 2026-11-22: the earlier ruler kept as a second fixed set, the two tied by an overlap reading)
-		if getattr(self, "scorer_heldout2", None) is None and old.exists():
-			try:
-				with old.open("rb") as f:
-					loaded = pickle.load(f)
-				g2 = loaded if isinstance(loaded, list) else loaded.get("groups", loaded.get("heldout", []))
-				self.scorer_heldout2 = heldout_set(self.critic, g2, self.scorer_scales, self.config, self.device)
-				print(f"campaign scorer: the second fixed held-out (the old ruler): {len(self.scorer_heldout2['decisions'])} pairs", flush=True)
-			except Exception as error:  # noqa: BLE001
-				self.scorer_heldout2 = False
-				print(f"campaign: FAILURE: the old held-out not read ({type(error).__name__}: {str(error)[:200]})", flush=True)
+			print(f"campaign scorer: the held-out: {len(self.scorer_heldout['decisions'])} pairs (fixed, never trained on){'; seen seeds: the headline until the fresh one is fixed' if getattr(self.config, 'nk2_heldout_fresh', False) else ''}", flush=True)
+		# (e5 2026-11-22: the earlier rulers kept as fixed sets beside the headline: the old recorder's, and the held-out of
+		# seeds every start drew again ("seen seeds": its openings shared with trained games), the headline's from new seeds)
+		for attr, name, label in (("scorer_heldout2", "nk2_heldout_old.pkl", "the second fixed held-out (the old ruler)"),):
+			path = self.out / name
+			if getattr(self, attr, None) is None and path.exists():
+				try:
+					with path.open("rb") as f:
+						loaded = pickle.load(f)
+					g2 = loaded if isinstance(loaded, list) else loaded.get("groups", loaded.get("heldout", []))
+					setattr(self, attr, heldout_set(self.critic, g2, self.scorer_scales, self.config, self.device))
+					print(f"campaign scorer: {label}: {len(getattr(self, attr)['decisions'])} pairs", flush=True)
+				except Exception as error:  # noqa: BLE001
+					setattr(self, attr, False)
+					print(f"campaign: FAILURE: {label} not read ({type(error).__name__}: {str(error)[:200]})", flush=True)
 		if self.scorer_trained is None:  # (the tensors the scorer's loss reaches, besides its own: once, printed; the frozen set's must get none)
 			names = trained_set(self.model, self.scorer, self.scorer_tap, pair_decisions(pool)[:8], self.device)
 			bad = sorted(set(names) & set(self.scorer_frozen_names))
@@ -2213,6 +2239,7 @@ class CampaignLearner:
 		with self.scorer_ema.applied():  # (the averaged weights' readings: the held-out and the old ruler; e5 for the user, 2026-11-22 15:53)
 			avg = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout, self.scorer_scales, self.device, self.config, boot=int(getattr(self.config, "scorer_boot", 100) or 0))
 			avg_old = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout2, self.scorer_scales, self.device, self.config) if getattr(self, "scorer_heldout2", None) else {}
+			avg_seen = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout3, self.scorer_scales, self.device, self.config) if getattr(self, "scorer_heldout3", None) else {}
 		if critic_hash(self.critic) != self.scorer_critic_hash:
 			raise SystemExit("campaign scorer: THE CRITIC CHANGED (its hash): stopped")
 		if heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names) != self.scorer_frozen_hash:
@@ -2231,17 +2258,19 @@ class CampaignLearner:
 		g = lambda r, k: r.get(k, float("nan"))  # noqa: E731
 		print(f"campaign scorer averaged weights: held-out unexplained {g(avg, 'unexplained'):.4f} (se {g(avg, 'unexplained_se'):.4f}) same-day {g(avg, 'sameday_unexplained'):.4f} next-day {g(avg, 'nextday_unexplained'):.4f}"
 			+ (f"; the old ruler {g(avg_old, 'unexplained'):.4f} same-day {g(avg_old, 'sameday_unexplained'):.4f}" if avg_old else "")
+			+ (f"; seen seeds {g(avg_seen, 'unexplained'):.4f} same-day {g(avg_seen, 'sameday_unexplained'):.4f}" if avg_seen else "")
 			+ f"  | live: held-out {g(held, 'unexplained'):.4f} same-day {g(held, 'sameday_unexplained'):.4f} next-day {g(held, 'nextday_unexplained'):.4f}", flush=True)
 		print("campaign scorer averaged mse ratios held-out same-day: " + " ".join(f"{n} {g(avg, 'sameday_' + n):.3f}" for n in NAMES), flush=True)
 		for n in ("unexplained", "sameday_unexplained", "nextday_unexplained"):
 			if g(avg, n) == g(avg, n):
 				self.writer.add_scalar(f"scorer/avg_{n}_heldout", float(avg[n]), self.version)
-		if getattr(self, "scorer_heldout2", None):
-			old_r = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout2, self.scorer_scales, self.device, self.config)
-			print(f"campaign scorer held-out (the old ruler, {len(self.scorer_heldout2['decisions'])} pairs): unexplained {old_r.get('unexplained', float('nan')):.4f} same-day {old_r.get('sameday_unexplained', float('nan')):.4f} next-day {old_r.get('nextday_unexplained', float('nan')):.4f}", flush=True)
-			for n in ("unexplained", "sameday_unexplained", "nextday_unexplained"):
-				if old_r.get(n, float("nan")) == old_r.get(n, float("nan")):
-					self.writer.add_scalar(f"scorer/{n}_heldout_old", float(old_r[n]), self.version)
+		for attr, label, tag in (("scorer_heldout2", "the old ruler", "old"), ("scorer_heldout3", "seen seeds", "seen")):
+			if getattr(self, attr, None):
+				old_r = read_heldout(self.model, self.scorer, self.scorer_tap, getattr(self, attr), self.scorer_scales, self.device, self.config)
+				print(f"campaign scorer held-out ({label}, {len(getattr(self, attr)['decisions'])} pairs): unexplained {old_r.get('unexplained', float('nan')):.4f} same-day {old_r.get('sameday_unexplained', float('nan')):.4f} next-day {old_r.get('nextday_unexplained', float('nan')):.4f}", flush=True)
+				for n in ("unexplained", "sameday_unexplained", "nextday_unexplained"):
+					if old_r.get(n, float("nan")) == old_r.get(n, float("nan")):
+						self.writer.add_scalar(f"scorer/{n}_heldout_{tag}", float(old_r[n]), self.version)
 		fmt = lambda r: " ".join(f"{n} {r.get(n, float('nan')):.3f}" for n in NAMES)  # noqa: E731
 		print(f"campaign scorer update {self.version} ({self.scorer_updates}): {metrics['scorer_pairs']} pairs, {metrics['scorer_steps']} steps, loss {metrics['scorer_loss']:.4f}; "
 			f"held-out unexplained {held.get('unexplained', float('nan')):.4f} (share {held.get('share', float('nan')):.3f} growth {held.get('growth', float('nan')):.3f} end {held.get('end', float('nan')):.3f}; se {held.get('unexplained_se', float('nan')):.4f}); "
@@ -2621,6 +2650,25 @@ class CampaignLearner:
 			f"  window {rule.count}/{rule.window} ({len(rule.pending['end'])} read), judged {rule.windows}, best R {rule.best if rule.best is not None else float('nan'):.4f}, no new best {rule.stale}"
 			+ (f", cool-down {rule.cool}" if rule.cool else "") + (f", B_prev {rule.prev:.2f} (its best {rule.k_best:.4f})" if rule.prev is not None else ""), flush=True)
 
+	def _write_heldout_games(self):
+		"""(e5 2026-11-22) the fixed held-out's games, each one's key, map (its seed in the name), seed, players and size,
+		with the supply's nonce lines: nk2_heldout_games.json beside nk2_heldout.pkl, so a later start's games can be
+		checked against it."""
+		import json
+
+		held = self.nk2_stream.daily_heldout if getattr(self.config, "nk2_heldout_fresh", False) else self.nk2_stream.heldout
+		keys = sorted({str(g["game"]) for g in held or []})
+		meta = getattr(self, "nk2_heldout_meta", {}) or {}
+		rows = [{"key": k, **meta.get(k, {})} for k in keys]
+		path = self.out / "nk2_heldout_games.json"
+		try:
+			part = path.with_suffix(".part")
+			part.write_text(json.dumps({"games": rows, "written_at_version": int(self.version)}, indent=1))
+			part.rename(path)
+			print(f"campaign nk2 stream: the held-out's {len(rows)} games recorded ({sum(1 for r in rows if r.get('seed') is not None)} with their seed) in {path.name}", flush=True)
+		except OSError as error:
+			print(f"campaign: FAILURE: the held-out's games not recorded ({error})", flush=True)
+
 	def daily_heldout_batch(self):
 		"""(config.critic_days) the NK2 stream's second held-out assembled once, the daily heads' readings' rows; None until
 		it is fixed (or with no daily heads)."""
@@ -2664,7 +2712,7 @@ class CampaignLearner:
 		stream = getattr(self, "nk2_stream", None)
 		if stream is None:
 			return False
-		if stream.heldout is None or stream.buffer_size() < float(getattr(self.config, "nk2_buffer_cap_games", 300)):
+		if stream.heldout is None or stream.buffer_size() < float(getattr(self.config, "nk2_buffer_cap_games", 300)) or (getattr(self.config, "nk2_heldout_fresh", False) and stream.daily_heldout is None):  # (the fresh held-out fills from new games over the cap)
 			return True
 		return nk2_only(self.config) and not CampaignLearner.critic_ready(self)
 

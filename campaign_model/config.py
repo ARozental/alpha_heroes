@@ -364,6 +364,9 @@ class CampaignConfig:
 	nk2_buffer_carry: bool = False
 	nk2_heldout_games: int = 150
 	nk2_heldout_rows: int = 5000
+	# (e5 2026-11-22: stage scorer) the held-out from this start's own new games only (their seeds a nonce of the start's: never
+	# drawn before), never from the carried buffer's
+	nk2_heldout_fresh: bool = False
 	nk2_buffer_cap_games: int = 300
 	campaign_game_gb: float = 3.0  # our own games' cap, the same (joint9's clients: 0.23 GB on average, the highest sample's mean 0.83 GB)
 	eval_game_gb: float = 3.0  # an eval game's process tree above this ends it (evaluate.MemoryGuard): left out of the score, counted, its run directory kept (0: no cap); e5 2026-11-19: Nullkiller2's seat can loop on a rejected trade

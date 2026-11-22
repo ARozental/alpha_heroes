@@ -501,6 +501,8 @@ class Games(IterableDataset):
 		self.battle_sockets, self.campaign_sockets = [str(s) for s in battle_sockets], [str(s) for s in campaign_sockets or ()]
 		self.shared, self.token, self.listener = shared, token, listener
 		self.start_nonce = time.time_ns() % 1_000_000_007  # (this start's, set in the parent: every worker of one start the same, each start its own)
+		if kind in ("nk2", "campaign"):
+			print(f"supply: the {kind} games' seed nonce {self.start_nonce} (this start's; the battle version {int(shared.version.value)})", flush=True)
 		self.link = self.run_dir / "models" / "current.onnx"  # (named in the env, never read: the servers play)
 
 	# -- where a game plays --
@@ -611,9 +613,11 @@ class Games(IterableDataset):
 		index = info.id if info else 0
 		# (and the battle model's version at the worker's start: seeded by its index alone, each worker played the same
 		# battles and games again after every restart, w2_g2_11 among them five times in a day, 2026-11-05)
-		# (the move scorer's measurement games, stage scorer: the battle model frozen, its version never moves, so every
-		# restart replayed the same games and arms, 2026-11-22; a nonce of this start's in their seed)
-		nonce = int(getattr(self, "start_nonce", 0)) if self.kind == "campaign" and getattr(self.config.campaign, "stage", "joint") == "scorer" else 0
+		# (2026-11-22: the battle model frozen, its version never moves, and n starts at 1 each start: every restart
+		# replayed the same NK2 games (the same template, towns, factions and ~95% of the surface: the generator's) and the
+		# same measurement games and arms; a nonce of this start's in the NK2 stream's seeds and the move scorer's
+		# measurement games', and in the NK2 games' keys (the stream's buffer counts its games by key))
+		nonce = int(getattr(self, "start_nonce", 0)) if self.kind == "nk2" or (self.kind == "campaign" and getattr(self.config.campaign, "stage", "joint") == "scorer") else 0
 		rng = random.Random(1_000_003 * (self.config.seed + 1) + 7919 * index + (104_729 * self.config.campaign.seed if self.kind == "campaign" else 32_452_843 * (self.config.campaign.seed + 1) if self.kind == "nk2" else 0) + 15_485_863 * self.shared.version.value + 2_654_435_761 * nonce)
 		runner = Runner(self.config, self.run_dir, self.battle_sockets[index % len(self.battle_sockets)], self.campaign_sockets[index % len(self.campaign_sockets)] if self.campaign_sockets else None, self.link, f"w{index}", self.shared.version, self.shared.credit)
 		stop = self.shared.stop
@@ -641,6 +645,8 @@ class Games(IterableDataset):
 					continue
 				n += 1
 				spec = runner.sample_battle(rng, index, n) if self.kind == "battle" else runner.sample_nk2(rng, index, n) if self.kind == "nk2" else runner.sample_campaign(rng, index, n)
+				if self.kind == "nk2" and nonce:  # (a key of this start's: a carried game and a new one never share one)
+					spec["key"] = f"{spec['key']}_{nonce % 1_000_000:06d}"
 				slot = self.take_server() if where == "here" else None
 				runner.cpu_slot = getattr(self, "cpu_slot", None) if where == "here" else None  # (the CPU this game claimed: nk2's client pinned to it)
 				if slot is not None:  # (both models' processes are the same: a game's battles go where its decisions do)
@@ -847,7 +853,8 @@ class Runner:
 				for name, (vmin, vmax, low, high) in ({} if ok else narrow_misses(d.inputs)).items():  # (which tensors kept it wide: e5 2026-11-20)
 					e = why.setdefault(name, [0, vmin, vmax, low, high])
 					e[0], e[1], e[2] = e[0] + 1, min(e[1], vmin), max(e[2], vmax)
-		yield {"kind": "nk2", "key": key, "game": game, "seconds": time.time() - begun, "host": socket.gethostname(), "wide_rows": wide, "wide_tensors": why}  # (where it played: the stream's games by machine)
+		yield {"kind": "nk2", "key": key, "game": game, "seconds": time.time() - begun, "host": socket.gethostname(), "wide_rows": wide, "wide_tensors": why,
+			"map": str(map_name), "seed": int(spec["seed"]), "players": int(spec["players"]), "size": int(spec["size"])}  # (the held-out's record of its games: learner.nk2_arrived)  # (where it played: the stream's games by machine)
 
 	def battle(self, spec, keep_record=False):
 		"""Plays one generated battle here; yields its items (one a recorded side)."""
