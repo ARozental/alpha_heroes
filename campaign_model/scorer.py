@@ -293,8 +293,8 @@ def s_rows_inputs(decisions, device):
 	from .records import decode_inputs
 	from .train import converts_on_device, inputs_on_device, wire_for
 
-	if converts_on_device(device):
-		return inputs_on_device(wire_for(decisions, device))
+	if converts_on_device(device):  # (the pinned bytes to the card first, converted there: pool_states' _prefetched does the same)
+		return inputs_on_device(wire_for(decisions, device).to(device, non_blocking=True))
 	return {k: torch.from_numpy(v).to(device) for k, v in decode_inputs(decisions).items()}
 
 
