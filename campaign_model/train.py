@@ -1991,6 +1991,52 @@ def calibration_mode(value):
 	return mode
 
 
+def game_player_mean(x, players):
+	"""(mean, SE, game-players) of x [n] over its finite rows, each game-player (players [n]) weighted equally: the mean
+	within a game-player first, then over them; the SE over the game-players' means."""
+	ok = np.isfinite(x)
+	if not ok.any():
+		return float("nan"), float("nan"), 0
+	ids, inverse = np.unique(players[ok], return_inverse=True)
+	means = np.bincount(inverse, weights=x[ok]) / np.bincount(inverse)
+	se = float(means.std(ddof=1) / np.sqrt(len(means))) if len(means) > 1 else float("nan")
+	return float(means.mean()), se, int(len(means))
+
+
+def gap_readings(d_share, d_grow, daily_real, value_daily_logit, growth_daily_logit, log_phi, players, belly, end_share):
+	"""The play's per-update instrument (e5 for the user, 2026-11-22 12:23), readings only, before the credit is
+	standardized or its mean removed, each game-player weighted equally (game_player_mean; players: streams[0]):
+	growth_gap_d<k> (k 0..6) and its SE: the mean of d_grow (the real log growth to day k's end over our value at the
+	decision, less the frozen critic's G_k: horizon_terms'); growth_gap_mix: d_grow at the belly's Poisson weights alone
+	(no w(day)), over the weighted days, rows with all of them known; real_growth_d2/d5 and forecast_d2/d5 apart (a move
+	in the gap ours or the forecast's on new states); share_gap_mix and share_real_mix (the share part and the real
+	share change at the same weights): the self-play check."""
+	from .belly import belly_weights
+
+	to = lambda t: t.detach().double().cpu().numpy()  # noqa: E731
+	dg, ds = to(d_grow), to(d_share)
+	real_g = np.clip(np.asarray(daily_real[1], dtype=np.float64) - to(log_phi)[:, None], -GROWTH_CAP, GROWTH_CAP)
+	fc_g = 1 / (1 + np.exp(-to(growth_daily_logit))) * 2 * GROWTH_CAP - GROWTH_CAP
+	real_s = np.asarray(daily_real[0], dtype=np.float64) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP
+	players = np.asarray(players)
+	out = {}
+	for k in range(min(7, dg.shape[1])):
+		out[f"growth_gap_d{k}"], out[f"growth_gap_se_d{k}"], n_gp = game_player_mean(dg[:, k], players)
+		if k == 0:
+			out["gap_game_players"] = n_gp
+	for k in (2, 5):
+		out[f"real_growth_d{k}"] = game_player_mean(np.where(np.isfinite(dg[:, k]), real_g[:, k], np.nan), players)[0]
+		out[f"forecast_d{k}"] = game_player_mean(np.where(np.isfinite(dg[:, k]), fc_g[:, k], np.nan), players)[0]
+	w = np.asarray(belly_weights(belly, dg.shape[1] - 1, end_share)[0], dtype=np.float64)
+	on = w > 0
+	wn = w[on] / w[on].sum()
+	mix = lambda x: np.where(np.isfinite(x[:, on]).all(axis=1), np.nan_to_num(x[:, on]) @ wn, np.nan)  # noqa: E731
+	out["growth_gap_mix"], out["growth_gap_mix_se"], _ = game_player_mean(mix(dg), players)
+	out["share_gap_mix"] = game_player_mean(mix(ds), players)[0]
+	out["share_real_mix"] = game_player_mean(mix(real_s), players)[0]
+	return out
+
+
 def horizon_terms(targets, growth_real, value_k, growth_k, log_phi, share_trust, calibrated=False, horizons=HORIZONS, readings=True):
 	"""The credit's two terms at each horizon of HORIZONS, [n, K] each, nan where the label is unknown: the share's real
 	change less its baseline (trust x V_k + (1 - trust) x the batch's mean, share_baseline's; calibrated: alpha + beta x
@@ -3034,6 +3080,11 @@ def ppo_update(
 			d_share, d_grow, d_stats = horizon_terms(daily_real[0], daily_real[1], c_out["value_daily_logit"].float(), c_out["growth_daily_logit"].float(), log_phi, share_trust,
 				calibrated=getattr(config, "credit_calibrated", False), horizons=tuple(range(days)), readings=True)
 			belly_parts = w.unsqueeze(1) * d_share + (1 - w.unsqueeze(1)) * d_grow  # [n, days]
+			if streams is not None:  # (the play's per-update instrument, readings only: e5 for the user, 2026-11-22 12:23)
+				try:
+					horizon_stats.update(gap_readings(d_share, d_grow, daily_real, c_out["value_daily_logit"], c_out["growth_daily_logit"], log_phi, np.asarray(streams[0]), belly, float(getattr(config, "credit_end_share", 0.10))))
+				except Exception as error:  # (a reading: never the update's end)
+					print(f"campaign: FAILURE: the growth gap readings ({type(error).__name__}: {str(error)[:200]})", flush=True)
 			from .belly import belly_weights
 
 			# (the gate's table per day over the weighted days, kept apart from the credit line; checked at the first update)
@@ -3233,6 +3284,7 @@ def ppo_update(
 	# every step during training"): its parts are its share of the minibatch's means, taken back to its own rows' means on
 	# the device and read at the minibatch's one sync
 	step_losses = []
+	pass_losses = {}  # (pass number: its micro-batches' policy loss reads; e5's instrument, 2026-11-22)
 	policy_at, link_at = STEP_PARTS.index("policy"), STEP_PARTS.index("link_loss")
 	kl_trace = []  # each step's KL before it, in order (the KL control's reading: kl_first, kl_growth)
 	full_windows = 0  # micro-batches stepped over every hero slot (more of our heroes than config.window_budget allows)
@@ -3388,6 +3440,7 @@ def ppo_update(
 			sums, grad_norm, norms_now, bound_now = read[: len(STEP_PARTS)], read[len(STEP_PARTS)], read[len(STEP_PARTS) + 1 : len(STEP_PARTS) + 1 + len(GRAD_GROUPS)], read[len(STEP_PARTS) + 1 + len(GRAD_GROUPS) :]
 			step_norms.append([grad_norm, *norms_now])
 			step_losses.extend(torch.stack(micro_reads).tolist())  # (after the sync above: no wait of its own)
+			pass_losses.setdefault(pass_number, []).extend(r[0] for r in step_losses[-len(micro_reads):])  # (the instrument's per-pass policy loss)
 			step_bound.append(bound_now)
 			clock["steps"] += time.perf_counter() - stepped
 			step = Counter(dict(zip(STEP_PARTS, sums)))
@@ -3458,6 +3511,7 @@ def ppo_update(
 		signal_fraction=signal_fraction(optimizer),  # (the share of each group's gradient that is signal, at any beta1)
 		**trunk_moments(model, optimizer),  # (the trunk group's shared layers and its policy heads apart)
 		grad_norms=step_norms,  # (each step's: the learner's clip calibration, config.grad_clip_by_group)
+		**{f"policy_loss_pass{k}": float(np.nanmean(pass_losses[k])) if pass_losses.get(k) and np.isfinite(pass_losses[k]).any() else float("nan") for k in (1, 2, 3)},
 		policy_step_losses=step_losses,  # ([policy, link] of each micro-batch in order: the learner's policy_steps/ charts)
 		**{f"grad_norm_{name}": float(np.median([norms[1 + i] for norms in step_norms])) for i, name in enumerate(GRAD_GROUPS) if step_norms},
 		**{f"clip_bound_{name}": float(np.mean([bound[i] for bound in step_bound])) for i, name in enumerate(GRAD_GROUPS) if step_bound},

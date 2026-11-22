@@ -149,6 +149,37 @@ LOSS_SCALE_MEMORY = 0.9  # (each term's log gradient norm, averaged over ~10 upd
 # 0.33-0.47 against 0.15 and its weight fell 356 -> 146; the 7-day growth heads' explained variance 0.40-0.45 -> 0.19-0.23,
 # and ~100 updates later it had won back half (2026-11-05)
 VALUE_SHARE_CAP = 3.0
+# The play's per-update instrument (e5 for the user, 2026-11-22 12:23: "something to track that can go up or down every
+# step, not only on our rare evals"), readings only: train.gap_readings' (the growth part of the belly credit before any
+# standardizing, by day, each game-player weighted equally; the share part's as a check; each pass's policy loss) and
+# phi_days_row's (our value at days 7/14/21/28 per player still in, from the ledgers, no critic)
+GAP_METRICS = (*(f"growth_gap_d{k}" for k in range(7)), *(f"growth_gap_se_d{k}" for k in range(7)), "growth_gap_mix", "growth_gap_mix_se",
+	"real_growth_d2", "real_growth_d5", "forecast_d2", "forecast_d5", "share_gap_mix", "share_real_mix", "gap_game_players", *(f"policy_loss_pass{k}" for k in (1, 2, 3)))
+PHI_DAYS = (7, 14, 21, 28)
+GAP_COLUMNS = (*GAP_METRICS, *(f"phi_d{d}" for d in PHI_DAYS), *(f"phi_d{d}_players" for d in PHI_DAYS))
+
+
+def phi_days_row(games, empire):
+	"""{phi_d<D>, phi_d<D>_players}: the mean over the games' players still in at the end of day D (their value there
+	above 0, the day played: labels.tables') of their value (Φ, gold), and how many (D in PHI_DAYS)."""
+	from .labels import tables
+
+	at = {d: [] for d in PHI_DAYS}
+	for game, _ in games:
+		if not game.ledgers:
+			continue
+		_, values, last, _ = tables(game, empire)
+		for by_day in values.values():
+			for d in PHI_DAYS:
+				if d <= last and by_day.get(d, 0.0) > 0:
+					at[d].append(by_day[d])
+	out = {}
+	for d in PHI_DAYS:
+		out[f"phi_d{d}"] = float(np.mean(at[d])) if at[d] else float("nan")
+		out[f"phi_d{d}_players"] = len(at[d])
+	return out
+
+
 CRITIC_COLUMNS = (  # (progress.csv's critic columns: the loss and its raw cross-entropy side by side for a restart, e5 2026-11-18)
 	"critic_loss_own_mean", "critic_loss_raw_own_mean", "critic_loss_pool_mean", "critic_loss_raw_pool_mean", "critic_loss_pool_heldout",
 	"critic_unexplained_own", "critic_unexplained_pool_heldout", "critic_unexplained_own_med5",
@@ -207,6 +238,7 @@ COLUMNS = [
 	# with no end credit)
 	"end_week_share", "end_credit_none",
 	*CRITIC_COLUMNS,
+	*GAP_COLUMNS,  # (the play's per-update instrument: e5, 2026-11-22 12:23)
 ]
 TYPE_PARTS = ("blend", "seven", "end")  # (config.type_evidence: the policy's credit as blended, its 7-day part, its end part)
 TYPE_SHOWN = ("ARMY", "UPGRADE", "HIRE", "BUILD", "END", "RECRUIT", "MOVE", "TRAVEL", "MULTI")  # (the log line's types, in this order)
@@ -1840,6 +1872,12 @@ class CampaignLearner:
 			**{name: metrics.get(name, float("nan")) for name in (*CRITIC_COLUMNS, *FORESIGHT_COLUMNS, "grad_shared_main", "grad_shared_foresight", "grad_shared_cosine", "grad_dead_share", *GRADIENT_COLUMNS) if name != "teacher_set_agree"},
 			"teacher_set_agree": sums["set_agree"] / sums["set_advised"] if sums.get("set_advised") else float("nan"),  # (ours one of the teacher's entries: its advice's or a set's)
 		}
+		row.update({name: metrics.get(name, float("nan")) if isinstance(metrics, dict) else float("nan") for name in GAP_METRICS})
+		try:  # (a reading: never the update's end)
+			row.update(phi_days_row(games, self.empire))
+		except Exception as error:  # noqa: BLE001
+			print(f"campaign: FAILURE: phi at days 7-28 not read ({type(error).__name__}: {str(error)[:200]})", flush=True)
+			row.update({name: float("nan") for name in GAP_COLUMNS if name.startswith("phi_d")})
 		parts.append(("row", time.perf_counter()))
 		with self.progress.open("a", newline="") as f:
 			csv.writer(f).writerow([round(row[k], 6) if isinstance(row[k], float) else row[k] for k in COLUMNS])
