@@ -694,3 +694,35 @@ def test_the_schedule_credits_action_price_charges_each_decision_its_actions_ahe
 	assert "schedule_action_price_mean" not in run(on, end)  # (no counts: an older caller)
 	off = CampaignConfig(batch_size=4, passes=1, credit="schedule", share_target="change")
 	assert off.schedule_action_price == 0.0 and "schedule_action_price_mean" not in run(off, {**end, "actions": actions})
+
+
+def test_with_teacher_model_only_the_advice_is_a_reading_and_the_model_teacher_the_loss():
+	"""config.teacher_model_only (e5 for the user, 2026-11-22): with a model teacher loaded, Nullkiller2's advice adds no
+	term to the loss (the update's weights as with no advice at all) while its cross-entropy and agreement are still read;
+	off, the advice moves the weights as before."""
+	import copy
+	import dataclasses
+
+	torch.manual_seed(5)
+	model, teacher = CampaignModel(dim=32, cell_dim=16, layers=1), CampaignModel(dim=32, cell_dim=16, layers=1).eval()
+	x = random_inputs(16, seed=10)
+	plain = decisions_for(model.eval(), x)
+	advised = [dataclasses.replace(d, advice=(d.action_type, d.index, d.cell)) for d in plain]  # (legal: its own choice)
+	targets = np.full((16, c.N_VALUE_OFFSETS), 0.5, dtype=np.float32)
+	returns = np.full(16, 0.5, dtype=np.float32)
+	decode = lambda rows: {k: v[rows] for k, v in x.items()}  # noqa: E731
+
+	def run(decisions, only):
+		torch.manual_seed(1)
+		m = copy.deepcopy(model)
+		config = CampaignConfig(batch_size=8, passes=2, teacher_kl=1.0, target_kl=0.0, nk2_advice=1.0, teacher_model_only=only)
+		metrics, _ = ppo_update(m, torch.optim.Adam(m.parameters(), lr=1e-3), decisions, targets, returns, config, decode=decode, teacher=teacher)
+		return m, metrics
+
+	same = lambda a, b: all(torch.equal(p, q) for p, q in zip(a.state_dict().values(), b.state_dict().values()))  # noqa: E731
+	with_advice, m1 = run(advised, True)
+	without, _ = run(plain, True)
+	assert same(with_advice, without)  # (no term from d.advice)
+	assert m1["teacher_kl"] > 0 and np.isfinite(m1["teacher_ce"]) and m1["teacher_ce"] > 0  # (the model teacher's KL is the loss; the advice read)
+	both, m2 = run(advised, False)
+	assert not same(both, without) and np.isfinite(m2["teacher_ce"])  # (off: the advice's term moves the weights, as before)

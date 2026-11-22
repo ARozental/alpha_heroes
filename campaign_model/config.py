@@ -552,6 +552,11 @@ class CampaignConfig:
 	# leave it. 0: off
 	teacher_checkpoint: str = ""
 	teacher_kl: float = 0.0
+	# With a model teacher (teacher_checkpoint) its KL alone is the teacher's loss (e5 for the user, 2026-11-22 12:37: the
+	# user rejected Nullkiller2's choices as a teacher; a model of our own action space instead): Nullkiller2's advice
+	# cross-entropy is still computed (teacher_ce, the agreement readings) but not added to the loss. False: both at the
+	# teacher's weight, as before
+	teacher_model_only: bool = False
 	# Nullkiller2's advice (agents/AlphaMapAI/Advice.cpp; the user, 2026-10-31: "a real teacher"): the chance a training
 	# game's turn decision is also asked of a Nullkiller2 in the same state; the update adds the cross-entropy of the
 	# model's probabilities toward its choice on those decisions, at the teacher's weight (teacher_mix "score": dominant

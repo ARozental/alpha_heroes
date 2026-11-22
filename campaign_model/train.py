@@ -981,7 +981,8 @@ def micro_loss(out, batch, config, foresight_config=None, split=False, privilege
 		advice_logp = advice_logp - span_logp
 		advice_part = -(torch.where(advised > 0, advice_logp, torch.zeros_like(advice_logp)) * advised).sum() / batch["count_advised"]
 		outside_part = ((1.0 - span_logp.detach().exp()) * advised).sum() / batch["count_advised"]
-		loss = loss + batch["teacher_weight"] * advice_part
+		if not (getattr(config, "teacher_model_only", False) and "t:type_logp" in batch):  # (config.teacher_model_only: a reading, not a loss, beside a model teacher)
+			loss = loss + batch["teacher_weight"] * advice_part
 	# The advantage head (config.adv_weight; stage 1: the policy reads none of it): its prediction for the choice taken
 	# against the advantage the policy term takes, on the rows the policy credits; its inputs detached (model_v2.
 	# AdvantageHead), so this reaches its own weights alone. 0: nothing computed
