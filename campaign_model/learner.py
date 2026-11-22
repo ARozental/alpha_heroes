@@ -2121,7 +2121,12 @@ class CampaignLearner:
 		self.scorer_optimizer = torch.optim.Adam(params, lr=float(getattr(config, "scorer_lr", 1e-3)))
 		if saved.get("scorer_optimizer"):
 			self.scorer_optimizer.load_state_dict(saved["scorer_optimizer"])
-		self.scorer_scales = Scales(saved.get("scorer_scales"))
+		from .scorer import TARGETS_VERSION
+
+		same_targets = int(saved.get("scorer_targets_version", 0) or 0) == TARGETS_VERSION if "scorer" in saved else True
+		self.scorer_scales = Scales(saved.get("scorer_scales") if same_targets else None)  # (targets of another version: the scales measured afresh)
+		if not same_targets:
+			print(f"campaign: stage scorer: the checkpoint's targets are version {int(saved.get('scorer_targets_version', 0) or 0)}, these {TARGETS_VERSION}: the scales and the training mean measured afresh (the readings not comparable across)", flush=True)
 		self.scorer_updates = int(saved.get("scorer_updates", 0) or 0)
 		self.scorer_tap = StateTap(self.model)
 		self.scorer_heldout = None
@@ -2181,7 +2186,8 @@ class CampaignLearner:
 		fmt = lambda r: " ".join(f"{n} {r.get(n, float('nan')):.3f}" for n in NAMES)  # noqa: E731
 		print(f"campaign scorer update {self.version} ({self.scorer_updates}): {metrics['scorer_pairs']} pairs, {metrics['scorer_steps']} steps, loss {metrics['scorer_loss']:.4f}; "
 			f"held-out unexplained {held.get('unexplained', float('nan')):.4f} (share {held.get('share', float('nan')):.3f} growth {held.get('growth', float('nan')):.3f} end {held.get('end', float('nan')):.3f}); "
-			f"fresh {fresh.get('unexplained', float('nan')):.4f}; scales {'frozen' if metrics['scorer_scales_frozen'] else 'measuring'}; {seconds:.0f} s ("
+			f"fresh {fresh.get('unexplained', float('nan')):.4f}; held-out mae {held.get('mae', float('nan')):.4f}; by type held-out move {held.get('unexplained_move', float('nan')):.3f} travel {held.get('unexplained_travel', float('nan')):.3f} other {held.get('unexplained_other', float('nan')):.3f}; "
+			f"next-day pairs {metrics.get('scorer_next_day_share', float('nan')):.3f}; quiet pairs {metrics.get('scorer_quiet_share', float('nan')):.3f}; sd of the one-step log phi change {metrics.get('scorer_dlogphi_sd', float('nan')):.4g}; scales {'frozen' if metrics['scorer_scales_frozen'] else 'measuring'}; {seconds:.0f} s ("
 			+ " ".join(f"{k} {v:.0f}" for k, v in metrics["scorer_seconds"].items()) + ")", flush=True)
 		print(f"campaign scorer mse ratios held-out: {fmt(held)}", flush=True)
 		print(f"campaign scorer mse ratios fresh: {fmt(fresh)}", flush=True)
@@ -2191,6 +2197,15 @@ class CampaignLearner:
 			for n, v in r.items():
 				if v == v:
 					w.add_scalar(f"scorer/mse_ratio_{n}_{tag}" if n in NAMES else f"scorer/unexplained_{n}_{tag}" if n != "unexplained" else f"scorer/unexplained_{tag}", float(v), self.version)
+		for n in ("mae", "unexplained_move", "unexplained_travel", "unexplained_other"):
+			v = held.get(n, float("nan"))
+			if v == v:
+				w.add_scalar(f"scorer/{n}_heldout", float(v), self.version)
+		for n in ("scorer_next_day_share", "scorer_quiet_share", "scorer_dlogphi_sd"):
+			v = metrics.get(n, float("nan"))
+			if v == v:
+				w.add_scalar("scorer/" + n[len("scorer_"):], float(v), self.version)
+		CampaignLearner._scorer_csv(self, metrics, seconds)
 		w.add_scalar("scorer/loss", float(metrics["scorer_loss"]), self.version)
 		w.add_scalar("scorer/pairs", float(metrics["scorer_pairs"]), self.version)
 		w.add_scalar("scorer/update_seconds", float(seconds), self.version)
@@ -2199,6 +2214,30 @@ class CampaignLearner:
 		del pool, groups
 		trim_memory()
 		return True
+
+	def _scorer_csv(self, metrics, seconds):
+		"""One row of run/campaign/scorer_progress.csv an update: the readings (held-out, fresh), per output, the targets'."""
+		from .scorer import NAMES
+
+		held, fresh = metrics["scorer_heldout"], metrics["scorer_fresh"]
+		row = {"version": self.version, "scorer_updates": self.scorer_updates, "pairs": metrics["scorer_pairs"], "steps": metrics["scorer_steps"], "loss": metrics["scorer_loss"], "seconds": seconds,
+			"next_day_share": metrics.get("scorer_next_day_share"), "quiet_share": metrics.get("scorer_quiet_share"), "dlogphi_sd": metrics.get("scorer_dlogphi_sd"), "scales_frozen": int(bool(metrics["scorer_scales_frozen"]))}
+		for tag, r in (("heldout", held), ("fresh", fresh)):
+			for n in ("unexplained", "mae", "share", "growth", "unexplained_move", "unexplained_travel", "unexplained_other", *NAMES, *("mae_" + n for n in NAMES)):
+				row[f"{tag}_{n}"] = r.get(n, float("nan"))
+		for n in NAMES:
+			row[f"target_sd_{n}"] = metrics["scorer_target_sd"].get(n, float("nan"))
+			row[f"scale_{n}"] = metrics["scorer_scale"].get(n, float("nan"))
+		try:
+			path = self.out / "scorer_progress.csv"
+			new = not path.exists()
+			with path.open("a", newline="") as f:
+				writer = csv.DictWriter(f, list(row))
+				if new:
+					writer.writeheader()
+				writer.writerow({k: round(v, 6) if isinstance(v, float) else v for k, v in row.items()})
+		except OSError as error:
+			print(f"campaign: scorer_progress.csv not written ({error})", flush=True)
 
 	def _critic_step(self, epoch):
 		"""campaign.stage "critic" (e5 for the user, 2026-11-19, stage A): one update of the critic alone on the NK2
@@ -2450,7 +2489,7 @@ class CampaignLearner:
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
 		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "policy_updates": int(getattr(self, "policy_updates", 0)), "optimizers_reset": str(getattr(self, "optimizers_reset", "")), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "belly_pool": getattr(self, "belly_pool", None), "belly_ev": getattr(self, "belly_ev", None), "belly_trust_ema": getattr(self, "belly_trust_ema", None), "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {})),
 			"belly_rule": self.belly_rule.state() if getattr(self, "belly_rule", None) is not None else None} if getattr(self, "critic", None) is not None else {}),
-			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates)} if getattr(self, "scorer", None) is not None else {})}, path)
+			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates), "scorer_targets_version": __import__("campaign_model.scorer", fromlist=["TARGETS_VERSION"]).TARGETS_VERSION} if getattr(self, "scorer", None) is not None else {})}, path)
 
 	# ---- the loss shares (config.loss_shares) ----
 

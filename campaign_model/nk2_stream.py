@@ -46,8 +46,13 @@ def slim(game, rng, pairs=False):
 			nxt[id(d)] = following.get(d.color)
 			if d.kind == c.DecisionKind.TURN:
 				following[d.color] = d
-		picked |= {id(nxt[id(d)]) for d in game.decisions if id(d) in picked and d.kind == c.DecisionKind.TURN and nxt[id(d)] is not None}
+		drawn = [d for d in game.decisions if id(d) in picked and d.kind == c.DecisionKind.TURN and nxt[id(d)] is not None]
+		picked |= {id(nxt[id(d)]) for d in drawn}
+		pairs_kept = [(d, nxt[id(d)]) for d in drawn]
 	game.decisions = [d for d in game.decisions if id(d) in picked]
+	if pairs:  # (the pairs as indices into the slimmed decisions: a decision and its true next, whatever lies between)
+		at = {id(d): i for i, d in enumerate(game.decisions)}
+		game.pair_next = [(at[id(a)], at[id(b)]) for a, b in pairs_kept]
 	if hasattr(game, "all_decisions"):
 		game.all_decisions = game.decisions
 	return game

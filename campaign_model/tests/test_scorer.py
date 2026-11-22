@@ -91,13 +91,13 @@ def test_the_targets_ignore_the_previous_actions_inputs():
 	from campaign_model.scorer import critic_targets
 
 	cfg, policy, critic, x, decisions, groups, _ = _setup()
-	a, va = critic_targets(critic, _pool(groups, x), torch.device("cpu"), cfg)
+	a, va, _ = critic_targets(critic, _pool(groups, x), torch.device("cpu"), cfg)
 
 	def other(xs):
 		xs["g_last_type"] = (xs["g_last_type"] + 3) % 10
 		xs["g_last_changed"] = 1 - np.abs(xs["g_last_changed"])
 
-	b, vb = critic_targets(critic, _pool(groups, x, other), torch.device("cpu"), cfg)
+	b, vb, _ = critic_targets(critic, _pool(groups, x, other), torch.device("cpu"), cfg)
 	assert va.all() and np.array_equal(va, vb) and np.allclose(a, b, atol=0, rtol=0)
 	assert np.abs(a).sum() > 0  # (the critic moves between the pair's states: the targets are not all 0)
 
@@ -148,3 +148,47 @@ def test_the_scales_are_saved_and_restored():
 	s.observe(t, np.ones_like(t, dtype=bool))
 	assert s.frozen is not None and Scales(s.state()).frozen == s.frozen  # (frozen once enough pairs: saved so)
 	assert np.allclose(Scales(s.state()).scale(), np.asarray(s.frozen))
+
+
+def test_game_pairs_keep_the_recorded_true_next_same_day_or_the_next_days_first():
+	from campaign_model.records import Decision, Game
+	from campaign_model.scorer import game_pairs
+
+	mk = lambda day, today, kind=0, color="RED": Decision(color, day, kind, today, 1, 1, 0, -1, 0.0, (0.5,) * 3, 0, b"")  # noqa: E731
+	ds = [mk(1, 0), mk(1, 1), mk(1, 4), mk(2, 0), mk(2, 3), mk(3, 1)]
+	game = Game(decisions=ds)
+	game.pair_next = [(0, 1), (2, 3), (4, 5), (1, 2)]  # (same day; the day's last to the next day's first; a next day not its first; a gap)
+	assert game_pairs(game) == [(0, 1), (2, 3)]
+	del game.pair_next
+	assert game_pairs(game) == [(0, 1)]  # (an older worker's game: the same-day pairs alone)
+
+
+def test_a_next_day_pair_moves_the_share_anchor_by_the_real_day_and_reads_the_same_calendar_day():
+	from campaign_model.labels import GROWTH_CAP, PHI_FLOOR, SHARE_CHANGE_CAP
+	from campaign_model.scorer import DAYS, critic_targets, neutral_adjust, pool_today
+	from campaign_model.train import critic_outputs, pool_states
+
+	cfg, policy, critic, x, decisions, groups, _ = _setup()
+	groups[0]["rows"][1].day = 2  # (the first pair's s' on the next day)
+	groups[0]["rows"][1].today = 0
+	pool = _pool(groups[:3], x)
+	target, valid, nd = critic_targets(critic, pool, torch.device("cpu"), cfg)
+	assert nd.tolist() == [True, False, False]
+	p2 = dict(pool)
+	p2["adjust"] = neutral_adjust(pool_today(pool))
+	with torch.no_grad():
+		t, hidden, phi, _, m, _ = pool_states(critic, p2, torch.device("cpu"), cfg, players=True, chunk=8)
+		out = critic_outputs(critic, hidden, phi, t["rivals"], t["mask"], t["share_logit"].float())
+	f = (torch.sigmoid(out["value_daily_logit"].double()) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP).numpy()
+	g = (torch.sigmoid(out["growth_daily_logit"].double()) * 2 * GROWTH_CAP - GROWTH_CAP).numpy()
+	lp = np.log(np.maximum(phi.double().numpy(), PHI_FLOOR))
+	tr = np.asarray(pool["train"])
+	s, s2 = tr[0], tr[1]
+	real0 = float(pool["targets_daily"][s, 0]) * 2 * SHARE_CHANGE_CAP - SHARE_CHANGE_CAP
+	z0 = float(pool["growth_daily"][s, 0])
+	assert target[0, 0] == pytest.approx(real0 - f[s, 0])
+	assert target[0, 3] == pytest.approx(real0 + f[s2, 2] - f[s, 3])
+	assert target[0, DAYS] == pytest.approx(min(max(z0 - lp[s], -GROWTH_CAP), GROWTH_CAP) - g[s, 0])
+	assert target[0, DAYS + 4] == pytest.approx(lp[s2] - lp[s] + g[s2, 3] - g[s, 4])
+	a, b = tr[2], tr[3]  # (a same-day pair: each day k against itself)
+	assert target[1, 2] == pytest.approx(f[b, 2] - f[a, 2]) and target[1, DAYS + 2] == pytest.approx(lp[b] - lp[a] + g[b, 2] - g[a, 2])
