@@ -2135,6 +2135,11 @@ class CampaignLearner:
 		self.scorer_heldout = None
 		self.scorer_trained = None
 		self.scorer_type_counts = Counter({int(k): int(v) for k, v in (saved.get("scorer_type_counts") or {}).items()})  # (the NK2 pairs trained on, a type: the served argmax's allowed types)
+		if not self.scorer_type_counts and self.scorer_updates > 0:  # (a checkpoint from before the count: estimated once from the pairs at hand, the type mix of NK2's pairs a stationary one)
+			from .scorer import estimated_type_counts
+
+			self.scorer_type_counts = estimated_type_counts(self.nk2_stream, self.scorer_updates * int(self.config.nk2_rows) // 2)
+			print(f"campaign: stage scorer: the types' pair counts estimated (a checkpoint without them): " + ", ".join(f"{c.ActionType(t).name} {n}" for t, n in sorted(self.scorer_type_counts.items())), flush=True)
 		self.scorer_arm_queue = []  # (the measurement games' arm pairs waiting for the critic's read: (groups, arms, key))
 		self.scorer_arm = {arm: [] for arm in ("S", "R", "N")}  # (each arm's (critic mix change, the played type), the newest ARM_KEEP)
 		self.scorer_critic_hash = critic_hash(self.critic)

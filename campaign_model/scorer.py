@@ -668,3 +668,21 @@ def read_heldout(model, scorer, tap, heldout, scales, device, config, decode=Non
 	kind = heldout["next_day"].astype(np.int64)
 	return ratios(hp, scales.scaled(heldout["target"], heldout["valid"], kind)[0], heldout["valid"], scales.mean(), kind,
 		np.array([d.action_type for d in heldout["decisions"]]), games=heldout.get("games"), boot=boot)
+
+
+def type_mix(groups):
+	"""{action type: share} of the groups' pairs' s decisions (their first trained row)."""
+	from collections import Counter
+
+	counts = Counter(int(g["rows"][0].action_type) for g in groups if g.get("trained", 0) >= 1)
+	total = sum(counts.values())
+	return {t: n / total for t, n in counts.items()} if total else {}
+
+
+def estimated_type_counts(stream, trained_pairs):
+	"""{type: pairs} as the scorer would have counted them over trained_pairs NK2 pairs: the type mix of the stream's
+	buffer (else its held-out) times trained_pairs."""
+	from collections import Counter
+
+	groups = list(getattr(stream, "buffer", []) or []) or list(getattr(stream, "heldout", []) or [])
+	return Counter({t: int(round(share * trained_pairs)) for t, share in type_mix(groups).items()})
