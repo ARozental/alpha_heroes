@@ -2191,6 +2191,11 @@ class CampaignLearner:
 			f"next-day pairs {metrics.get('scorer_next_day_share', float('nan')):.3f}; quiet pairs {metrics.get('scorer_quiet_share', float('nan')):.3f}; sd of the one-step log phi change {metrics.get('scorer_dlogphi_sd', float('nan')):.4g}; scales {'frozen' if metrics['scorer_scales_frozen'] else 'measuring'}; {seconds:.0f} s ("
 			+ " ".join(f"{k} {v:.0f}" for k, v in metrics["scorer_seconds"].items()) + ")", flush=True)
 		kfmt = lambda r, k: " ".join(f"{n} {r.get(k + '_' + n, float('nan')):.3f}" for n in NAMES)  # noqa: E731
+		st = self.nk2_stream
+		with st.lock:
+			per_game = float(np.mean(st.group_counts)) if st.group_counts else float("nan")
+			recent = list(st.group_counts)[-50:]
+		print(f"campaign scorer stream: {st._size():.0f} games in the buffer, pairs a game {per_game:.1f} (mean; the last 50 games' {np.mean(recent) if recent else float('nan'):.1f}); this take's {metrics['scorer_pairs']} pairs over {seconds / 60:.1f} min of update", flush=True)
 		print(f"campaign scorer mse ratios held-out same-day: {kfmt(held, 'sameday')}", flush=True)
 		print(f"campaign scorer mse ratios held-out next-day: {kfmt(held, 'nextday')}", flush=True)
 		print(f"campaign scorer mse ratios fresh: same-day {fresh.get('sameday_unexplained', float('nan')):.4f} next-day {fresh.get('nextday_unexplained', float('nan')):.4f}", flush=True)

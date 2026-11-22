@@ -139,6 +139,7 @@ constexpr uint32_t RECORD_PLAN = 8; // Nullkiller2's plan in the same state besi
 // path for each hero, an exchange's moves toward the army it wants): the teacher's targets, never inputs
 constexpr uint32_t RECORD_ACCEPT = 16;
 constexpr uint32_t RECORD_FALLBACK = 64; // (with RECORD_ADVICE) the advice is Nullkiller2's planned next step, its first request matching nothing of ours (Advice.cpp)
+constexpr uint32_t RECORD_PARTNER = 128; // (ALPHA_MAP_TEACHER_PAIRS) the teacher's next TURN record after one the day's draw kept: the move scorer's s' (campaign_model/scorer.py)
 constexpr uint32_t RECORD_HUMAN = 32; // a human player's decision (Recorder.cpp), recorded as a teacher's: its choice the player's
 
 /// Adventure-map AI: every decision is the campaign model's (campaign_model/), asked of the inference server; battles
@@ -205,6 +206,15 @@ class AlphaMapAI : public CAdventureAI
 	int64_t keepSeenAll = 0;
 	int64_t keepKeptAll = 0;
 	std::vector<Record> keptToday; // (the day's draw: its slots)
+	// ALPHA_MAP_TEACHER_PAIRS (the move scorer, step 1.2; e5 for the user, 2026-11-22): each TURN record the draw keeps
+	// also keeps the player's next TURN record (that day's, or its first of the next day) as its partner, encoded as the
+	// kept one is and flagged RECORD_PARTNER; a slot replaced later drops its partner. keptPartner: each slot's (or
+	// none); awaitingSlot: the slot whose partner is the next TURN record; awaitingCarried: that slot's day closed (its
+	// partner goes straight to keptDone)
+	bool teacherPairs = false;
+	std::vector<std::optional<Record>> keptPartner;
+	int awaitingSlot = -1;
+	bool awaitingCarried = false;
 	std::vector<Record> keptDone; // (finished days' draws, in serial order: the next send's)
 	std::string keptSerials; // (shadow: "[day, [serials]], ..." of the finished days, the next send's)
 	int keptSent = 0;

@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from . import constants as c
+from .records import PARTNER
 
 SLIM_PER_DAY = 2  # decisions kept a player-day, drawn uniformly (the pool's slim_nk2b rule: heroes with movement spent)
 # The history gate (2026-11-18: 102 games from an old AlphaMapAI build had every decision-history input at its default and
@@ -30,12 +31,33 @@ RANGES = {
 MIN_DECISIONS = 20
 
 
+def partner_pairs(decisions):
+	"""The pairs [(s, s')] of a game whose client kept each drawn TURN record's next (RECORD_PARTNER): s a TURN record,
+	s' the same player's next TURN record in the game's order with nothing of that player's turn between, and its true
+	next: that day's next (today + 1: the recorder counts every matched TURN record, kept or not), or flagged a partner
+	and the next day's first (today 0). A partner whose kept record was replaced later in its day pairs with nothing."""
+	out, last = [], {}
+	for i, d in enumerate(decisions):
+		if d.kind != c.DecisionKind.TURN:
+			continue
+		j = last.get(d.color)
+		if j is not None:
+			s = decisions[j]
+			if (d.day == s.day and d.today == s.today + 1) or (d.day == s.day + 1 and d.today == 0 and d.flags & PARTNER):
+				out.append((j, i))
+		last[d.color] = i
+	return out
+
+
 def slim(game, rng, pairs=False):
 	"""The game with its decisions cut to SLIM_PER_DAY drawn uniformly from each player-day's (one where the day has one),
 	in the game's order; its ledgers (the labels) and everything else as they were. rng: a random.Random. pairs
 	(campaign.stage "scorer", the move scorer's step 1.2; e5 for the user, 2026-11-22): each drawn TURN decision keeps
 	the same player's next TURN decision as well (that day's, else its first of the next day), the scorer's s and s'
 	(critic_store.pair_groups); the draw itself as without (the same rng calls)."""
+	if pairs and any(d.flags & PARTNER for d in game.decisions):  # (the client's draw kept each record's next: ALPHA_MAP_TEACHER_PAIRS; nothing drawn again here)
+		game.pair_next = partner_pairs(game.decisions)
+		return game
 	days = {}
 	for d in game.decisions:
 		days.setdefault((d.color, d.day), []).append(d)

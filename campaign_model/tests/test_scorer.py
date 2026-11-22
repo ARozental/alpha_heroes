@@ -199,3 +199,19 @@ def test_a_next_day_pair_moves_the_share_anchor_by_the_real_day_and_reads_the_sa
 	assert target[0, DAYS + 4] == pytest.approx(lp[s2] - lp[s] + g[s2, 3] - g[s, 4])
 	a, b = tr[2], tr[3]  # (a same-day pair: each day k against itself)
 	assert target[1, 2] == pytest.approx(f[b, 2] - f[a, 2]) and target[1, DAYS + 2] == pytest.approx(lp[b] - lp[a] + g[b, 2] - g[a, 2])
+
+
+def test_partner_pairs_take_the_clients_kept_records_and_their_flagged_nexts():
+	from campaign_model.nk2_stream import partner_pairs, slim
+	from campaign_model.records import PARTNER, Decision, Game
+
+	mk = lambda day, today, flags=0, kind=0, color="RED": Decision(color, day, kind, today, 1, 1, 0, -1, 0.0, (0.5,) * 3, flags, b"")  # noqa: E731
+	ds = [mk(1, 3), mk(1, 4, PARTNER), mk(1, 9), mk(1, 10, PARTNER), mk(1, 1, 0, 2, "BLUE"),  # (two kept a day, each with its next)
+		mk(1, 17), mk(2, 0, PARTNER),  # (the day's last kept: its partner the next day's first)
+		mk(2, 5), mk(2, 8, PARTNER),  # (an orphan partner: its own kept record was replaced; 5 -> 8 no pair)
+		mk(3, 2), mk(5, 0, PARTNER)]  # (a day skipped: no pair)
+	assert partner_pairs(ds) == [(0, 1), (2, 3), (5, 6)]
+	game = slim(Game(decisions=list(ds)), random.Random(1), pairs=True)
+	assert len(game.decisions) == len(ds) and game.pair_next == [(0, 1), (2, 3), (5, 6)]  # (nothing drawn again here)
+	plain = slim(Game(decisions=[mk(1, k) for k in range(10)]), random.Random(1), pairs=True)
+	assert len(plain.decisions) < 10  # (an older client's game, no partner flags: drawn here as before)

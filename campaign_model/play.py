@@ -67,7 +67,8 @@ def teacher_keep_settings(config, seed):
 	if r <= 0:
 		return ()
 	return (("ALPHA_MAP_TEACHER_KEEP", str(r)), ("ALPHA_MAP_TEACHER_SEED", str(int(seed) * 7919 + 23)), ("ALPHA_MAP_TEACHER_SHADOW", "1" if getattr(config, "nk2_teacher_shadow", False) else "0"),
-		("ALPHA_MAP_TEACHER_LIGHT", "1" if getattr(config, "nk2_teacher_light", False) else "0"))
+		("ALPHA_MAP_TEACHER_LIGHT", "1" if getattr(config, "nk2_teacher_light", False) else "0"),
+		("ALPHA_MAP_TEACHER_PAIRS", "1" if getattr(config, "stage", "joint") == "scorer" else "0"))  # (the move scorer: each kept TURN record with its next, RECORD_PARTNER)
 
 
 def nk2_settings(config, seed=None):

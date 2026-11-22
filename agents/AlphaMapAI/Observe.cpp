@@ -44,6 +44,9 @@ void AlphaMapAI::initTeacher(std::shared_ptr<Environment> environmentPtr, std::s
 	keepShadow = teacherKeep > 0 && environment("ALPHA_MAP_TEACHER_SHADOW", "0") == "1";
 	keepRng.seed(std::stoull(environment("ALPHA_MAP_TEACHER_SEED", "0")) * 1000003ULL + static_cast<uint64_t>(playerID.getNum()));
 	teacherLight = teacherKeep > 0 && environment("ALPHA_MAP_TEACHER_LIGHT", "0") == "1";
+	teacherPairs = teacherKeep > 0 && environment("ALPHA_MAP_TEACHER_PAIRS", "0") == "1";
+	if(teacherPairs)
+		logAi->info("AlphaMapAI %s: each kept TURN record with its next TURN record (ALPHA_MAP_TEACHER_PAIRS)", playerID.toString());
 	logAi->info("AlphaMapAI %s: recording Nullkiller2 as the teacher, day cap %d, records kept a day %d%s%s", playerID.toString(), dayCap, teacherKeep, teacherLight ? ", matched on light encodes" : "", keepShadow ? " (shadow: every record too)" : "");
 }
 
@@ -68,6 +71,15 @@ int AlphaMapAI::keepSlot(int today)
 
 void AlphaMapAI::closeKeepDay()
 {
+	if(awaitingSlot >= 0) // (the day's last kept TURN record: its partner is the next day's first, straight to keptDone)
+	{
+		awaitingSlot = -1;
+		awaitingCarried = true;
+	}
+	for(auto & partner : keptPartner) // (the slots' partners go with the day, in serial order)
+		if(partner)
+			keptToday.push_back(std::move(*partner));
+	keptPartner.clear();
 	if(keptToday.empty())
 		return;
 	std::sort(keptToday.begin(), keptToday.end(), [](const Record & a, const Record & b) { return a.serial < b.serial; });
@@ -91,11 +103,54 @@ void AlphaMapAI::keepTeacherRecord(Record && entry, const Inputs & inputs)
 
 void AlphaMapAI::keepTeacherWire(Record && entry, const std::function<std::string()> & wire)
 {
-	const int slot = keepSlot(entry.day);
+	const int slot = keepSlot(entry.day); // (a new day closes the last one first: its awaited partner then carried)
 	const bool every = slot == -2 || keepShadow;
+	const bool turn = entry.kind == static_cast<int>(DecisionKind::TURN);
+	std::string encoded;
+	bool have = false;
+	auto inputs = [&]() -> const std::string & {
+		if(!have)
+		{
+			encoded = wire();
+			have = true;
+		}
+		return encoded;
+	};
+	if(teacherPairs && turn && (awaitingSlot >= 0 || awaitingCarried) && slot >= 0) // (the partner drawn itself: one copy, flagged; its slot replaced later, the pair is gone)
+	{
+		entry.flags |= RECORD_PARTNER;
+		awaitingSlot = -1;
+		awaitingCarried = false;
+	}
+	if(teacherPairs && turn && (awaitingSlot >= 0 || awaitingCarried)) // (this record is the partner a kept one awaits)
+	{
+		Record partner = entry;
+		partner.inputs = inputs();
+		partner.flags |= RECORD_PARTNER;
+		if(awaitingCarried)
+			keptDone.push_back(std::move(partner));
+		else
+		{
+			if(keptPartner.size() <= static_cast<size_t>(awaitingSlot))
+				keptPartner.resize(awaitingSlot + 1);
+			keptPartner[awaitingSlot] = std::move(partner);
+		}
+		awaitingSlot = -1;
+		awaitingCarried = false;
+	}
+	if(teacherPairs && slot >= 0) // (the slot's new record: its old partner dropped; a TURN record awaits its own)
+	{
+		if(keptPartner.size() <= static_cast<size_t>(slot))
+			keptPartner.resize(slot + 1);
+		keptPartner[slot].reset();
+		if(awaitingSlot == slot)
+			awaitingSlot = -1;
+		if(turn)
+			awaitingSlot = slot;
+	}
 	if(!every && slot < 0)
 		return; // (not drawn: never copied, compressed or sent; with ALPHA_MAP_TEACHER_LIGHT never encoded in full)
-	entry.inputs = wire();
+	entry.inputs = inputs();
 	if(slot >= 0)
 	{
 		Record kept;
