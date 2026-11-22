@@ -77,7 +77,7 @@ def game_pairs(game):
 	return out
 
 
-def pair_groups(game, game_id, config, empire, rng=None):
+def pair_groups(game, game_id, config, empire, rng=None, pairs=None):
 	"""A slimmed NK2 game as the scorer's groups: one a pair (s, s'), its rows [s, s', the rivals' rows of both]
 	(privileged_rivals': the critic's inputs), trained 2, with the critic's labels on both (critic_store.game_groups's
 	fields: assemble takes them as they are) and "pair" True. Version 0: same-day pairs only."""
@@ -88,7 +88,7 @@ def pair_groups(game, game_id, config, empire, rng=None):
 	n = len(game.decisions)
 	if not n or not game.ledgers:
 		return []
-	pairs = game_pairs(game)
+	pairs = game_pairs(game) if pairs is None else pairs
 	if not pairs:
 		return []
 	t = share_change_labels(game, empire)
@@ -527,3 +527,144 @@ def critic_hash(critic):
 
 def finite(x):
 	return x == x and not math.isinf(x)
+
+
+# ---- phase 2: the scorer's top option, served (e5 for the user, 2026-11-22 14:14) ----
+
+ARM_FLAGS = {"S": 256, "R": 512, "N": 1024}  # (AlphaMapAI.h RECORD_ARM_*: the measurement arm a record played)
+ALLOWED_MIN_ROWS = 500  # (a type in the argmax only with this many NK2 pairs trained on: TRAVEL and the unseen types out)
+END_SHARE = 0.10  # (the belly credit's end share)
+
+
+def mix_weights(day, side, belly=3.5):
+	"""[B, OUTPUTS] the critic's own mix of the 15 outputs (raw units) at each row's day: Poisson(k; belly) over days
+	0..6 (belly_weights'), each on w(day) x share_k + (1 - w(day)) x growth_k (train.share_weight: 0.1 + 0.03 a day at a
+	36-tile side), the end at END_SHARE."""
+	from .belly import belly_weights
+
+	p = torch.as_tensor(belly_weights(belly, 28, END_SHARE)[0][:DAYS], dtype=torch.float32, device=day.device)
+	w = (0.1 + 0.03 * day.float() * (36.0 / side.float().clamp(min=1.0))).clamp(0.0, 1.0).unsqueeze(1)
+	return torch.cat([w * p, (1 - w) * p, torch.full_like(w, END_SHARE)], dim=1)
+
+
+class ScorerServed(nn.Module):
+	"""The inference server's "scorer" model (phase 2's arm S): the policy's forward, then its type and MOVE tables
+	replaced by one-hot at the scorer's top legal option by the critic's mix (mix_weights, the scorer's outputs back in
+	raw units by the scales), among the allowed types (a buffer: the learner's count of NK2 pairs a type) and MOVE's
+	entries; an allowed type other than MOVE keeps the policy's own table within it. A row with no allowed legal option
+	is the policy's as it is. Every other output the policy's (its memory, its phi)."""
+
+	def __init__(self, policy):
+		super().__init__()
+		self.policy = policy
+		self.scorer = scorer_for(policy)
+		self.register_buffer("scale", torch.ones(OUTPUTS))
+		self.register_buffer("allowed", torch.zeros(len(c.ActionType), dtype=torch.bool))
+		self._tap = StateTap(policy)
+
+	def forward(self, x):
+		from .model import dense
+		from .model_v2 import real_only
+
+		out = dict(self.policy(x))
+		state, known = self._tap.state, self._tap.known
+		glob = state.glob
+		b, T = glob.shape[0], len(c.ActionType)
+		scale = self.scale.to(glob.dtype)
+		mixw = mix_weights(x["g_day"], x["g_map"][:, 0]).to(glob.dtype) * scale  # (the outputs' common unit back to raw)
+		types = Scorer.build(self.scorer.types(glob).reshape(b, T, OUTPUTS))
+		type_score = (types * mixw.unsqueeze(1)).sum(-1)  # [B, T]
+		legal = torch.isfinite(out["type_logp"]) & self.allowed.unsqueeze(0)
+		cand = torch.where(legal, type_score, torch.full_like(type_score, float("-inf")))
+		move_key = "move_logp"
+		mv_t = int(c.ActionType.MOVE)
+		best_entry = None
+		if known.n > 0 and bool(self.allowed[mv_t]):
+			mv = self.scorer.move(state.move_pairs)
+			if self.scorer.fore is not None and hasattr(state, "fore_move"):
+				mv = mv + self.scorer.fore(state.fore_move)
+			entries = Scorer.build(dense(real_only(mv, known), known.windows, known.n, b).reshape(b, -1, OUTPUTS))
+			entry_score = type_score[:, mv_t : mv_t + 1] + (entries * mixw.unsqueeze(1)).sum(-1)  # [B, E]
+			table = out[move_key].reshape(b, -1)
+			entry_score = torch.where(torch.isfinite(table), entry_score, torch.full_like(entry_score, float("-inf")))
+			best_val, best_entry = entry_score.max(dim=1)
+			cand[:, mv_t] = torch.where(legal[:, mv_t], best_val, torch.full_like(best_val, float("-inf")))
+		top_val, top = cand.max(dim=1)
+		chosen = torch.isfinite(top_val)  # (rows with an allowed legal option; the others the policy's)
+		onehot = torch.full_like(out["type_logp"], float("-inf")).scatter(1, top.unsqueeze(1), 0.0)
+		out["type_logp"] = torch.where(chosen.unsqueeze(1), onehot, out["type_logp"])
+		if best_entry is not None:
+			table = out[move_key].reshape(b, -1)
+			mv_hot = torch.full_like(table, float("-inf")).scatter(1, best_entry.unsqueeze(1), 0.0)
+			use = (chosen & (top == mv_t)).unsqueeze(1)
+			out[move_key] = torch.where(use, mv_hot, table).reshape(out[move_key].shape)
+		return out
+
+
+def served_build(model_kwargs):
+	"""The inference server's builder for a "scorer" name (battle_model.inference: the campaign family's)."""
+	from .model import build_model
+
+	return ScorerServed(build_model(model_kwargs))
+
+
+def served_state(model, scorer, scales, allowed):
+	"""The state the learner serves as "scorer": the policy's, the scorer's, the raw scales, the allowed types."""
+	state = {f"policy.{k}": v.detach().cpu() for k, v in model.state_dict().items()}
+	state.update({f"scorer.{k}": v.detach().cpu() for k, v in scorer.state_dict().items()})
+	state["scale"] = torch.as_tensor(scales.scale(), dtype=torch.float32)
+	state["allowed"] = torch.as_tensor(allowed, dtype=torch.bool)
+	return state
+
+
+def allowed_types(counts):
+	"""[T] bool: the types with ALLOWED_MIN_ROWS NK2 pairs trained on, TRAVEL never (its entries never train)."""
+	out = np.array([counts.get(t, 0) >= ALLOWED_MIN_ROWS for t in range(len(c.ActionType))])
+	out[int(c.ActionType.TRAVEL)] = False
+	return out
+
+
+def arm_pairs(game):
+	"""A measurement game's arm decisions and their nexts [(s, s', arm)]: each TURN record flagged RECORD_ARM_* and the same
+	player's next TURN record in the game's order (its true next: AlphaMapAI records every decision), when that one is
+	the same day's next or the next day's first."""
+	ds = game.decisions
+	out, pending = [], {}
+	for i, d in enumerate(ds):
+		if d.kind != c.DecisionKind.TURN:
+			continue
+		j = pending.pop(d.color, None)
+		if j is not None:
+			s, arm = ds[j], next(a for a, f in ARM_FLAGS.items() if ds[j].flags & f)
+			if d.day == s.day or d.day == s.day + 1:
+				out.append((j, i, arm))
+		if any(d.flags & f for f in ARM_FLAGS.values()):
+			pending[d.color] = i
+	return out
+
+
+def arm_values(critic, groups, arms, device, config):
+	"""Each arm pair's critic mix change (raw units, mix_weights at s's day and the map's side): [P] float64."""
+	from .critic_store import assemble
+
+	pool = assemble(groups, rng=np.random.default_rng(0))
+	target, valid, nd = critic_targets(critic, pool, device, config)
+	train = np.asarray(pool["train"])
+	s_rows = [pool["decisions"][i] for i in train[0::2]]
+	from .records import decode_fields
+
+	f = decode_fields(s_rows, ("g_day", "g_map"))
+	w = mix_weights(torch.as_tensor(np.asarray(f["g_day"])), torch.as_tensor(np.asarray(f["g_map"])[:, 0])).double().numpy()
+	return (np.where(valid, target, 0.0) * w).sum(1), np.asarray([d.action_type for d in s_rows]), nd
+
+
+def read_heldout(model, scorer, tap, heldout, scales, device, config, decode=None, boot=0):
+	"""A fixed held-out's readings now (ratios'), or {} with none."""
+	if heldout is None or not len(heldout["decisions"]):
+		return {}
+	chunk = int(getattr(config, "critic_take_chunk", 256) or 256)
+	model.eval()
+	hp = predict(model, scorer, tap, heldout["decisions"], device, chunk, decode=decode).double().cpu().numpy()
+	kind = heldout["next_day"].astype(np.int64)
+	return ratios(hp, scales.scaled(heldout["target"], heldout["valid"], kind)[0], heldout["valid"], scales.mean(), kind,
+		np.array([d.action_type for d in heldout["decisions"]]), games=heldout.get("games"), boot=boot)

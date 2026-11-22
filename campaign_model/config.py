@@ -462,6 +462,11 @@ class CampaignConfig:
 	scorer_lr: float = 1e-3
 	scorer_passes: int = 1
 	scorer_micro: int = 64
+	# Phase 2's measurement games (stage "scorer"): this many campaign slots play AlphaMapAI seats following Nullkiller2's
+	# advice (BattleAI's battles, as the NK2 games'), every scorer_arm_every days a player's TURN decision an arm drawn
+	# uniformly (the scorer's top, a random legal option, Nullkiller2's advice: AlphaMapAI.h armEvery); never trained on
+	scorer_arm_games: int = 0
+	scorer_arm_every: int = 3
 	# The credit of four points (e5 for the user, 2026-11-19: "we want to at the very least ensure an average effect for
 	# each 2/5/7/end day points"): each horizon's credit (the share's real change less its baseline, mixed with the log
 	# growth's by today's w(day)), and the end's (the week of V_end, labels.end_advantages), each standardized over the

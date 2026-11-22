@@ -1053,6 +1053,9 @@ class CampaignLearner:
 		"""A finished game (one of this machine's, or a worker's: supply.Supply) for the next updates; its labels start now
 		(labeler.py), with the features as they are."""
 		self._log_game(key, map_name, players, game, info)
+		if getattr(self.config, "stage", "joint") == "scorer":  # (the move scorer's measurement games: read, never trained on)
+			CampaignLearner._arm_game(self, key, game)
+			return
 		# A game is checked before it is trained on, and one that fails the check is left out with a FAILURE: a sign of a
 		# bug elsewhere. Any AI error (a good game reports none: 8,118 of joint5's 10,206 games had none, 46 one or two),
 		# or fewer turn decisions than half a player-day's (a player in the game decides each day, if only to end its turn).
@@ -2131,9 +2134,13 @@ class CampaignLearner:
 		self.scorer_tap = StateTap(self.model)
 		self.scorer_heldout = None
 		self.scorer_trained = None
+		self.scorer_type_counts = Counter({int(k): int(v) for k, v in (saved.get("scorer_type_counts") or {}).items()})  # (the NK2 pairs trained on, a type: the served argmax's allowed types)
+		self.scorer_arm_queue = []  # (the measurement games' arm pairs waiting for the critic's read: (groups, arms, key))
+		self.scorer_arm = {arm: [] for arm in ("S", "R", "N")}  # (each arm's (critic mix change, the played type), the newest ARM_KEEP)
 		self.scorer_critic_hash = critic_hash(self.critic)
 		self.scorer_frozen_hash = heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names)
 		del saved
+		CampaignLearner._serve_scorer(self)
 		print(f"campaign: stage scorer: frozen {f} tensors ({fp} parameters), hash {self.scorer_frozen_hash}; trainable {t} tensors ({tp} parameters) besides the scorer's {sum(p_.numel() for p_ in self.scorer.parameters())}; "
 			f"the critic's hash {self.scorer_critic_hash}; {'resumed at scorer update ' + str(self.scorer_updates) if self.scorer_updates else 'the step begins'}; scales {'frozen' if self.scorer_scales.frozen is not None else 'measuring'}; lr {float(getattr(config, 'scorer_lr', 1e-3)):g}", flush=True)
 
@@ -2161,6 +2168,17 @@ class CampaignLearner:
 		if self.scorer_heldout is None and self.nk2_stream.heldout:
 			self.scorer_heldout = heldout_set(self.critic, self.nk2_stream.heldout, self.scorer_scales, self.config, self.device)
 			print(f"campaign scorer: the held-out: {len(self.scorer_heldout['decisions'])} pairs (fixed, never trained on)", flush=True)
+		old = self.out / "nk2_heldout_old.pkl"  # (e5 2026-11-22: the earlier ruler kept as a second fixed set, the two tied by an overlap reading)
+		if getattr(self, "scorer_heldout2", None) is None and old.exists():
+			try:
+				with old.open("rb") as f:
+					loaded = pickle.load(f)
+				g2 = loaded if isinstance(loaded, list) else loaded.get("groups", loaded.get("heldout", []))
+				self.scorer_heldout2 = heldout_set(self.critic, g2, self.scorer_scales, self.config, self.device)
+				print(f"campaign scorer: the second fixed held-out (the old ruler): {len(self.scorer_heldout2['decisions'])} pairs", flush=True)
+			except Exception as error:  # noqa: BLE001
+				self.scorer_heldout2 = False
+				print(f"campaign: FAILURE: the old held-out not read ({type(error).__name__}: {str(error)[:200]})", flush=True)
 		if self.scorer_trained is None:  # (the tensors the scorer's loss reaches, besides its own: once, printed; the frozen set's must get none)
 			names = trained_set(self.model, self.scorer, self.scorer_tap, pair_decisions(pool)[:8], self.device)
 			bad = sorted(set(names) & set(self.scorer_frozen_names))
@@ -2170,6 +2188,8 @@ class CampaignLearner:
 			tops = sorted({n.split(".")[0] for n in names})
 			print(f"campaign scorer: the trained set: {len(names)} tensors ({sum(dict(self.model.named_parameters())[n].numel() for n in names)} parameters) in {', '.join(tops)}; none of the frozen set's", flush=True)
 		self.model.train(False)
+		from .scorer import read_heldout
+
 		metrics = train_scorer(self.model, self.scorer, self.scorer_tap, self.scorer_optimizer, pool, self.scorer_heldout, self.scorer_scales, self.critic, self.config, self.device)
 		if critic_hash(self.critic) != self.scorer_critic_hash:
 			raise SystemExit("campaign scorer: THE CRITIC CHANGED (its hash): stopped")
@@ -2177,12 +2197,21 @@ class CampaignLearner:
 			raise SystemExit("campaign scorer: THE FROZEN SET CHANGED (its hash): stopped")
 		self.version += 1
 		self.scorer_updates += 1
+		self.scorer_type_counts.update(int(d.action_type) for d in pair_decisions(pool))
+		CampaignLearner._serve_scorer(self)
+		arm_line = CampaignLearner._read_arms(self)
 		with self.model_lock:
 			self._save(self.out / "checkpoint_latest.pt")  # (the scorer: no per-step charts)
 			if self.version % CRITIC_KEEP_EVERY == 0:
 				self._save(self.out / f"checkpoint_{self.version:05d}.pt")
 		seconds = time.time() - started
 		fresh, held = metrics["scorer_fresh"], metrics["scorer_heldout"]
+		if getattr(self, "scorer_heldout2", None):
+			old_r = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout2, self.scorer_scales, self.device, self.config)
+			print(f"campaign scorer held-out (the old ruler, {len(self.scorer_heldout2['decisions'])} pairs): unexplained {old_r.get('unexplained', float('nan')):.4f} same-day {old_r.get('sameday_unexplained', float('nan')):.4f} next-day {old_r.get('nextday_unexplained', float('nan')):.4f}", flush=True)
+			for n in ("unexplained", "sameday_unexplained", "nextday_unexplained"):
+				if old_r.get(n, float("nan")) == old_r.get(n, float("nan")):
+					self.writer.add_scalar(f"scorer/{n}_heldout_old", float(old_r[n]), self.version)
 		fmt = lambda r: " ".join(f"{n} {r.get(n, float('nan')):.3f}" for n in NAMES)  # noqa: E731
 		print(f"campaign scorer update {self.version} ({self.scorer_updates}): {metrics['scorer_pairs']} pairs, {metrics['scorer_steps']} steps, loss {metrics['scorer_loss']:.4f}; "
 			f"held-out unexplained {held.get('unexplained', float('nan')):.4f} (share {held.get('share', float('nan')):.3f} growth {held.get('growth', float('nan')):.3f} end {held.get('end', float('nan')):.3f}; se {held.get('unexplained_se', float('nan')):.4f}); "
@@ -2197,6 +2226,8 @@ class CampaignLearner:
 			recent = list(st.group_counts)[-50:]
 		print(f"campaign scorer stream: {st._size():.0f} games in the buffer, pairs a game {per_game:.1f} (mean; the last 50 games' {np.mean(recent) if recent else float('nan'):.1f}); this take's {metrics['scorer_pairs']} pairs over {seconds / 60:.1f} min of update", flush=True)
 		print(f"campaign scorer mse ratios held-out same-day: {kfmt(held, 'sameday')}", flush=True)
+		if arm_line:
+			print(arm_line, flush=True)
 		print(f"campaign scorer mse ratios held-out next-day: {kfmt(held, 'nextday')}", flush=True)
 		print(f"campaign scorer mse ratios fresh: same-day {fresh.get('sameday_unexplained', float('nan')):.4f} next-day {fresh.get('nextday_unexplained', float('nan')):.4f}", flush=True)
 		for kind_label, row in (metrics.get("scorer_target_stats") or {}).items():
@@ -2223,6 +2254,77 @@ class CampaignLearner:
 		del pool, groups
 		trim_memory()
 		return True
+
+	def _serve_scorer(self):
+		"""The inference server's "scorer" (phase 2's arm S: scorer.ScorerServed): the policy, the scorer, the raw scales,
+		the allowed types (scorer.allowed_types: the NK2 pairs trained on a type); a reading: never the update's end."""
+		from .scorer import allowed_types, served_state
+
+		try:
+			allowed = allowed_types(self.scorer_type_counts)
+			self.server.set_model("scorer", self.version, served_state(self.model, self.scorer, self.scorer_scales, allowed))
+			self.scorer_allowed = [c.ActionType(t).name for t in np.flatnonzero(allowed)]
+		except Exception as error:  # noqa: BLE001
+			print(f"campaign: FAILURE: the scorer not served ({type(error).__name__}: {str(error)[:200]})", flush=True)
+
+	ARM_KEEP = 2000  # (each arm's newest pairs in the rolling reading)
+
+	def _arm_game(self, key, game):
+		"""campaign.stage "scorer": a measurement game (AlphaMapAI seats following Nullkiller2, its arm decisions flagged):
+		never trained on; its arm pairs (scorer.arm_pairs) as the scorer's groups, kept apart (run/campaign/arm_pairs,
+		one file a game) and queued for the critic's read at the next update (the trainer's thread)."""
+		from .scorer import arm_pairs, pair_groups
+
+		try:
+			found = arm_pairs(game)
+			if not found:
+				return
+			groups = pair_groups(game, key, self.config, self.empire, pairs=[(i, j) for i, j, _ in found])
+			arms = [a for _, _, a in found]
+			folder = self.out / "arm_pairs"
+			folder.mkdir(exist_ok=True)
+			with (folder / f"{key}.pkl").open("wb") as f:
+				pickle.dump({"groups": groups, "arms": arms}, f, protocol=pickle.HIGHEST_PROTOCOL)
+			with self.lock:
+				self.scorer_arm_queue.append((groups, arms, key))
+		except Exception as error:  # noqa: BLE001 (one game: never the run's end)
+			print(f"campaign: FAILURE: a measurement game's arm pairs ({type(error).__name__}: {str(error)[:200]})", flush=True)
+
+	def _read_arms(self):
+		"""The queued arm pairs read by the frozen critic (scorer.arm_values: its mix change from s to s', neutral inputs),
+		into the rolling arms; the reading's line (each arm's mean and SE, the gaps S - N and R - N, MOVE's apart) and its
+		TB scorer/ charts; None with nothing read yet."""
+		from .scorer import arm_values
+
+		with self.lock:
+			queue, self.scorer_arm_queue = self.scorer_arm_queue, []
+		try:
+			for groups, arms, key in queue:
+				values, types, _ = arm_values(self.critic, groups, arms, self.device, self.config)
+				for arm, v, t in zip(arms, values, types):
+					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t))])[-self.ARM_KEEP:]
+		except Exception as error:  # noqa: BLE001
+			print(f"campaign: FAILURE: the arms' read ({type(error).__name__}: {str(error)[:200]})", flush=True)
+		stat = lambda xs: (float(np.mean(xs)), float(np.std(xs) / np.sqrt(len(xs))) if len(xs) > 1 else float("nan"), len(xs)) if xs else (float("nan"), float("nan"), 0)  # noqa: E731
+		means = {a: stat([v for v, _ in rows]) for a, rows in self.scorer_arm.items()}
+		if not any(n for _, _, n in means.values()):
+			return None
+		gap = lambda a, b: (means[a][0] - means[b][0], float(np.hypot(means[a][1], means[b][1])))  # noqa: E731
+		best, rand = gap("S", "N"), gap("R", "N")
+		mv = {a: stat([v for v, t in rows if t == int(c.ActionType.MOVE)]) for a, rows in self.scorer_arm.items()}
+		w = self.writer
+		for a, (m, se, n) in means.items():
+			if n:
+				w.add_scalar(f"scorer/arm_{a}_mean", m, self.version)
+				w.add_scalar(f"scorer/arm_{a}_n", n, self.version)
+		if best[0] == best[0]:
+			w.add_scalar("scorer/best_move_gap", best[0], self.version)
+			w.add_scalar("scorer/best_move_gap_se", best[1], self.version)
+		if rand[0] == rand[0]:
+			w.add_scalar("scorer/random_move_gap", rand[0], self.version)
+		return ("campaign scorer arms (the critic's mix change s -> s', rolling): " + "  ".join(f"{a} {m:+.5f}+-{se:.5f} (n {n})" for a, (m, se, n) in means.items())
+			+ f"; best_move_gap S-N {best[0]:+.5f}+-{best[1]:.5f}, random_move_gap R-N {rand[0]:+.5f}+-{rand[1]:.5f}; MOVE only: " + "  ".join(f"{a} {m:+.5f} (n {n})" for a, (m, _, n) in mv.items())
+			+ f"; the argmax's types {','.join(getattr(self, 'scorer_allowed', []))}")
 
 	def _scorer_csv(self, metrics, seconds):
 		"""One row of run/campaign/scorer_progress.csv an update: the readings (held-out, fresh), per output, the targets'."""
@@ -2498,7 +2600,7 @@ class CampaignLearner:
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
 		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "policy_updates": int(getattr(self, "policy_updates", 0)), "optimizers_reset": str(getattr(self, "optimizers_reset", "")), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "belly_pool": getattr(self, "belly_pool", None), "belly_ev": getattr(self, "belly_ev", None), "belly_trust_ema": getattr(self, "belly_trust_ema", None), "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {})),
 			"belly_rule": self.belly_rule.state() if getattr(self, "belly_rule", None) is not None else None} if getattr(self, "critic", None) is not None else {}),
-			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates), "scorer_targets_version": __import__("campaign_model.scorer", fromlist=["TARGETS_VERSION"]).TARGETS_VERSION} if getattr(self, "scorer", None) is not None else {})}, path)
+			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates), "scorer_type_counts": dict(getattr(self, "scorer_type_counts", {})), "scorer_targets_version": __import__("campaign_model.scorer", fromlist=["TARGETS_VERSION"]).TARGETS_VERSION} if getattr(self, "scorer", None) is not None else {})}, path)
 
 	# ---- the loss shares (config.loss_shares) ----
 

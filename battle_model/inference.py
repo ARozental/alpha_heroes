@@ -205,7 +205,13 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 				_, family_name, name, version, state = command
 				key = (family_name, name)
 				if key not in models:
-					models[key] = [served[family_name][0].build(model_kwargs[family_name]).to(device).eval(), version]
+					if family_name == "campaign" and name.startswith("scorer"):  # (the move scorer's arm S: campaign_model.scorer.ScorerServed)
+						from campaign_model.scorer import served_build
+
+						build = served_build
+					else:
+						build = served[family_name][0].build
+					models[key] = [build(model_kwargs[family_name]).to(device).eval(), version]
 					if device.type == "cuda" and hasattr(models[key][0], "fixed_windows"):
 						models[key][0].fixed_windows = True  # (the same outputs in fixed shapes: model_v2.windows_of)
 				models[key][0].load_state_dict(state)

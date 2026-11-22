@@ -139,6 +139,9 @@ constexpr uint32_t RECORD_PLAN = 8; // Nullkiller2's plan in the same state besi
 // path for each hero, an exchange's moves toward the army it wants): the teacher's targets, never inputs
 constexpr uint32_t RECORD_ACCEPT = 16;
 constexpr uint32_t RECORD_FALLBACK = 64; // (with RECORD_ADVICE) the advice is Nullkiller2's planned next step, its first request matching nothing of ours (Advice.cpp)
+constexpr uint32_t RECORD_ARM_S = 256; // (ALPHA_MAP_ARM_EVERY) the move scorer's measurement arm: the scorer's top option played (model "scorer")
+constexpr uint32_t RECORD_ARM_R = 512; // ... a uniformly random legal option played
+constexpr uint32_t RECORD_ARM_N = 1024; // ... Nullkiller2's advised option played (the null arm)
 constexpr uint32_t RECORD_PARTNER = 128; // (ALPHA_MAP_TEACHER_PAIRS) the teacher's next TURN record after one the day's draw kept: the move scorer's s' (campaign_model/scorer.py)
 constexpr uint32_t RECORD_HUMAN = 32; // a human player's decision (Recorder.cpp), recorded as a teacher's: its choice the player's
 
@@ -380,6 +383,16 @@ class AlphaMapAI : public CAdventureAI
 	// A test's only (ALPHA_MAP_FOLLOW_ADVICE, a chance, 0 unless set; "1" plays its every advice): the advised entry played
 	// instead of our sampled one at that chance (paired_eval's follow arms)
 	double followAdvice = 0;
+	// The move scorer's measurement arm (campaign_model/scorer.py, phase 2; e5 for the user, 2026-11-22): every
+	// ALPHA_MAP_ARM_EVERY days (0: off) a player's TURN decision number armAt (drawn in 0..ALPHA_MAP_ARM_SPAN-1) plays an
+	// arm drawn uniformly: S the scorer's top option (the decision asked of the served model "scorer"), R a uniformly
+	// random legal option (every draw at an unbounded temperature), N Nullkiller2's advice; the record flagged
+	// RECORD_ARM_*. Every other decision as before (with ALPHA_MAP_FOLLOW_ADVICE 1: Nullkiller2's)
+	int armEvery = 0;
+	int armSpan = 10;
+	int armDay = -1;
+	int armAt = -1;
+	std::mt19937_64 armRng;
 	// Its first request matching nothing of ours (a teleport's move, a boat, a disband): the advice is the first task of its
 	// plan whose first step is an entry of ours (planFirstStep), flagged RECORD_FALLBACK; counted apart in adviceJson
 	bool adviceFallback = false;

@@ -589,6 +589,23 @@ void AlphaMapAI::connectInference(bool waiting)
 Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & advice, const std::optional<PlanTargets> & plan, const std::vector<std::pair<int, int>> & accept)
 {
 	Choice choice;
+	int arm = -1; // (the move scorer's measurement arm this decision: 0 S, 1 R, 2 N; -1 none)
+	if(armEvery > 0 && decision.kind == DecisionKind::TURN)
+	{
+		const int today = cb->getDate(Date::DAY);
+		if(today != armDay)
+		{
+			armDay = today;
+			armAt = (today + playerID.getNum()) % armEvery == 0 ? std::uniform_int_distribution<int>(0, armSpan - 1)(armRng) : -1;
+		}
+		if(armAt >= 0 && decisionsToday == armAt)
+		{
+			arm = std::uniform_int_distribution<int>(0, 2)(armRng);
+			armAt = -1;
+			if(arm == 2 && !advice)
+				arm = -1; // (no null arm without the advice in this state)
+		}
+	}
 	try
 	{
 		decision.inputs.values[static_cast<size_t>(In::mem)] = memory;
@@ -611,7 +628,7 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 				std::scoped_lock lock(inferenceMutex);
 				if(!inference)
 					throw std::runtime_error("no model");
-				version = inference->request(modelName, 1, inputs, reply);
+				version = inference->request(arm == 0 ? std::string("scorer") : modelName, 1, inputs, reply);
 				break;
 			}
 			catch(const std::exception & e)
@@ -647,8 +664,16 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 			for(size_t i = 0; i < memory.size() && i < next.size(); ++i)
 				memory[i] = std::llround(std::clamp(next[i], -1.0f, 1.0f) * MEMORY_SCALE);
 		}
-		choice = sample(decision, outputs);
-		if(advice && followAdvice > 0 && std::uniform_real_distribution<double>(0.0, 1.0)(followRng) < followAdvice)
+		if(arm == 1) // (R: every draw uniform over the legal entries)
+		{
+			const double kept = temperature;
+			temperature = 1e9;
+			choice = sample(decision, outputs);
+			temperature = kept;
+		}
+		else
+			choice = sample(decision, outputs);
+		if(advice && (arm == 2 || (arm < 0 && followAdvice > 0 && std::uniform_real_distribution<double>(0.0, 1.0)(followRng) < followAdvice))) // (N always the advice; S and R never)
 		{
 			// (a test's only, ALPHA_MAP_FOLLOW_ADVICE: its choice played at this chance instead of ours; the sample drawn all
 			// the same and the chance from a generator of its own, so the arms' draws stay in step)
@@ -668,6 +693,8 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 			entry.advice = advice;
 			entry.flags |= RECORD_ADVICE | (adviceFallback ? RECORD_FALLBACK : 0);
 		}
+		if(arm >= 0)
+			entry.flags |= arm == 0 ? RECORD_ARM_S : arm == 1 ? RECORD_ARM_R : RECORD_ARM_N;
 		if(plan)
 		{
 			entry.plan = plan;

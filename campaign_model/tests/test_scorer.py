@@ -215,3 +215,50 @@ def test_partner_pairs_take_the_clients_kept_records_and_their_flagged_nexts():
 	assert len(game.decisions) == len(ds) and game.pair_next == [(0, 1), (2, 3), (5, 6)]  # (nothing drawn again here)
 	plain = slim(Game(decisions=[mk(1, k) for k in range(10)]), random.Random(1), pairs=True)
 	assert len(plain.decisions) < 10  # (an older client's game, no partner flags: drawn here as before)
+
+
+def test_the_served_scorer_plays_its_top_allowed_legal_option_and_the_policy_elsewhere():
+	from campaign_model import constants as c
+	from campaign_model.scorer import OUTPUTS, ScorerServed, Scales, served_state
+
+	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
+	served = ScorerServed(copy.deepcopy(policy)).eval()
+	with torch.no_grad():
+		for p in served.scorer.parameters():
+			p.normal_(0, 0.5)
+	scales = Scales()
+	allowed = np.zeros(len(c.ActionType), dtype=bool)
+	allowed[[int(c.ActionType.END), int(c.ActionType.MOVE), int(c.ActionType.BUILD)]] = True
+	state = served_state(served.policy, served.scorer, scales, allowed)
+	fresh = ScorerServed(copy.deepcopy(policy))
+	assert sorted(fresh.state_dict()) == sorted(state)  # (the server's build takes exactly the learner's state)
+	fresh.load_state_dict(state)
+	fresh.eval()
+	xs = {k: torch.from_numpy(v) for k, v in x.items()}
+	with torch.no_grad():
+		plain = policy.eval()(xs)
+		out = fresh(xs)
+	turn = xs["g_kind"] == c.DecisionKind.TURN
+	for b in range(len(decisions)):
+		if not bool(turn[b]):
+			continue
+		tl = out["type_logp"][b]
+		legal = torch.isfinite(plain["type_logp"][b]) & torch.as_tensor(allowed)
+		if legal.any():
+			chosen = int(torch.argmax(tl))
+			assert torch.isfinite(tl).sum() == 1 and bool(legal[chosen]) and float(tl[chosen]) == 0.0  # (one-hot on an allowed legal type)
+			if chosen == int(c.ActionType.MOVE):
+				mv = out["move_logp"][b].reshape(-1)
+				assert torch.isfinite(mv).sum() == 1 and bool(torch.isfinite(plain["move_logp"][b].reshape(-1))[int(torch.argmax(mv))])
+		else:
+			assert torch.equal(tl, plain["type_logp"][b])  # (no allowed legal option: the policy's own)
+	assert torch.equal(out["option_logp"], plain["option_logp"])  # (a question: the policy's own)
+
+
+def test_arm_pairs_take_each_flagged_turn_decision_and_its_next():
+	from campaign_model.records import ARM_N, ARM_R, ARM_S, Decision, Game
+	from campaign_model.scorer import arm_pairs
+
+	mk = lambda day, today, flags=0, kind=0, color="RED": Decision(color, day, kind, today, 1, 1, 0, -1, 0.0, (0.5,) * 3, flags, b"")  # noqa: E731
+	ds = [mk(1, 0), mk(1, 1, ARM_S), mk(1, 2, kind=2), mk(1, 2), mk(1, 0, ARM_R, color="BLUE"), mk(2, 0, color="BLUE"), mk(3, 5, ARM_N), mk(6, 0)]
+	assert arm_pairs(Game(decisions=ds)) == [(1, 3, "S"), (4, 5, "R")]  # (a question skipped; the null arm's next three days on: none)

@@ -30,6 +30,7 @@ IN_BYTES = sum(entry[-1] for entry in IN_LAYOUT)
 HEADER = struct.Struct("<IIIIiiif" + "f" * c.N_VALUE_OFFSETS + "II")
 NO_EFFECT = 1  # the action was carried out and changed nothing
 TEACHER = 2  # Nullkiller2's decision (AlphaTeacherAI: agents/AlphaMapAI/Teacher.cpp): its choice, no model's logp
+ARM_S, ARM_R, ARM_N = 256, 512, 1024  # (ALPHA_MAP_ARM_EVERY) the move scorer's measurement arms (AlphaMapAI.h RECORD_ARM_*)
 PARTNER = 128  # (ALPHA_MAP_TEACHER_PAIRS) the teacher's next TURN record after one the day's draw kept: the move scorer's s' (AlphaMapAI.h RECORD_PARTNER)
 ADVICE = 4  # our decision with Nullkiller2's choice in the same state beside it (Decision.advice: Advice.cpp)
 ADVICE_FIELDS = struct.Struct("<iii")  # (after the header, when flags has ADVICE: its action type, entry, tile)

@@ -894,6 +894,11 @@ class Runner:
 
 		settings.update(window_settings(self.config.campaign))  # (schema 17: a hero's further windows, the entrances with no exit seen)
 		settings.update(nk2_settings(self.config.campaign, seed))  # (schema 19: Nullkiller2's view as inputs, off in a share of the games)
+		if getattr(self.config.campaign, "stage", "joint") == "scorer":  # (the move scorer's measurement games: Nullkiller2's play but the arm decisions, AlphaMapAI.h armEvery)
+			settings["ALPHA_MAP_NK2_ADVICE"] = "1"
+			settings["ALPHA_MAP_FOLLOW_ADVICE"] = "1"
+			settings["ALPHA_MAP_ARM_EVERY"] = str(int(getattr(self.config.campaign, "scorer_arm_every", 3)))
+			settings["ALPHA_MAP_ARM_SEED"] = str(int(seed) * 104729 + 7)
 		return tuple(settings.items())
 
 	def campaign(self, spec, stop=None):
@@ -912,7 +917,7 @@ class Runner:
 		map_name = spec["map"] if game_map else make_map(seed, players, spec["size"], config.levels, config.water)[0]
 		try:
 			self.game = GameRun(
-				self.campaign_socket, map_name, spec["days"], seed, max_seconds=config.game_seconds * time_scale(spec["size"]), battle_ai="AlphaBattleAI", game_key=key,
+				self.campaign_socket, map_name, spec["days"], seed, max_seconds=config.game_seconds * time_scale(spec["size"]), battle_ai="BattleAI" if getattr(config, "stage", "joint") == "scorer" else "AlphaBattleAI", game_key=key,
 				settings=self.campaign_settings(key, seed), niceness=config.niceness, temperature=config.temperature,
 			)
 			cap, over, checked = float(getattr(config, "campaign_game_gb", 3.0)), None, time.monotonic()
@@ -1057,7 +1062,8 @@ class Supply:
 		# (battle_frozen: no battle loader; campaign.stage "critic", the critic alone on NK2 games: no campaign loader, every
 		# slot here and remote plays the NK2 stream's games)
 		critic_only = campaign and getattr(config.campaign, "stage", "joint") in ("critic", "scorer")  # (the move scorer too: NK2 games only)
-		ceilings = {**({} if getattr(config, "battle_frozen", False) else {"battle": config.generated_actors}), **({"campaign": config.campaign.games} if campaign and not critic_only else {})}
+		arm_games = int(getattr(config.campaign, "scorer_arm_games", 0) or 0) if campaign and getattr(config.campaign, "stage", "joint") == "scorer" else 0  # (the move scorer's measurement games)
+		ceilings = {**({} if getattr(config, "battle_frozen", False) else {"battle": config.generated_actors}), **({"campaign": config.campaign.games} if campaign and not critic_only else {"campaign": arm_games} if arm_games else {})}
 		if campaign and getattr(config.campaign, "nk2_stream", False):  # (the critic's Nullkiller2 games, made on the fly: nk2_stream.py)
 			ceilings["nk2"] = int(config.campaign.nk2_games)
 		self.shared = Shared(self.ctx, ceilings, servers=len(pool.server.socket_paths))
