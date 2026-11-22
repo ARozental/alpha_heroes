@@ -15,6 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
+from . import constants as c
+
 SLIM_PER_DAY = 2  # decisions kept a player-day, drawn uniformly (the pool's slim_nk2b rule: heroes with movement spent)
 # The history gate (2026-11-18: 102 games from an old AlphaMapAI build had every decision-history input at its default and
 # poisoned the critic; b1_work/j9/check_slim.py): these must vary within a game, these must not be -1 on every row, and
@@ -28,13 +30,23 @@ RANGES = {
 MIN_DECISIONS = 20
 
 
-def slim(game, rng):
+def slim(game, rng, pairs=False):
 	"""The game with its decisions cut to SLIM_PER_DAY drawn uniformly from each player-day's (one where the day has one),
-	in the game's order; its ledgers (the labels) and everything else as they were. rng: a random.Random."""
+	in the game's order; its ledgers (the labels) and everything else as they were. rng: a random.Random. pairs
+	(campaign.stage "scorer", the move scorer's step 1.2; e5 for the user, 2026-11-22): each drawn TURN decision keeps
+	the same player's next TURN decision as well (that day's, else its first of the next day), the scorer's s and s'
+	(critic_store.pair_groups); the draw itself as without (the same rng calls)."""
 	days = {}
 	for d in game.decisions:
 		days.setdefault((d.color, d.day), []).append(d)
 	picked = {id(d) for group in days.values() for d in rng.sample(group, min(SLIM_PER_DAY, len(group)))}
+	if pairs:
+		following, nxt = {}, {}
+		for d in reversed(game.decisions):  # (each decision's same-player next TURN decision, in the game's order)
+			nxt[id(d)] = following.get(d.color)
+			if d.kind == c.DecisionKind.TURN:
+				following[d.color] = d
+		picked |= {id(nxt[id(d)]) for d in game.decisions if id(d) in picked and d.kind == c.DecisionKind.TURN and nxt[id(d)] is not None}
 	game.decisions = [d for d in game.decisions if id(d) in picked]
 	if hasattr(game, "all_decisions"):
 		game.all_decisions = game.decisions

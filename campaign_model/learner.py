@@ -159,6 +159,11 @@ PHI_DAYS = (7, 14, 21, 28)
 GAP_COLUMNS = (*GAP_METRICS, *(f"phi_d{d}" for d in PHI_DAYS), *(f"phi_d{d}_players" for d in PHI_DAYS))
 
 
+def nk2_only(config):
+	"""campaign.stage "critic" (stage A) or "scorer" (the move scorer, step 1.2): the NK2 stream alone, every slot its."""
+	return getattr(config, "stage", "joint") in ("critic", "scorer")
+
+
 def phi_days_row(games, empire):
 	"""{phi_d<D>, phi_d<D>_players}: the mean over the games' players still in at the end of day D (their value there
 	above 0, the day played: labels.tables') of their value (Φ, gold), and how many (D in PHI_DAYS)."""
@@ -767,8 +772,8 @@ class CampaignLearner:
 		# The critic's Nullkiller2 games, made on the fly by supply.Games' kind "nk2", each used once (nk2_stream.py; the
 		# user, 2026-11-19): its held-out fixed from the first games and saved beside the checkpoints (a restart reads it)
 		self.nk2_stream = self.nk2_heldout_batch = self.nk2_heldout_daily_batch = None
-		if getattr(config, "stage", "joint") == "critic" and not (getattr(config, "critic_net", False) and getattr(config, "nk2_stream", False) and int(getattr(config, "nk2_rows", 0)) > 0):
-			raise ValueError("campaign.stage critic needs campaign.critic_net, campaign.nk2_stream and campaign.nk2_rows > 0")
+		if nk2_only(config) and not (getattr(config, "critic_net", False) and getattr(config, "nk2_stream", False) and int(getattr(config, "nk2_rows", 0)) > 0):
+			raise ValueError(f"campaign.stage {config.stage} needs campaign.critic_net, campaign.nk2_stream and campaign.nk2_rows > 0")
 		if getattr(config, "critic_net", False) and getattr(config, "nk2_stream", False):
 			from .nk2_stream import NK2Stream
 
@@ -867,6 +872,8 @@ class CampaignLearner:
 			f, fp, t, tp = self.heads_only
 			names = heads_only.frozen_names(self.model)
 			print(f"campaign: heads only: frozen {f} tensors ({fp} parameters), hash {heads_only.tensors_hash(self.model.state_dict(), names)}; trained {t} tensors ({tp} parameters); the optimizer's groups: " + ", ".join(f"{g.get('name')} {sum(p.numel() for p in g['params'])}" for g in self.optimizer.param_groups), flush=True)
+		if getattr(config, "stage", "joint") == "scorer":  # (the move scorer, step 1.2: scorer.py)
+			CampaignLearner._scorer_setup(self, config, resume)
 		self.labeler = Labeler(self.labels, self.empire, foresight=self.kwargs.get("architecture") == "v2", share_target=config.share_target)
 		if config.credit == "schedule" and config.share_target != "change":
 			raise SystemExit("campaign.credit 'schedule' reads the share heads as changes: it needs campaign.share_target 'change'")
@@ -1106,7 +1113,7 @@ class CampaignLearner:
 
 	def ready(self):
 		"""Whether an update's games are in (what _take would take); campaign.stage "critic": the NK2 stream's take."""
-		if getattr(self.config, "stage", "joint") == "critic":
+		if nk2_only(self.config):  # (stage "scorer" too: the same take)
 			return CampaignLearner.critic_ready(self)
 		with self.lock:
 			return take_count(self.finished, self.config) is not None
@@ -1222,6 +1229,8 @@ class CampaignLearner:
 		"""One update if its games are in (the battle learner calls this between its updates); True if it ran."""
 		if getattr(self.config, "stage", "joint") == "critic":  # (the critic alone on the NK2 stream: _critic_step)
 			return CampaignLearner._critic_step(self, epoch)
+		if getattr(self.config, "stage", "joint") == "scorer":  # (the move scorer on the NK2 stream's pairs: _scorer_step)
+			return CampaignLearner._scorer_step(self, epoch)
 		games = self._take()
 		if games is None:
 			return False
@@ -2030,7 +2039,12 @@ class CampaignLearner:
 		from .critic_store import game_groups
 
 		try:
-			groups = game_groups(item["game"], item["key"], self.config, self.empire, getattr(self, "labels", None), np.random.default_rng())
+			if getattr(self.config, "stage", "joint") == "scorer":  # (the move scorer: one group a pair, scorer.pair_groups)
+				from .scorer import pair_groups
+
+				groups = pair_groups(item["game"], item["key"], self.config, self.empire)
+			else:
+				groups = game_groups(item["game"], item["key"], self.config, self.empire, getattr(self, "labels", None), np.random.default_rng())
 		except Exception as error:  # noqa: BLE001 (one game: never the run's end)
 			print(f"campaign: FAILURE: the NK2 game {item.get('key')} did not label ({type(error).__name__}: {str(error)[:200]})", flush=True)
 			return
@@ -2076,6 +2090,115 @@ class CampaignLearner:
 		"""campaign.stage "critic": the held-out fixed and a whole take (config.nk2_rows trained rows) above the floor."""
 		stream = getattr(self, "nk2_stream", None)
 		return stream is not None and stream.heldout is not None and stream.room_rows() >= int(self.config.nk2_rows)
+
+	def _scorer_setup(self, config, resume):
+		"""campaign.stage "scorer" (step 1.2; the user via e5, 2026-11-22 13:19): at the step's start (no "scorer" in the
+		checkpoint) the policy's shared layers set to the frozen critic's (policy_from_critic, link_map the identity: as
+		stage B's start); the frozen set (heads_only.frozen_names: the critic's body as copied) requires_grad off; the
+		critic's every tensor off; the scorer (scorer.Scorer, sized for the model) and its own Adam over the scorer and
+		every policy tensor still trainable (a tensor the scorer's loss never reaches keeps grad None: Adam leaves it);
+		the targets' scales; the state tap on model.advantage; the critic's and the frozen set's hashes, asserted every
+		update (_scorer_step)."""
+		from . import heads_only
+		from .scorer import Scales, StateTap, critic_hash, scorer_for
+
+		if getattr(self, "critic", None) is None or getattr(self, "nk2_stream", None) is None:
+			raise SystemExit("campaign.stage scorer needs campaign.critic_net and campaign.nk2_stream")
+		latest = self.out / "checkpoint_latest.pt"
+		saved = torch.load(latest, map_location="cpu", weights_only=False) if resume and latest.exists() else {}
+		if "scorer" not in saved:
+			copied = policy_from_critic(self.model, self.critic)
+			print(f"campaign: stage scorer: the policy's shared layers set to the critic's, {copied} tensors; link_map at the identity", flush=True)
+		for p_ in self.critic.parameters():
+			p_.requires_grad_(False)
+		self.critic.eval()
+		f, fp, t, tp = heads_only.freeze(self.model)
+		self.scorer_frozen_names = heads_only.frozen_names(self.model)
+		self.scorer = scorer_for(self.model).to(self.device)
+		if "scorer" in saved:
+			self.scorer.load_state_dict(saved["scorer"])
+		params = list(self.scorer.parameters()) + [p_ for _, p_ in self.model.named_parameters() if p_.requires_grad]
+		self.scorer_optimizer = torch.optim.Adam(params, lr=float(getattr(config, "scorer_lr", 1e-3)))
+		if saved.get("scorer_optimizer"):
+			self.scorer_optimizer.load_state_dict(saved["scorer_optimizer"])
+		self.scorer_scales = Scales(saved.get("scorer_scales"))
+		self.scorer_updates = int(saved.get("scorer_updates", 0) or 0)
+		self.scorer_tap = StateTap(self.model)
+		self.scorer_heldout = None
+		self.scorer_trained = None
+		self.scorer_critic_hash = critic_hash(self.critic)
+		self.scorer_frozen_hash = heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names)
+		del saved
+		print(f"campaign: stage scorer: frozen {f} tensors ({fp} parameters), hash {self.scorer_frozen_hash}; trainable {t} tensors ({tp} parameters) besides the scorer's {sum(p_.numel() for p_ in self.scorer.parameters())}; "
+			f"the critic's hash {self.scorer_critic_hash}; {'resumed at scorer update ' + str(self.scorer_updates) if self.scorer_updates else 'the step begins'}; scales {'frozen' if self.scorer_scales.frozen is not None else 'measuring'}; lr {float(getattr(config, 'scorer_lr', 1e-3)):g}", flush=True)
+
+	def _scorer_step(self, epoch):
+		"""campaign.stage "scorer": one update of the move scorer on config.nk2_rows / 2 pairs taken once from the NK2
+		stream (scorer.train_scorer); the held-out pairs made once from the stream's fixed held-out; the critic's and the
+		frozen set's hashes asserted (a change stops the run); the trained set measured at the first update (the tensors
+		the loss reaches) and printed; checkpoint_latest after each update. Nothing plays: no policy update, no evals."""
+		if not CampaignLearner.critic_ready(self):
+			return False
+		from . import heads_only
+		from .critic_store import assemble
+		from .scorer import NAMES, critic_hash, heldout_set, pair_decisions, train_scorer, trained_set
+
+		started = time.time()
+		CampaignLearner._ramp_no_town(self)
+		CampaignLearner._ramp_phi(self)
+		CampaignLearner._unit_rule(self)
+		set_advice_prior(self.critic.body, self.config, self.version)
+		mirror_empire(self.critic.body, self.model)
+		groups = self.nk2_stream.take(int(self.config.nk2_rows), keep_floor=True)
+		pool = assemble(groups) if groups else None
+		if pool is None:
+			return False
+		if self.scorer_heldout is None and self.nk2_stream.heldout:
+			self.scorer_heldout = heldout_set(self.critic, self.nk2_stream.heldout, self.scorer_scales, self.config, self.device)
+			print(f"campaign scorer: the held-out: {len(self.scorer_heldout['decisions'])} pairs (fixed, never trained on)", flush=True)
+		if self.scorer_trained is None:  # (the tensors the scorer's loss reaches, besides its own: once, printed; the frozen set's must get none)
+			names = trained_set(self.model, self.scorer, self.scorer_tap, pair_decisions(pool)[:8], self.device)
+			bad = sorted(set(names) & set(self.scorer_frozen_names))
+			if bad:
+				raise SystemExit(f"campaign scorer: the loss reaches the frozen set: {bad[:10]}")
+			self.scorer_trained = names
+			tops = sorted({n.split(".")[0] for n in names})
+			print(f"campaign scorer: the trained set: {len(names)} tensors ({sum(dict(self.model.named_parameters())[n].numel() for n in names)} parameters) in {', '.join(tops)}; none of the frozen set's", flush=True)
+		self.model.train(False)
+		metrics = train_scorer(self.model, self.scorer, self.scorer_tap, self.scorer_optimizer, pool, self.scorer_heldout, self.scorer_scales, self.critic, self.config, self.device)
+		if critic_hash(self.critic) != self.scorer_critic_hash:
+			raise SystemExit("campaign scorer: THE CRITIC CHANGED (its hash): stopped")
+		if heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names) != self.scorer_frozen_hash:
+			raise SystemExit("campaign scorer: THE FROZEN SET CHANGED (its hash): stopped")
+		self.version += 1
+		self.scorer_updates += 1
+		with self.model_lock:
+			self._save(self.out / "checkpoint_latest.pt")  # (the scorer: no per-step charts)
+			if self.version % CRITIC_KEEP_EVERY == 0:
+				self._save(self.out / f"checkpoint_{self.version:05d}.pt")
+		seconds = time.time() - started
+		fresh, held = metrics["scorer_fresh"], metrics["scorer_heldout"]
+		fmt = lambda r: " ".join(f"{n} {r.get(n, float('nan')):.3f}" for n in NAMES)  # noqa: E731
+		print(f"campaign scorer update {self.version} ({self.scorer_updates}): {metrics['scorer_pairs']} pairs, {metrics['scorer_steps']} steps, loss {metrics['scorer_loss']:.4f}; "
+			f"held-out unexplained {held.get('unexplained', float('nan')):.4f} (share {held.get('share', float('nan')):.3f} growth {held.get('growth', float('nan')):.3f} end {held.get('end', float('nan')):.3f}); "
+			f"fresh {fresh.get('unexplained', float('nan')):.4f}; scales {'frozen' if metrics['scorer_scales_frozen'] else 'measuring'}; {seconds:.0f} s ("
+			+ " ".join(f"{k} {v:.0f}" for k, v in metrics["scorer_seconds"].items()) + ")", flush=True)
+		print(f"campaign scorer mse ratios held-out: {fmt(held)}", flush=True)
+		print(f"campaign scorer mse ratios fresh: {fmt(fresh)}", flush=True)
+		print("campaign scorer targets' sd (raw): " + " ".join(f"{n} {v:.4g}" for n, v in metrics["scorer_target_sd"].items()) + "  | scales: " + " ".join(f"{n} {v:.4g}" for n, v in metrics["scorer_scale"].items()), flush=True)
+		w = self.writer
+		for tag, r in (("heldout", held), ("fresh", fresh)):
+			for n, v in r.items():
+				if v == v:
+					w.add_scalar(f"scorer/mse_ratio_{n}_{tag}" if n in NAMES else f"scorer/unexplained_{n}_{tag}" if n != "unexplained" else f"scorer/unexplained_{tag}", float(v), self.version)
+		w.add_scalar("scorer/loss", float(metrics["scorer_loss"]), self.version)
+		w.add_scalar("scorer/pairs", float(metrics["scorer_pairs"]), self.version)
+		w.add_scalar("scorer/update_seconds", float(seconds), self.version)
+		w.add_scalar("scorer/pairs_a_minute", float(metrics["scorer_pairs"]) / max(seconds / 60.0, 1e-6), self.version)
+		w.flush()
+		del pool, groups
+		trim_memory()
+		return True
 
 	def _critic_step(self, epoch):
 		"""campaign.stage "critic" (e5 for the user, 2026-11-19, stage A): one update of the critic alone on the NK2
@@ -2318,7 +2441,7 @@ class CampaignLearner:
 			return False
 		if stream.heldout is None or stream.buffer_size() < float(getattr(self.config, "nk2_buffer_cap_games", 300)):
 			return True
-		return getattr(self.config, "stage", "joint") == "critic" and not CampaignLearner.critic_ready(self)
+		return nk2_only(self.config) and not CampaignLearner.critic_ready(self)
 
 	def _save(self, path):
 		from battle_model.train import save_atomically  # (whole or not at all: the run resumes from it)
@@ -2326,7 +2449,8 @@ class CampaignLearner:
 		state = {key: value.detach().cpu() for key, value in self.model.state_dict().items()}
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
 		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "policy_updates": int(getattr(self, "policy_updates", 0)), "optimizers_reset": str(getattr(self, "optimizers_reset", "")), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "belly_pool": getattr(self, "belly_pool", None), "belly_ev": getattr(self, "belly_ev", None), "belly_trust_ema": getattr(self, "belly_trust_ema", None), "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {})),
-			"belly_rule": self.belly_rule.state() if getattr(self, "belly_rule", None) is not None else None} if getattr(self, "critic", None) is not None else {})}, path)
+			"belly_rule": self.belly_rule.state() if getattr(self, "belly_rule", None) is not None else None} if getattr(self, "critic", None) is not None else {}),
+			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates)} if getattr(self, "scorer", None) is not None else {})}, path)
 
 	# ---- the loss shares (config.loss_shares) ----
 

@@ -1,0 +1,391 @@
+"""The move scorer, step 1.2 (the user, 2026-11-22 13:19 via e5: "lets build this move scorer from the critic"; "do it
+all now"): a head on the policy's state, beside the model as the critic is, that learns what the frozen critic says a
+move did, from Nullkiller2's games only ("critic should only learn from NK2 until we play at least passably"), with no
+gradient into the critic ("do not backprop on the critic, not now and not in the clean design").
+
+Pairs (nk2_stream.slim(pairs=True), pair_groups): a drawn TURN decision s and the same player's next TURN decision s'.
+Version 0 (e5 13:22): same-day pairs only (s'.today == s.today + 1); the next-day pairs come with the next restart.
+
+Targets (the frozen critic at s and at s', its previous-action inputs neutral on both sides, NEUTRAL_LAST: g_last_type,
+g_last_index, g_last_changed as a day's first decision has them; g_decisions_today at s's value on both; the rivals'
+rows as recorded), 15 a pair:
+  share_k  = V_k(s') - V_k(s), the daily share heads' logits, k = 0..6 (the same calendar day on both sides: same day)
+  growth_k = [log phi(s') - log phi(s)] + g_k(s') - g_k(s), g the daily growth heads' forecast in real log units
+  end      = end_logit(s') - end_logit(s)
+Each divided by its fixed scale (its sd over the first SCALE_ROWS pairs, then frozen, saved), clipped at +-CLIP.
+
+The scorer (Scorer): for every option, 15 outputs built bottom-up (share_0 then share_k = share_(k-1) + its own
+increment, zero-start; the same for growth; the end): a type term from the global token for every type, an entry term
+for MOVE (its pair vectors, + the tile's forecasts) and for TRAVEL (its pair vectors). Its inputs are NOT detached: its
+loss trains the policy-side modules that feed them, and stops at the frozen set (heads_only.freeze: the critic's body
+as copied). Read off model.advantage's input by a forward pre-hook: the policy's forward and outputs unchanged."""
+import math
+
+import numpy as np
+import torch
+from torch import nn
+
+from . import constants as c
+
+DAYS = 7  # (forecast days 0..6, the belly's weighted days at B 3.50)
+OUTPUTS = 2 * DAYS + 1  # (share 0..6, growth 0..6, end)
+NAMES = tuple(f"share{k}" for k in range(DAYS)) + tuple(f"growth{k}" for k in range(DAYS)) + ("end",)
+SCALE_ROWS = 200_000  # (the targets' scales: their sd over the first pairs, then frozen)
+CLIP = 5.0
+
+
+def same_day_next(decisions):
+	"""For each decision of a (slimmed) game in its order: the index of the same player's next TURN decision when it is
+	that day's next one (today + 1), else -1; -1 for a decision that is not a TURN decision."""
+	out = np.full(len(decisions), -1, dtype=np.int64)
+	following = {}
+	for i in reversed(range(len(decisions))):
+		d = decisions[i]
+		if d.kind != c.DecisionKind.TURN:
+			continue
+		j = following.get(d.color)
+		if j is not None and decisions[j].day == d.day and decisions[j].today == d.today + 1:
+			out[i] = j
+		following[d.color] = i
+	return out
+
+
+def pair_groups(game, game_id, config, empire, rng=None):
+	"""A slimmed NK2 game as the scorer's groups: one a pair (s, s'), its rows [s, s', the rivals' rows of both]
+	(privileged_rivals': the critic's inputs), trained 2, with the critic's labels on both (critic_store.game_groups's
+	fields: assemble takes them as they are) and "pair" True. Version 0: same-day pairs only."""
+	from .critic_store import DAILY_KEYS  # noqa: F401 (the daily keys assemble reads)
+	from .labels import daily_offsets, end_labels, end_targets, growth_labels, ladder_targets, share_change_labels
+	from .learner import privileged_rivals
+
+	n = len(game.decisions)
+	if not n or not game.ledgers:
+		return []
+	nxt = same_day_next(game.decisions)
+	if not (nxt >= 0).any():
+		return []
+	t = share_change_labels(game, empire)
+	z, real = growth_labels(game, empire), end_labels(game, empire)
+	graded, grown = ladder_targets(game, t, z, {}, {}, config.outcome_share_min)
+	days = int(getattr(config, "critic_days", 0) or 0)
+	daily_t, daily_z = share_change_labels(game, empire, offsets=daily_offsets(days)), growth_labels(game, empire, offsets=daily_offsets(days))
+	ends = end_targets(game, real, {}, 0.0, config.outcome_share_min)
+	rivals = privileged_rivals(game, np.ones(n, dtype=bool), 0, empire)
+	groups = []
+	for i in np.flatnonzero(nxt >= 0):
+		trained = [int(i), int(nxt[i])]
+		rival_rows = sorted({int(r) for k in trained for r in rivals["rivals"][k] if r >= 0} - set(trained))
+		order = trained + rival_rows
+		local = {row: k for k, row in enumerate(order)}
+		r = rivals["rivals"][trained]
+		groups.append({
+			"game": game_id, "day": int(game.decisions[i].day), "rows": [game.decisions[k] for k in order], "trained": 2, "pair": True,
+			"targets": np.asarray(graded[trained], np.float32), "growth": np.asarray(grown[trained], np.float32), "end": np.asarray(ends[trained], np.float32),
+			"share_logit": np.asarray(rivals["share_logit"][trained], np.float32), "present": np.asarray(rivals["present"][trained], np.float32),
+			"rivals": np.where(r >= 0, np.vectorize(lambda x: local.get(int(x), -1))(np.maximum(r, 0)), -1).astype(np.int64),
+			"targets_daily": np.asarray(daily_t[trained], np.float32), "growth_daily": np.asarray(daily_z[trained], np.float32),
+		})
+	return groups
+
+
+NEUTRAL_LAST = (("g_last_type", -1), ("g_last_index", -1), ("g_last_changed", -1))  # (a day's first decision's values)
+
+
+def neutral_adjust(today):
+	"""pool_states' adjust (rows, inputs) -> inputs: the previous action's inputs at a day's first decision's values on
+	every row, g_decisions_today set to `today` [m] (the pair's s value on both of its rows; the rivals' rows their own)."""
+	today_t = {}
+
+	def adjust(rows, x):
+		x = dict(x)
+		for name, value in NEUTRAL_LAST:
+			x[name] = torch.full_like(x[name], value)
+		dev = x["g_decisions_today"].device
+		if dev not in today_t:
+			today_t[dev] = torch.as_tensor(today, device=dev)
+		x["g_decisions_today"] = today_t[dev][torch.as_tensor(np.asarray(rows), device=dev)].to(x["g_decisions_today"].dtype)
+		return x
+
+	return adjust
+
+
+def pool_today(pool):
+	"""[m] each row's g_decisions_today for neutral_adjust: a pair's s' row takes its s row's (its pair's first trained
+	row, train[2j] / train[2j + 1]), every other row its own (Decision.today: the TURN decisions earlier that day)."""
+	today = np.array([d.today for d in pool["decisions"]], dtype=np.int64)
+	train = np.asarray(pool["train"])
+	today[train[1::2]] = today[train[0::2]]
+	return today
+
+
+def critic_targets(critic, pool, device, config):
+	"""The pairs' 15 raw targets [P, OUTPUTS] (float64) and their validity [P, OUTPUTS] from the frozen critic read at
+	every row with the neutral inputs (pool_states with pool["adjust"]: eager, no graph, no card cache), no gradient."""
+	from .labels import GROWTH_CAP, PHI_FLOOR
+	from .train import critic_outputs, pool_states
+
+	pool = dict(pool)
+	pool["adjust"] = neutral_adjust(pool_today(pool))
+	with torch.no_grad():
+		t, hidden, phi, _, m, _ = pool_states(critic, pool, device, config, players=True, chunk=int(getattr(config, "critic_take_chunk", 256) or 256))
+		out = critic_outputs(critic, hidden, phi, t["rivals"], t["mask"], t["share_logit"].float())
+	train = torch.as_tensor(np.asarray(pool["train"]), device=device)
+	s, s2 = train[0::2], train[1::2]
+	v = out["value_daily_logit"].double()
+	g = torch.sigmoid(out["growth_daily_logit"].double()) * 2 * GROWTH_CAP - GROWTH_CAP
+	e = out["end_logit"].double()
+	lp = phi.double().clamp(min=PHI_FLOOR).log()
+	share = v[s2, :DAYS] - v[s, :DAYS]
+	growth = (lp[s2] - lp[s]).unsqueeze(1) + g[s2, :DAYS] - g[s, :DAYS]
+	end = (e[s2] - e[s]).unsqueeze(1)
+	target = torch.cat([share, growth, end], dim=1)
+	return target.cpu().numpy(), np.isfinite(target.cpu().numpy())
+
+
+class Scorer(nn.Module):
+	"""For every option, OUTPUTS scores built bottom-up (module doc): increments from the global token (a type term for
+	every type), from MOVE's pair vectors (+ the tile's forecasts) and from TRAVEL's; share_k and growth_k the running
+	sums of their increments over the days, the end its own. Every weight 0 to start: it predicts 0 until it learns."""
+
+	def __init__(self, dim, pair_dim, fore):
+		super().__init__()
+		from .model_v2 import zero_weight
+
+		self.types = zero_weight(dim, len(c.ActionType) * OUTPUTS)
+		self.move, self.travel = zero_weight(pair_dim, OUTPUTS), zero_weight(pair_dim, OUTPUTS)
+		self.fore = zero_weight(fore, OUTPUTS) if fore else None
+
+	@staticmethod
+	def build(raw):
+		"""[.., OUTPUTS] increments -> [.., OUTPUTS] scores: the share's and the growth's running sums over days, the end."""
+		return torch.cat([raw[..., :DAYS].cumsum(-1), raw[..., DAYS : 2 * DAYS].cumsum(-1), raw[..., 2 * DAYS :]], dim=-1)
+
+	def played(self, state, known, action, index):
+		"""The played options' OUTPUTS scores [B, OUTPUTS]: the type's term + MOVE's or TRAVEL's entry term at its index."""
+		from .model import dense
+		from .model_v2 import HO, TG, L, W, real_only
+
+		glob = state.glob
+		b = glob.shape[0]
+		raw = self.types(glob).reshape(b, len(c.ActionType), OUTPUTS).gather(1, action.clamp(0, len(c.ActionType) - 1).view(b, 1, 1).expand(b, 1, OUTPUTS)).squeeze(1)
+		if known.n > 0:
+			mv = self.move(state.move_pairs)
+			if self.fore is not None and hasattr(state, "fore_move"):
+				mv = mv + self.fore(state.fore_move)
+			move = dense(real_only(mv, known), known.windows, known.n, b).reshape(b, -1, OUTPUTS)
+			pick = move.gather(1, index.clamp(0, move.shape[1] - 1).view(b, 1, 1).expand(b, 1, OUTPUTS)).squeeze(1)
+			raw = raw + torch.where((action == int(c.ActionType.MOVE)).unsqueeze(1), pick, torch.zeros_like(pick))
+		travel = self.travel(state.travel_pairs).reshape(b, -1, OUTPUTS)
+		pick = travel.gather(1, index.clamp(0, travel.shape[1] - 1).view(b, 1, 1).expand(b, 1, OUTPUTS)).squeeze(1)
+		raw = raw + torch.where((action == int(c.ActionType.TRAVEL)).unsqueeze(1), pick, torch.zeros_like(pick))
+		return self.build(raw)
+
+
+def scorer_for(model):
+	"""A Scorer sized for the model (its global token's width, its pair vectors', the MOVE tile forecasts')."""
+	from .model_v2 import FORE_FIGHT, FORE_MOVE
+
+	adv = model.advantage
+	return Scorer(adv.types.in_features, adv.move.in_features, FORE_FIGHT + FORE_MOVE if hasattr(adv, "fore") else 0)
+
+
+class StateTap:
+	"""model.advantage's input (state, known) at each forward, by a forward pre-hook (the forward itself unchanged)."""
+
+	def __init__(self, model):
+		self.state = self.known = None
+		self.handle = model.advantage.register_forward_pre_hook(self._take)
+
+	def _take(self, module, args):
+		self.state, self.known = args[0], args[1]
+
+	def close(self):
+		self.handle.remove()
+
+
+class Scales:
+	"""The targets' fixed scales: running sums until SCALE_ROWS pairs, their sd then frozen (saved in the checkpoint)."""
+
+	def __init__(self, state=None):
+		state = state or {}
+		self.n = np.asarray(state.get("n", np.zeros(OUTPUTS)), dtype=np.float64)
+		self.s = np.asarray(state.get("s", np.zeros(OUTPUTS)), dtype=np.float64)
+		self.ss = np.asarray(state.get("ss", np.zeros(OUTPUTS)), dtype=np.float64)
+		self.frozen = state.get("frozen")
+		self.mean_n = np.asarray(state.get("mean_n", np.zeros(OUTPUTS)), dtype=np.float64)  # (the training mean of the scaled targets: the readings' no-skill)
+		self.mean_s = np.asarray(state.get("mean_s", np.zeros(OUTPUTS)), dtype=np.float64)
+
+	def observe(self, target, valid):
+		if self.frozen is None:
+			x = np.where(valid, target, 0.0)
+			self.n += valid.sum(0)
+			self.s += x.sum(0)
+			self.ss += (x**2).sum(0)
+			if self.n.min() >= SCALE_ROWS:
+				self.frozen = self.sd().tolist()
+
+	def sd(self):
+		mean = self.s / np.maximum(self.n, 1)
+		return np.sqrt(np.maximum(self.ss / np.maximum(self.n, 1) - mean**2, 1e-12))
+
+	def scale(self):
+		return np.asarray(self.frozen, dtype=np.float64) if self.frozen is not None else self.sd()
+
+	def scaled(self, target, valid):
+		return np.where(valid, np.clip(target / self.scale(), -CLIP, CLIP), 0.0)
+
+	def note_mean(self, scaled, valid):
+		self.mean_n += valid.sum(0)
+		self.mean_s += np.where(valid, scaled, 0.0).sum(0)
+
+	def mean(self):
+		return self.mean_s / np.maximum(self.mean_n, 1)
+
+	def state(self):
+		return {"n": self.n.tolist(), "s": self.s.tolist(), "ss": self.ss.tolist(), "frozen": self.frozen, "mean_n": self.mean_n.tolist(), "mean_s": self.mean_s.tolist()}
+
+
+def s_rows_inputs(decisions, device):
+	"""The model's inputs for these decisions on the device (the wire, converted there, on CUDA; numpy's decode else)."""
+	from .records import decode_inputs
+	from .train import converts_on_device, inputs_on_device, wire_for
+
+	if converts_on_device(device):
+		return inputs_on_device(wire_for(decisions, device))
+	return {k: torch.from_numpy(v).to(device) for k, v in decode_inputs(decisions).items()}
+
+
+def predict(model, scorer, tap, decisions, device, chunk, grad=False, decode=None):
+	"""The scorer's played-option outputs [N, OUTPUTS] for these decisions (the policy's forward, its state tapped).
+	decode: decisions -> the model's inputs on the device (a test's own; else s_rows_inputs)."""
+	decode = decode or (lambda ds: s_rows_inputs(ds, device))  # noqa: E731
+	outs = []
+	choice = lambda ds: (torch.tensor([d.action_type for d in ds], device=device), torch.tensor([d.index for d in ds], device=device))  # noqa: E731
+	for s in range(0, len(decisions), chunk):
+		ds = decisions[s : s + chunk]
+		with torch.set_grad_enabled(grad):
+			model(decode(ds))
+			action, index = choice(ds)
+			outs.append(scorer.played(tap.state, tap.known, action, index))
+	return torch.cat(outs) if outs else torch.zeros(0, OUTPUTS, device=device)
+
+
+def ratios(pred, scaled, valid, mean):
+	"""Per output: mse(pred) / mse(the training mean) on the valid rows (1 no skill, 0 perfect), and the mean over all."""
+	out = {}
+	for k, name in enumerate(NAMES):
+		ok = valid[:, k]
+		if ok.sum() < 2:
+			out[name] = float("nan")
+			continue
+		y = scaled[ok, k]
+		base = float(((y - mean[k]) ** 2).mean())
+		out[name] = float(((pred[ok, k] - y) ** 2).mean()) / base if base > 1e-12 else float("nan")
+	vals = [v for v in out.values() if v == v]
+	out["unexplained"] = float(np.mean(vals)) if vals else float("nan")
+	out["share"] = float(np.nanmean([out[n] for n in NAMES[:DAYS]]))
+	out["growth"] = float(np.nanmean([out[n] for n in NAMES[DAYS : 2 * DAYS]]))
+	return out
+
+
+def pair_decisions(pool):
+	"""The pool's pairs' s decisions in order (train[0::2])."""
+	train = np.asarray(pool["train"])
+	return [pool["decisions"][i] for i in train[0::2]]
+
+
+def train_scorer(model, scorer, tap, optimizer, pool, heldout, scales, critic, config, device, decode=None):
+	"""One update: the pool's pairs' targets from the frozen critic, the fresh reading before the steps, the scales
+	(until frozen) and the training mean, the steps (MSE over the 15 scaled outputs on the played option, a minibatch of
+	config.critic_batch pairs, config.scorer_passes passes), the held-out reading after. heldout: {"decisions",
+	"scaled", "valid"} (made once). Returns the metrics."""
+	import time
+
+	started = time.time()
+	target, valid = critic_targets(critic, pool, device, config)
+	scales.observe(target, valid)
+	scaled = scales.scaled(target, valid)
+	decisions = pair_decisions(pool)
+	chunk = int(getattr(config, "critic_take_chunk", 256) or 256)
+	metrics = {"scorer_pairs": len(decisions), "scorer_target_sd": dict(zip(NAMES, np.where(valid, target, np.nan).std(0, where=valid).tolist())) if len(decisions) else {}}
+	targets_s = time.time()
+	model.eval()
+	pred = predict(model, scorer, tap, decisions, device, chunk, decode=decode).double().cpu().numpy()
+	fresh = ratios(pred, scaled, valid, scales.mean())
+	scales.note_mean(scaled, valid)
+	fresh_s = time.time()
+	y = torch.as_tensor(scaled, device=device, dtype=torch.float32)
+	w = torch.as_tensor(valid, device=device, dtype=torch.float32)
+	batch = int(getattr(config, "critic_batch", 256) or 256)
+	micro = int(getattr(config, "scorer_micro", 64) or 64)
+	losses, steps = [], 0
+	for _ in range(int(getattr(config, "scorer_passes", 1) or 1)):
+		order = np.random.permutation(len(decisions))
+		for s in range(0, len(order), batch):
+			rows = order[s : s + batch]
+			optimizer.zero_grad(set_to_none=True)
+			total = 0.0
+			for m0 in range(0, len(rows), micro):  # (each micro-chunk's backward at once: one chunk's graph held at a time)
+				part = rows[m0 : m0 + micro]
+				out = predict(model, scorer, tap, [decisions[i] for i in part], device, micro, grad=True, decode=decode)
+				idx = torch.as_tensor(part, device=device)
+				loss = (((out.float() - y[idx]) ** 2) * w[idx]).sum(1).sum() / len(rows)
+				loss.backward()
+				total += float(loss.detach())
+			optimizer.step()
+			losses.append(total)
+			steps += 1
+	steps_s = time.time()
+	held = {}
+	if heldout is not None and len(heldout["decisions"]):
+		hp = predict(model, scorer, tap, heldout["decisions"], device, chunk, decode=decode).double().cpu().numpy()
+		held = ratios(hp, scales.scaled(heldout["target"], heldout["valid"]), heldout["valid"], scales.mean())
+	metrics.update(scorer_loss=float(np.mean(losses)) if losses else float("nan"), scorer_steps=steps, scorer_fresh=fresh, scorer_heldout=held,
+		scorer_scales_frozen=scales.frozen is not None, scorer_scale=dict(zip(NAMES, scales.scale().tolist())),
+		scorer_seconds={"targets": targets_s - started, "fresh": fresh_s - targets_s, "steps": steps_s - fresh_s, "heldout": time.time() - steps_s})
+	return metrics
+
+
+def heldout_set(critic, groups, scales, config, device, decode=None):
+	"""The fixed held-out pairs' decisions and raw targets, made once (scaled at each reading by the scales then)."""
+	from .critic_store import assemble
+
+	pool = assemble(groups, rng=np.random.default_rng(0))
+	if pool is None:
+		return None
+	if decode is not None:
+		pool["decode"] = decode
+	target, valid = critic_targets(critic, pool, device, config)
+	return {"decisions": pair_decisions(pool), "target": target, "valid": valid}
+
+
+def trained_set(model, scorer, tap, decisions, device, decode=None):
+	"""The policy's tensors the scorer's loss reaches (a backward on these decisions: .grad not None), besides the
+	scorer's own; the frozen set's must stay None (asserted by the caller)."""
+	model.zero_grad(set_to_none=True)
+	scorer.zero_grad(set_to_none=True)
+	out = predict(model, scorer, tap, decisions, device, len(decisions), grad=True, decode=decode)
+	(out.float() ** 2).sum().backward()
+	# (zero-start weights give zero, not None, gradients: the reach is the graph's, the size is not)
+	names = [n for n, p in model.named_parameters() if p.grad is not None]
+	model.zero_grad(set_to_none=True)
+	scorer.zero_grad(set_to_none=True)
+	return names
+
+
+def critic_hash(critic):
+	"""The critic's hash as the restarts' gate F reads it: sha256[:16] over its floating tensors' names and raw bytes."""
+	import hashlib
+
+	h = hashlib.sha256()
+	state = critic.state_dict()
+	for k in sorted(state):
+		v = state[k]
+		if torch.is_tensor(v) and v.is_floating_point():
+			h.update(k.encode())
+			h.update(v.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
+	return h.hexdigest()[:16]
+
+
+def finite(x):
+	return x == x and not math.isinf(x)

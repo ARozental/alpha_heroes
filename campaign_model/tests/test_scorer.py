@@ -1,0 +1,150 @@
+"""The move scorer, step 1.2 (scorer.py; the user via e5, 2026-11-22): pairs from a slimmed game; the critic frozen
+(its hash, no gradient on any frozen tensor); its targets invariant to the previous action's inputs; the scales saved
+and restored; an update finite, and the held-out reading falling over updates on a small fixed batch (the loss reaches
+the modules)."""
+import copy
+import random
+
+import numpy as np
+import pytest
+import torch
+
+DAYS = 28
+
+
+def _setup(n=24):
+	from campaign_model import heads_only
+	from campaign_model.config import CampaignConfig
+	from campaign_model.critic import Critic, critic_kwargs
+	from campaign_model.learner import policy_from_critic
+	from campaign_model.model import build_model
+	from campaign_model.model_v2 import PRIVILEGED_RIVALS
+	from campaign_model.tests.test_critic import SMALL
+	from campaign_model.tests.test_model_v2 import rich_inputs
+	from campaign_model.tests.test_train import decisions_for
+	from campaign_model.train import model_kwargs
+
+	cfg = CampaignConfig(**SMALL, critic_net=True, critic_days=DAYS, critic_batch=8, critic_take_chunk=8, scorer_micro=4, stage="scorer", scorer_lr=3e-3)
+	torch.manual_seed(4)
+	policy = build_model(model_kwargs(cfg))
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg))).eval()
+	for p in critic.parameters():  # (a critic that is not all zeros: its outputs move with its inputs)
+		with torch.no_grad():
+			p.add_(torch.randn_like(p) * 0.02)
+	policy_from_critic(policy, critic)
+	for p in critic.parameters():
+		p.requires_grad_(False)
+	heads_only.freeze(policy)
+	x = rich_inputs(n, seed=4)
+	decisions = decisions_for(policy.eval(), x)  # (Decision.today = its row in x)
+	for d in decisions:
+		d.kind = 0  # (every row a TURN decision: the pairs (2j, 2j + 1))
+	rng = np.random.default_rng(4)
+	groups = []
+	for j in range(0, n - 1, 2):
+		rows = [decisions[j], decisions[j + 1]]
+		groups.append({"game": "g", "day": 1, "rows": rows, "trained": 2, "pair": True,
+			"targets": np.full((2, 3), np.nan, np.float32), "growth": np.full((2, 3), np.nan, np.float32), "end": np.full(2, np.nan, np.float32),
+			"share_logit": np.zeros(2, np.float32), "present": np.zeros((2, PRIVILEGED_RIVALS), np.float32), "rivals": np.full((2, PRIVILEGED_RIVALS), -1, np.int64),
+			"targets_daily": rng.uniform(0.3, 0.7, (2, DAYS + 1)).astype(np.float32), "growth_daily": (np.log(1000.0) + rng.normal(0, 0.3, (2, DAYS + 1))).astype(np.float32)})
+	model_decode = lambda ds: {k: torch.from_numpy(v[[d.today for d in ds]]) for k, v in x.items()}  # noqa: E731
+	return cfg, policy, critic, x, decisions, groups, model_decode
+
+
+def _pool(groups, x, change=None):
+	from campaign_model.critic_store import assemble
+
+	pool = assemble(groups, rng=np.random.default_rng(0))
+	xs = {k: v.copy() for k, v in x.items()}
+	if change:
+		change(xs)
+	pool["decode"] = lambda rows: {k: v[[pool["decisions"][i].today for i in rows]] for k, v in xs.items()}
+	return pool
+
+
+def test_same_day_next_pairs_only_the_next_turn_decision_of_that_day():
+	from campaign_model.records import Decision
+	from campaign_model.scorer import same_day_next
+
+	mk = lambda color, day, today, kind=0: Decision(color, day, kind, today, 1, 1, 0, -1, 0.0, (0.5,) * 3, 0, b"")  # noqa: E731
+	ds = [mk("RED", 1, 0), mk("BLUE", 1, 0), mk("RED", 1, 1), mk("RED", 1, 2, kind=2), mk("RED", 1, 3), mk("RED", 2, 0)]
+	nxt = same_day_next(ds)
+	assert nxt.tolist() == [2, -1, -1, -1, -1, -1]  # (RED's 1 -> 3 skips a today: no pair; the day's last has none; a question none)
+
+
+def test_slim_with_pairs_keeps_each_drawn_turn_decisions_next():
+	from campaign_model.nk2_stream import slim
+	from campaign_model.records import Decision, Game
+
+	ds = [Decision("RED", day, 0, k, 1, 1, 0, -1, 0.0, (0.5,) * 3, 0, b"") for day in (1, 2) for k in range(6)]
+	plain = slim(Game(decisions=list(ds)), random.Random(3))
+	paired = slim(Game(decisions=list(ds)), random.Random(3), pairs=True)
+	kept = {id(d) for d in paired.decisions}
+	assert {id(d) for d in plain.decisions} <= kept
+	for d in plain.decisions:  # (each drawn one's next TURN decision kept: that day's next, else the next day's first)
+		i = ds.index(d)
+		if i + 1 < len(ds):
+			assert id(ds[i + 1]) in kept
+
+
+def test_the_targets_ignore_the_previous_actions_inputs():
+	from campaign_model.scorer import critic_targets
+
+	cfg, policy, critic, x, decisions, groups, _ = _setup()
+	a, va = critic_targets(critic, _pool(groups, x), torch.device("cpu"), cfg)
+
+	def other(xs):
+		xs["g_last_type"] = (xs["g_last_type"] + 3) % 10
+		xs["g_last_changed"] = 1 - np.abs(xs["g_last_changed"])
+
+	b, vb = critic_targets(critic, _pool(groups, x, other), torch.device("cpu"), cfg)
+	assert va.all() and np.array_equal(va, vb) and np.allclose(a, b, atol=0, rtol=0)
+	assert np.abs(a).sum() > 0  # (the critic moves between the pair's states: the targets are not all 0)
+
+
+def test_an_update_leaves_the_critic_and_the_frozen_set_alone_and_the_heldout_falls():
+	from campaign_model import heads_only
+	from campaign_model.scorer import Scales, StateTap, critic_hash, heldout_set, scorer_for, train_scorer, trained_set
+
+	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
+	dev = torch.device("cpu")
+	hash0 = critic_hash(critic)
+	frozen = heads_only.frozen_names(policy)
+	fhash0 = heads_only.tensors_hash(policy.state_dict(), frozen)
+	scorer = scorer_for(policy)
+	tap = StateTap(policy)
+	scales = Scales()
+	pool = _pool(groups, x)
+	reach = trained_set(policy, scorer, tap, [pool["decisions"][i] for i in np.asarray(pool["train"])[0::2]][:4], dev, decode=model_decode)
+	assert reach and not (set(reach) & set(frozen))  # (the loss reaches policy tensors, none of the frozen set)
+	params = list(scorer.parameters()) + [p for _, p in policy.named_parameters() if p.requires_grad]
+	opt = torch.optim.Adam(params, lr=cfg.scorer_lr)
+	held = heldout_set(critic, groups, scales, cfg, dev, decode=_pool(groups, x)["decode"])
+	readings = []
+	for _ in range(20):
+		m = train_scorer(policy, scorer, tap, opt, _pool(groups, x), held, scales, critic, cfg, dev, decode=model_decode)
+		assert np.isfinite(m["scorer_loss"]) and np.isfinite(m["scorer_heldout"]["unexplained"]) and np.isfinite(m["scorer_fresh"]["unexplained"])
+		readings.append(m["scorer_heldout"]["unexplained"])
+		for name, p in policy.named_parameters():
+			if name in frozen:
+				assert p.grad is None, name  # (no gradient ever reaches a frozen tensor)
+		assert all(p.grad is None for p in critic.parameters())
+	assert critic_hash(critic) == hash0 and heads_only.tensors_hash(policy.state_dict(), frozen) == fhash0
+	assert readings[-1] < 0.75 * readings[0], readings  # (it learns this batch over 20 updates: the loss reaches the modules)
+	tap.close()
+
+
+def test_the_scales_are_saved_and_restored():
+	from campaign_model.scorer import OUTPUTS, Scales
+
+	s = Scales()
+	rng = np.random.default_rng(0)
+	t = rng.normal(0, 2.0, (100, OUTPUTS))
+	s.observe(t, np.ones_like(t, dtype=bool))
+	s.note_mean(s.scaled(t, np.ones_like(t, dtype=bool)), np.ones_like(t, dtype=bool))
+	r = Scales(copy.deepcopy(s.state()))
+	assert np.allclose(r.scale(), s.scale()) and np.allclose(r.mean(), s.mean()) and r.frozen == s.frozen
+	s.n[:] = 10**9
+	s.observe(t, np.ones_like(t, dtype=bool))
+	assert s.frozen is not None and Scales(s.state()).frozen == s.frozen  # (frozen once enough pairs: saved so)
+	assert np.allclose(Scales(s.state()).scale(), np.asarray(s.frozen))

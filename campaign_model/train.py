@@ -1494,6 +1494,9 @@ def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256, fu
 	light = np.zeros(0, dtype=np.int64) if full is None else np.flatnonzero(~np.asarray(full, dtype=bool))
 	graphs = read_graphs(cm, config, device, decode_pool)  # (config.critic_graphs: a whole chunk's read through a recorded graph)
 	card = pool.get("card_wire")  # (config.critic_card_cache: the pool's narrow rows already on the card: no decode, no copy)
+	adjust = pool.get("adjust")  # (the move scorer's neutral inputs, scorer.neutral_adjust: (rows, inputs) -> inputs before the trunk; None: as before)
+	if adjust is not None:  # (its inputs changed after conversion: eager, no recorded graph, no card cache)
+		graphs = card = keep = None
 	raw = graphs is not None or keep is not None or card is not None  # (the chunks' bytes as they are, converted here)
 
 	def chunks_of(rows_list):
@@ -1537,6 +1540,8 @@ def pool_states(cm, pool, device, config, oom=None, players=False, chunk=256, fu
 			else:
 				if raw:
 					inputs = inputs_on_device(wire)
+				if adjust is not None:
+					inputs = adjust(rows, inputs)
 				_, h, p = trunk_in_halves(cm, inputs, oom)
 				players_ = inputs["g_players"]
 			p_hidden[rows], p_phi[rows], p_players[rows] = h.float(), p.float(), players_.float()

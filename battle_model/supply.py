@@ -827,7 +827,7 @@ class Runner:
 
 		shutil.rmtree(info.run_dir, ignore_errors=True)
 		game.days = days
-		game = slim(game, random_module.Random(int(seed) * 7919 + 17))
+		game = slim(game, random_module.Random(int(seed) * 7919 + 17), pairs=getattr(config, "stage", "joint") == "scorer")  # (the move scorer: each drawn decision with its next)
 		problem = history_problem(game)
 		if problem is not None:
 			yield {"kind": "failed", "what": "nk2", "message": f"game {key}: the history check: {problem}", "check": True}
@@ -1056,7 +1056,7 @@ class Supply:
 		self.ctx = forkserver.context()  # (fork_preload: every module a worker imports, once, frozen: inherited)
 		# (battle_frozen: no battle loader; campaign.stage "critic", the critic alone on NK2 games: no campaign loader, every
 		# slot here and remote plays the NK2 stream's games)
-		critic_only = campaign and getattr(config.campaign, "stage", "joint") == "critic"
+		critic_only = campaign and getattr(config.campaign, "stage", "joint") in ("critic", "scorer")  # (the move scorer too: NK2 games only)
 		ceilings = {**({} if getattr(config, "battle_frozen", False) else {"battle": config.generated_actors}), **({"campaign": config.campaign.games} if campaign and not critic_only else {})}
 		if campaign and getattr(config.campaign, "nk2_stream", False):  # (the critic's Nullkiller2 games, made on the fly: nk2_stream.py)
 			ceilings["nk2"] = int(config.campaign.nk2_games)

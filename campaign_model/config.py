@@ -456,6 +456,12 @@ class CampaignConfig:
 	# critic frozen; "critic_own", the critic alone on our policy's games (the policy plays, frozen: no policy step);
 	# "joint", today's update
 	stage: str = "joint"
+	# The move scorer, step 1.2 (campaign.stage "scorer", scorer.py; the user via e5, 2026-11-22 13:19): its own Adam at
+	# scorer_lr over the scorer and the policy-side tensors its loss reaches (the critic's body as copied, frozen),
+	# scorer_passes over each update's pairs in minibatches of critic_batch pairs, scorer_micro pairs a backward
+	scorer_lr: float = 1e-3
+	scorer_passes: int = 1
+	scorer_micro: int = 64
 	# The credit of four points (e5 for the user, 2026-11-19: "we want to at the very least ensure an average effect for
 	# each 2/5/7/end day points"): each horizon's credit (the share's real change less its baseline, mixed with the log
 	# growth's by today's w(day)), and the end's (the week of V_end, labels.end_advantages), each standardized over the

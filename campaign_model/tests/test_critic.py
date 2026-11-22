@@ -617,7 +617,7 @@ def test_each_micro_batch_and_critic_step_has_its_loss_for_the_per_step_charts()
 	import inspect
 	from campaign_model import learner
 	source = inspect.getsource(learner)
-	saves = source.count('self._save(self.out / "checkpoint_latest.pt")')
+	saves = source.count('self._save(self.out / "checkpoint_latest.pt")') - source.count('self._save(self.out / "checkpoint_latest.pt")  # (the scorer: no per-step charts)')
 	assert saves == 2 and source.count('write_step_losses(self, metrics)  # (before the save') == saves  # (rehearsal 4: the counts one update behind)
 
 
