@@ -1060,7 +1060,7 @@ class CampaignLearner:
 		(labeler.py), with the features as they are."""
 		self._log_game(key, map_name, players, game, info)
 		if getattr(self.config, "stage", "joint") == "scorer":  # (the move scorer's measurement games: read, never trained on)
-			CampaignLearner._arm_game(self, key, game, info)
+			CampaignLearner._arm_game(self, key, game, info, map_name)
 			return
 		# A game is checked before it is trained on, and one that fails the check is left out with a FAILURE: a sign of a
 		# bug elsewhere. Any AI error (a good game reports none: 8,118 of joint5's 10,206 games had none, 46 one or two),
@@ -2305,7 +2305,7 @@ class CampaignLearner:
 
 	ARM_KEEP = 2000  # (each arm's newest pairs in the rolling reading)
 
-	def _arm_game(self, key, game, info=None):
+	def _arm_game(self, key, game, info=None, map_name=""):
 		"""campaign.stage "scorer": a measurement game (AlphaMapAI seats following Nullkiller2, its arm decisions flagged):
 		never trained on; its arm pairs (scorer.arm_pairs) as the scorer's groups, kept apart (run/campaign/arm_pairs,
 		one file a game) and queued for the critic's read at the next update (the trainer's thread)."""
@@ -2320,6 +2320,8 @@ class CampaignLearner:
 			if not found:
 				return
 			groups = pair_groups(game, key, self.config, self.empire, pairs=[(i, j) for i, j, _ in found])
+			for g in groups:  # (the game's map: with its seed in the name, a game played again after a restart is known; the de-duplication's key)
+				g["map"] = str(map_name)
 			arms = [a for _, _, a in found]
 			folder = self.out / "arm_pairs"
 			folder.mkdir(exist_ok=True)
@@ -2346,14 +2348,22 @@ class CampaignLearner:
 				values, types, nd = arm_values(self.critic, groups, arms, self.device, self.config)
 				s_rows = [g["rows"][0] for g, a in zip(groups, arms) if a == "S"]
 				back = iter(fell_back(self.model, s_rows, allowed_types(self.scorer_type_counts), self.device).tolist())
-				for arm, v, t, night in zip(arms, values, types, nd):
+				seen = getattr(self, "scorer_arm_seen", None)
+				if seen is None:
+					seen = self.scorer_arm_seen = {tuple(r[3]) for rs in self.scorer_arm.values() for r in rs if len(r) > 3}
+				keys = [(str(g.get("map", key)), str(g["rows"][0].color), int(g["rows"][0].day), int(g["rows"][0].today)) for g in groups]
+				for arm, v, t, night, k in zip(arms, values, types, nd, keys):
+					if k in seen:  # (a game played again after a restart: its decision counted once; e5 2026-11-22)
+						self.scorer_arm_duplicates = getattr(self, "scorer_arm_duplicates", 0) + 1
+						continue
+					seen.add(k)
 					if arm == "S" and (next(back) or int(t) not in allowed):  # (the served argmax fell back to the policy's own choice: not the scorer's; e5 2026-11-22)
 						self.scorer_arm_fallback = getattr(self, "scorer_arm_fallback", 0) + 1
 						continue
-					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t), bool(night))])[-self.ARM_KEEP:]
+					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t), bool(night), k)])[-self.ARM_KEEP:]
 		except Exception as error:  # noqa: BLE001
 			print(f"campaign: FAILURE: the arms' read ({type(error).__name__}: {str(error)[:200]})", flush=True)
-		rows = {a: [r if len(r) == 3 else (r[0], r[1], False) for r in self.scorer_arm[a]] for a in ("S", "R", "N")}
+		rows = {a: [tuple(r[:3]) if len(r) >= 3 else (r[0], r[1], False) for r in self.scorer_arm[a]] for a in ("S", "R", "N")}
 		if not any(rows.values()):
 			return None
 		stat = lambda xs: (float(np.mean(xs)), float(np.std(xs) / np.sqrt(len(xs))) if len(xs) > 1 else float("nan"), len(xs)) if xs else (float("nan"), float("nan"), 0)  # noqa: E731
@@ -2389,7 +2399,7 @@ class CampaignLearner:
 		games = getattr(self, "scorer_arm_games_seen", {})
 		return ("campaign scorer arms (the critic's mix change s -> s', rolling) " + " | ".join(lines)
 			+ f"\ncampaign scorer arms' types (count, mean): " + " || ".join(mix)
-			+ f"\ncampaign scorer arms' bookkeeping: the argmax's types {','.join(getattr(self, 'scorer_allowed', []))}; S arms left out as the policy's own {getattr(self, 'scorer_arm_fallback', 0)}; measurement games since the start: clean {games.get('clean', 0)}, crashed {games.get('crashed', 0)} (a crash loses its last turn's records)")
+			+ f"\ncampaign scorer arms' bookkeeping: the argmax's types {','.join(getattr(self, 'scorer_allowed', []))}; S arms left out as the policy's own {getattr(self, 'scorer_arm_fallback', 0)}; duplicates left out (a game played again) {getattr(self, 'scorer_arm_duplicates', 0)}; measurement games since the start: clean {games.get('clean', 0)}, crashed {games.get('crashed', 0)} (a crash loses its last turn's records)")
 
 	def _scorer_csv(self, metrics, seconds):
 		"""One row of run/campaign/scorer_progress.csv an update: the readings (held-out, fresh), per output, the targets'."""

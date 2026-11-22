@@ -500,6 +500,7 @@ class Games(IterableDataset):
 		self.kind, self.config, self.run_dir = kind, config, Path(run_dir)
 		self.battle_sockets, self.campaign_sockets = [str(s) for s in battle_sockets], [str(s) for s in campaign_sockets or ()]
 		self.shared, self.token, self.listener = shared, token, listener
+		self.start_nonce = time.time_ns() % 1_000_000_007  # (this start's, set in the parent: every worker of one start the same, each start its own)
 		self.link = self.run_dir / "models" / "current.onnx"  # (named in the env, never read: the servers play)
 
 	# -- where a game plays --
@@ -610,7 +611,10 @@ class Games(IterableDataset):
 		index = info.id if info else 0
 		# (and the battle model's version at the worker's start: seeded by its index alone, each worker played the same
 		# battles and games again after every restart, w2_g2_11 among them five times in a day, 2026-11-05)
-		rng = random.Random(1_000_003 * (self.config.seed + 1) + 7919 * index + (104_729 * self.config.campaign.seed if self.kind == "campaign" else 32_452_843 * (self.config.campaign.seed + 1) if self.kind == "nk2" else 0) + 15_485_863 * self.shared.version.value)
+		# (the move scorer's measurement games, stage scorer: the battle model frozen, its version never moves, so every
+		# restart replayed the same games and arms, 2026-11-22; a nonce of this start's in their seed)
+		nonce = int(getattr(self, "start_nonce", 0)) if self.kind == "campaign" and getattr(self.config.campaign, "stage", "joint") == "scorer" else 0
+		rng = random.Random(1_000_003 * (self.config.seed + 1) + 7919 * index + (104_729 * self.config.campaign.seed if self.kind == "campaign" else 32_452_843 * (self.config.campaign.seed + 1) if self.kind == "nk2" else 0) + 15_485_863 * self.shared.version.value + 2_654_435_761 * nonce)
 		runner = Runner(self.config, self.run_dir, self.battle_sockets[index % len(self.battle_sockets)], self.campaign_sockets[index % len(self.campaign_sockets)] if self.campaign_sockets else None, self.link, f"w{index}", self.shared.version, self.shared.credit)
 		stop = self.shared.stop
 		n = 0
