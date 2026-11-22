@@ -423,7 +423,7 @@ def pair_decisions(pool):
 	return [pool["decisions"][i] for i in train[0::2]]
 
 
-def train_scorer(model, scorer, tap, optimizer, pool, heldout, scales, critic, config, device, decode=None):
+def train_scorer(model, scorer, tap, optimizer, pool, heldout, scales, critic, config, device, decode=None, ema=None):
 	"""One update: the pool's pairs' targets from the frozen critic, the fresh reading before the steps, the scales
 	(until frozen) and the training mean, the steps (MSE over the 15 scaled outputs on the played option, a minibatch of
 	config.critic_batch pairs, config.scorer_passes passes), the held-out reading after. heldout: {"decisions",
@@ -469,6 +469,8 @@ def train_scorer(model, scorer, tap, optimizer, pool, heldout, scales, critic, c
 				loss.backward()
 				total += float(loss.detach())
 			optimizer.step()
+			if ema is not None:
+				ema.update()
 			losses.append(total)
 			steps += 1
 	steps_s = time.time()
@@ -698,3 +700,52 @@ def fell_back(model, decisions, allowed, device):
 		out = model(s_rows_inputs(decisions, device))
 	legal = torch.isfinite(out["type_logp"]) & torch.as_tensor(allowed, device=out["type_logp"].device).unsqueeze(0)
 	return (~legal.any(dim=1)).cpu().numpy()
+
+
+EMA_DECAY = 1.0 - 1.0 / 240.0  # (e5 for the user, 2026-11-22 15:53: about 10 updates of 24 steps)
+
+
+class Ema:
+	"""An exponential average of named tensors (the scorer's and the policy's trained set), updated after each step;
+	applied() puts the averages in place for a read and back after. Its state: {name: tensor} (the checkpoint's)."""
+
+	def __init__(self, named, decay=EMA_DECAY, state=None):
+		self.named = dict(named)
+		self.decay = float(decay)
+		self.shadow = {n: (state[n].to(p.device, p.dtype) if state is not None and n in state and state[n].shape == p.shape else p.detach().clone()) for n, p in self.named.items()}
+
+	@torch.no_grad()
+	def update(self):
+		for n, p in self.named.items():
+			self.shadow[n].mul_(self.decay).add_(p.detach(), alpha=1.0 - self.decay)
+
+	class _Applied:
+		def __init__(self, ema):
+			self.ema = ema
+
+		def __enter__(self):
+			self.kept = {n: p.detach().clone() for n, p in self.ema.named.items()}
+			with torch.no_grad():
+				for n, p in self.ema.named.items():
+					p.copy_(self.ema.shadow[n])
+			return self.ema
+
+		def __exit__(self, *exc):
+			with torch.no_grad():
+				for n, p in self.ema.named.items():
+					p.copy_(self.kept[n])
+			return False
+
+	def applied(self):
+		return Ema._Applied(self)
+
+	def state(self):
+		return {n: t.detach().cpu() for n, t in self.shadow.items()}
+
+
+def ema_for(model, scorer, trained, state=None):
+	"""The Ema over the scorer's tensors ("scorer.<name>") and the policy's trained set ("model.<name>")."""
+	params = dict(model.named_parameters())
+	named = {f"scorer.{n}": p for n, p in scorer.named_parameters()}
+	named.update({f"model.{n}": params[n] for n in trained if n in params})
+	return Ema(named, state=state)

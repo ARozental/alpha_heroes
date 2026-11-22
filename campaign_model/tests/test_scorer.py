@@ -262,3 +262,19 @@ def test_arm_pairs_take_each_flagged_turn_decision_and_its_next():
 	mk = lambda day, today, flags=0, kind=0, color="RED": Decision(color, day, kind, today, 1, 1, 0, -1, 0.0, (0.5,) * 3, flags, b"")  # noqa: E731
 	ds = [mk(1, 0), mk(1, 1, ARM_S), mk(1, 2, kind=2), mk(1, 2), mk(1, 0, ARM_R, color="BLUE"), mk(2, 0, color="BLUE"), mk(3, 5, ARM_N), mk(6, 0)]
 	assert arm_pairs(Game(decisions=ds)) == [(1, 3, "S"), (4, 5, "R")]  # (a question skipped; the null arm's next three days on: none)
+
+
+def test_the_averaged_weights_follow_at_their_decay_and_are_put_back_after_a_read():
+	from campaign_model.scorer import Ema
+
+	w = torch.nn.Parameter(torch.zeros(3))
+	e = Ema({"w": w}, decay=0.9)
+	with torch.no_grad():
+		w.fill_(1.0)
+	e.update()
+	assert torch.allclose(e.shadow["w"], torch.full((3,), 0.1))  # (0.9 x 0 + 0.1 x 1)
+	with e.applied():
+		assert torch.allclose(w, torch.full((3,), 0.1))  # (the average in place for a read)
+	assert torch.allclose(w, torch.ones(3))  # (the live weights back)
+	r = Ema({"w": w}, decay=0.9, state=e.state())
+	assert torch.allclose(r.shadow["w"], e.shadow["w"])  # (restored from the checkpoint's)

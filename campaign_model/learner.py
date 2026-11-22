@@ -2140,6 +2140,8 @@ class CampaignLearner:
 		self.scorer_tap = StateTap(self.model)
 		self.scorer_heldout = None
 		self.scorer_trained = None
+		self.scorer_ema = None  # (the averaged weights, scorer.Ema: made at the first update, once the trained set is known)
+		self.scorer_ema_state = saved.get("scorer_ema")
 		self.scorer_type_counts = Counter({int(k): int(v) for k, v in (saved.get("scorer_type_counts") or {}).items()})  # (the NK2 pairs trained on, a type: the served argmax's allowed types)
 		if not self.scorer_type_counts and self.scorer_updates > 0:  # (a checkpoint from before the count: estimated once from the pairs at hand, the type mix of NK2's pairs a stationary one)
 			from .scorer import estimated_type_counts
@@ -2195,12 +2197,20 @@ class CampaignLearner:
 			if bad:
 				raise SystemExit(f"campaign scorer: the loss reaches the frozen set: {bad[:10]}")
 			self.scorer_trained = names
+		if self.scorer_ema is None:
+			from .scorer import ema_for
+
+			self.scorer_ema = ema_for(self.model, self.scorer, self.scorer_trained, state=self.scorer_ema_state)
+			print(f"campaign scorer: the averaged weights over {len(self.scorer_ema.named)} tensors, decay {self.scorer_ema.decay:.5f}{' (restored)' if self.scorer_ema_state else ' (from the live weights)'}", flush=True)
 			tops = sorted({n.split(".")[0] for n in names})
 			print(f"campaign scorer: the trained set: {len(names)} tensors ({sum(dict(self.model.named_parameters())[n].numel() for n in names)} parameters) in {', '.join(tops)}; none of the frozen set's", flush=True)
 		self.model.train(False)
 		from .scorer import read_heldout
 
-		metrics = train_scorer(self.model, self.scorer, self.scorer_tap, self.scorer_optimizer, pool, self.scorer_heldout, self.scorer_scales, self.critic, self.config, self.device)
+		metrics = train_scorer(self.model, self.scorer, self.scorer_tap, self.scorer_optimizer, pool, self.scorer_heldout, self.scorer_scales, self.critic, self.config, self.device, ema=self.scorer_ema)
+		with self.scorer_ema.applied():  # (the averaged weights' readings: the held-out and the old ruler; e5 for the user, 2026-11-22 15:53)
+			avg = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout, self.scorer_scales, self.device, self.config, boot=int(getattr(self.config, "scorer_boot", 100) or 0))
+			avg_old = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout2, self.scorer_scales, self.device, self.config) if getattr(self, "scorer_heldout2", None) else {}
 		if critic_hash(self.critic) != self.scorer_critic_hash:
 			raise SystemExit("campaign scorer: THE CRITIC CHANGED (its hash): stopped")
 		if heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names) != self.scorer_frozen_hash:
@@ -2216,6 +2226,14 @@ class CampaignLearner:
 				self._save(self.out / f"checkpoint_{self.version:05d}.pt")
 		seconds = time.time() - started
 		fresh, held = metrics["scorer_fresh"], metrics["scorer_heldout"]
+		g = lambda r, k: r.get(k, float("nan"))  # noqa: E731
+		print(f"campaign scorer averaged weights: held-out unexplained {g(avg, 'unexplained'):.4f} (se {g(avg, 'unexplained_se'):.4f}) same-day {g(avg, 'sameday_unexplained'):.4f} next-day {g(avg, 'nextday_unexplained'):.4f}"
+			+ (f"; the old ruler {g(avg_old, 'unexplained'):.4f} same-day {g(avg_old, 'sameday_unexplained'):.4f}" if avg_old else "")
+			+ f"  | live: held-out {g(held, 'unexplained'):.4f} same-day {g(held, 'sameday_unexplained'):.4f} next-day {g(held, 'nextday_unexplained'):.4f}", flush=True)
+		print("campaign scorer averaged mse ratios held-out same-day: " + " ".join(f"{n} {g(avg, 'sameday_' + n):.3f}" for n in NAMES), flush=True)
+		for n in ("unexplained", "sameday_unexplained", "nextday_unexplained"):
+			if g(avg, n) == g(avg, n):
+				self.writer.add_scalar(f"scorer/avg_{n}_heldout", float(avg[n]), self.version)
 		if getattr(self, "scorer_heldout2", None):
 			old_r = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout2, self.scorer_scales, self.device, self.config)
 			print(f"campaign scorer held-out (the old ruler, {len(self.scorer_heldout2['decisions'])} pairs): unexplained {old_r.get('unexplained', float('nan')):.4f} same-day {old_r.get('sameday_unexplained', float('nan')):.4f} next-day {old_r.get('nextday_unexplained', float('nan')):.4f}", flush=True)
@@ -2272,7 +2290,13 @@ class CampaignLearner:
 
 		try:
 			allowed = allowed_types(self.scorer_type_counts)
-			self.server.set_model("scorer", self.version, served_state(self.model, self.scorer, self.scorer_scales, allowed))
+			ema = getattr(self, "scorer_ema", None)
+			if ema is not None:  # (served from the averaged weights)
+				with ema.applied():
+					state = served_state(self.model, self.scorer, self.scorer_scales, allowed)
+			else:
+				state = served_state(self.model, self.scorer, self.scorer_scales, allowed)
+			self.server.set_model("scorer", self.version, state)
 			self.scorer_allowed = [c.ActionType(t).name for t in np.flatnonzero(allowed)]
 		except Exception as error:  # noqa: BLE001
 			print(f"campaign: FAILURE: the scorer not served ({type(error).__name__}: {str(error)[:200]})", flush=True)
@@ -2618,7 +2642,7 @@ class CampaignLearner:
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
 		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "policy_updates": int(getattr(self, "policy_updates", 0)), "optimizers_reset": str(getattr(self, "optimizers_reset", "")), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "belly_pool": getattr(self, "belly_pool", None), "belly_ev": getattr(self, "belly_ev", None), "belly_trust_ema": getattr(self, "belly_trust_ema", None), "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {})),
 			"belly_rule": self.belly_rule.state() if getattr(self, "belly_rule", None) is not None else None} if getattr(self, "critic", None) is not None else {}),
-			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates), "scorer_type_counts": dict(getattr(self, "scorer_type_counts", {})), "scorer_targets_version": __import__("campaign_model.scorer", fromlist=["TARGETS_VERSION"]).TARGETS_VERSION} if getattr(self, "scorer", None) is not None else {})}, path)
+			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates), "scorer_type_counts": dict(getattr(self, "scorer_type_counts", {})), "scorer_ema": self.scorer_ema.state() if getattr(self, "scorer_ema", None) is not None else getattr(self, "scorer_ema_state", None), "scorer_targets_version": __import__("campaign_model.scorer", fromlist=["TARGETS_VERSION"]).TARGETS_VERSION} if getattr(self, "scorer", None) is not None else {})}, path)
 
 	# ---- the loss shares (config.loss_shares) ----
 
