@@ -134,20 +134,27 @@ def test_an_update_leaves_the_critic_and_the_frozen_set_alone_and_the_heldout_fa
 	tap.close()
 
 
-def test_the_scales_are_saved_and_restored():
+def test_the_scales_are_saved_and_restored_and_weigh_each_pair_kind_by_its_own_variance():
 	from campaign_model.scorer import OUTPUTS, Scales
 
-	s = Scales()
 	rng = np.random.default_rng(0)
-	t = rng.normal(0, 2.0, (100, OUTPUTS))
-	s.observe(t, np.ones_like(t, dtype=bool))
-	s.note_mean(s.scaled(t, np.ones_like(t, dtype=bool)), np.ones_like(t, dtype=bool))
+	kind = np.array([0] * 200 + [1] * 200)
+	t = np.concatenate([rng.normal(0, 0.5, (200, OUTPUTS)), rng.normal(0, 4.0, (200, OUTPUTS))])  # (the night's pairs 8x wider)
+	ok = np.ones_like(t, dtype=bool)
+	s = Scales()
+	s.observe(t, ok, kind)
+	y, w = s.scaled(t, ok, kind)
+	s.note_mean(y, ok, kind)
+	# each kind pulls equally a row: the weighted variance of the scaled targets is the same in both kinds
+	v0, v1 = (w[kind == 0] * y[kind == 0] ** 2).mean(), (w[kind == 1] * y[kind == 1] ** 2).mean()
+	assert v0 == pytest.approx(v1, rel=0.05) and v0 == pytest.approx(1.0, rel=0.1)
 	r = Scales(copy.deepcopy(s.state()))
-	assert np.allclose(r.scale(), s.scale()) and np.allclose(r.mean(), s.mean()) and r.frozen == s.frozen
+	assert np.allclose(r.scale(), s.scale()) and np.allclose(r.kind_scale(), s.kind_scale()) and np.allclose(r.mean(), s.mean())
 	s.n[:] = 10**9
-	s.observe(t, np.ones_like(t, dtype=bool))
-	assert s.frozen is not None and Scales(s.state()).frozen == s.frozen  # (frozen once enough pairs: saved so)
-	assert np.allclose(Scales(s.state()).scale(), np.asarray(s.frozen))
+	s.observe(t, ok, kind)
+	assert s.frozen is not None and s.frozen_kind is not None
+	r = Scales(s.state())
+	assert np.allclose(r.scale(), np.asarray(s.frozen)) and np.allclose(r.kind_scale(), np.asarray(s.frozen_kind))
 
 
 def test_game_pairs_keep_the_recorded_true_next_same_day_or_the_next_days_first():

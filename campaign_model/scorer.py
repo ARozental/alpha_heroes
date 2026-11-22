@@ -39,7 +39,7 @@ OUTPUTS = 2 * DAYS + 1  # (share 0..6, growth 0..6, end)
 NAMES = tuple(f"share{k}" for k in range(DAYS)) + tuple(f"growth{k}" for k in range(DAYS)) + ("end",)
 SCALE_ROWS = 200_000  # (the targets' scales: their sd over the first pairs, then frozen)
 CLIP = 5.0
-TARGETS_VERSION = 1  # (0: same-day pairs, the share in the heads' logits; 1: next-day pairs, the share in real units. The scales are measured afresh across)
+TARGETS_VERSION = 2  # (0: same-day pairs, the share in the heads' logits; 1: next-day pairs, the share in real units; 2: the scales by pair kind, inverse-variance weights. Measured afresh across)
 
 
 def same_day_next(decisions):
@@ -247,45 +247,75 @@ class StateTap:
 
 
 class Scales:
-	"""The targets' fixed scales: running sums until SCALE_ROWS pairs, their sd then frozen (saved in the checkpoint)."""
+	"""The targets' fixed scales (e5 for the user, 2026-11-22 14:14: inverse-variance weighting by pair kind): running
+	sums until SCALE_ROWS pairs, then frozen (saved in the checkpoint), of every output's sd pooled (the predictions'
+	common unit) and apart for each pair kind (0 same day, 1 next day: a whole night in it). A row's target is clipped at
+	+-CLIP of its kind's sd, put in the common unit, and its squared error weighted by (pooled sd / its kind's sd)^2,
+	so each kind pulls equally a row; the training means (the readings' no-skill) per kind, in the common unit."""
 
 	def __init__(self, state=None):
 		state = state or {}
-		self.n = np.asarray(state.get("n", np.zeros(OUTPUTS)), dtype=np.float64)
-		self.s = np.asarray(state.get("s", np.zeros(OUTPUTS)), dtype=np.float64)
-		self.ss = np.asarray(state.get("ss", np.zeros(OUTPUTS)), dtype=np.float64)
+		z = lambda key, shape: np.asarray(state.get(key, np.zeros(shape)), dtype=np.float64)  # noqa: E731
+		self.n, self.s, self.ss = z("n", OUTPUTS), z("s", OUTPUTS), z("ss", OUTPUTS)
+		self.kn, self.ks, self.kss = z("kn", (2, OUTPUTS)), z("ks", (2, OUTPUTS)), z("kss", (2, OUTPUTS))
 		self.frozen = state.get("frozen")
-		self.mean_n = np.asarray(state.get("mean_n", np.zeros(OUTPUTS)), dtype=np.float64)  # (the training mean of the scaled targets: the readings' no-skill)
-		self.mean_s = np.asarray(state.get("mean_s", np.zeros(OUTPUTS)), dtype=np.float64)
+		self.frozen_kind = state.get("frozen_kind")
+		self.mean_n, self.mean_s = z("mean_n", (2, OUTPUTS)), z("mean_s", (2, OUTPUTS))
 
-	def observe(self, target, valid):
-		if self.frozen is None:
-			x = np.where(valid, target, 0.0)
-			self.n += valid.sum(0)
-			self.s += x.sum(0)
-			self.ss += (x**2).sum(0)
-			if self.n.min() >= SCALE_ROWS:
-				self.frozen = self.sd().tolist()
+	def observe(self, target, valid, kind):
+		if self.frozen is not None:
+			return
+		x = np.where(valid, target, 0.0)
+		self.n += valid.sum(0)
+		self.s += x.sum(0)
+		self.ss += (x**2).sum(0)
+		for k in (0, 1):
+			sel = kind == k
+			self.kn[k] += valid[sel].sum(0)
+			self.ks[k] += x[sel].sum(0)
+			self.kss[k] += (x[sel] ** 2).sum(0)
+		if self.n.min() >= SCALE_ROWS:
+			self.frozen, self.frozen_kind = self.sd().tolist(), self.kind_sd().tolist()
+
+	@staticmethod
+	def _sd(n, s, ss):
+		mean = s / np.maximum(n, 1)
+		return np.sqrt(np.maximum(ss / np.maximum(n, 1) - mean**2, 1e-12))
 
 	def sd(self):
-		mean = self.s / np.maximum(self.n, 1)
-		return np.sqrt(np.maximum(self.ss / np.maximum(self.n, 1) - mean**2, 1e-12))
+		return self._sd(self.n, self.s, self.ss)
+
+	def kind_sd(self):
+		"""[2, OUTPUTS]; a kind with no row yet takes the pooled sd."""
+		out = self._sd(self.kn, self.ks, self.kss)
+		return np.where(self.kn > 1, out, self.sd()[None, :])
 
 	def scale(self):
 		return np.asarray(self.frozen, dtype=np.float64) if self.frozen is not None else self.sd()
 
-	def scaled(self, target, valid):
-		return np.where(valid, np.clip(target / self.scale(), -CLIP, CLIP), 0.0)
+	def kind_scale(self):
+		return np.asarray(self.frozen_kind, dtype=np.float64) if self.frozen_kind is not None else self.kind_sd()
 
-	def note_mean(self, scaled, valid):
-		self.mean_n += valid.sum(0)
-		self.mean_s += np.where(valid, scaled, 0.0).sum(0)
+	def scaled(self, target, valid, kind):
+		"""(the targets in the common unit [N, OUTPUTS], each element's weight [N, OUTPUTS]: 0 where invalid)."""
+		c, ks = self.scale(), self.kind_scale()[np.asarray(kind, dtype=np.int64)]
+		t = np.where(valid, np.clip(target / ks, -CLIP, CLIP) * ks / c, 0.0)
+		w = np.where(valid, (c / ks) ** 2, 0.0)
+		return t, w
+
+	def note_mean(self, scaled, valid, kind):
+		for k in (0, 1):
+			sel = kind == k
+			self.mean_n[k] += valid[sel].sum(0)
+			self.mean_s[k] += np.where(valid[sel], scaled[sel], 0.0).sum(0)
 
 	def mean(self):
+		"""[2, OUTPUTS]: each kind's training mean in the common unit."""
 		return self.mean_s / np.maximum(self.mean_n, 1)
 
 	def state(self):
-		return {"n": self.n.tolist(), "s": self.s.tolist(), "ss": self.ss.tolist(), "frozen": self.frozen, "mean_n": self.mean_n.tolist(), "mean_s": self.mean_s.tolist()}
+		return {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in (("n", self.n), ("s", self.s), ("ss", self.ss), ("kn", self.kn), ("ks", self.ks), ("kss", self.kss),
+			("frozen", self.frozen), ("frozen_kind", self.frozen_kind), ("mean_n", self.mean_n), ("mean_s", self.mean_s))}
 
 
 def s_rows_inputs(decisions, device):
@@ -313,32 +343,77 @@ def predict(model, scorer, tap, decisions, device, chunk, grad=False, decode=Non
 	return torch.cat(outs) if outs else torch.zeros(0, OUTPUTS, device=device)
 
 
-def ratios(pred, scaled, valid, mean, types=None):
-	"""Per output: mse(pred) / mse(the training mean) on the valid rows (1 no skill, 0 perfect) and the same for the mean
-	absolute error (mae_<name>); their means over all ("unexplained", "mae"), the share's, the growth's; with types (the
-	played action types [N]): the headline on MOVE, TRAVEL and the other types apart (unexplained_move, _travel, _other)."""
+KINDS = ("sameday", "nextday")
+
+
+def _kind_ratios(pred, y, valid, mean):
+	"""One pair kind's rows: per output mse(pred) over mse(the training mean) and over mse(0), mae(pred) over mae(the
+	mean); nan with fewer than 2 rows."""
 	out = {}
 	for k, name in enumerate(NAMES):
 		ok = valid[:, k]
 		if ok.sum() < 2:
-			out[name] = out["mae_" + name] = float("nan")
+			out[name] = out["zero_" + name] = out["mae_" + name] = float("nan")
 			continue
-		y = scaled[ok, k]
-		base = float(((y - mean[k]) ** 2).mean())
-		base_a = float(np.abs(y - mean[k]).mean())
-		out[name] = float(((pred[ok, k] - y) ** 2).mean()) / base if base > 1e-12 else float("nan")
-		out["mae_" + name] = float(np.abs(pred[ok, k] - y).mean()) / base_a if base_a > 1e-12 else float("nan")
-	mse = [out[n] for n in NAMES if out[n] == out[n]]
-	mae = [out["mae_" + n] for n in NAMES if out["mae_" + n] == out["mae_" + n]]
-	out["unexplained"] = float(np.mean(mse)) if mse else float("nan")
-	out["mae"] = float(np.mean(mae)) if mae else float("nan")
+		t, p = y[ok, k], pred[ok, k]
+		err = float(((p - t) ** 2).mean())
+		base, zero, base_a = float(((t - mean[k]) ** 2).mean()), float((t**2).mean()), float(np.abs(t - mean[k]).mean())
+		out[name] = err / base if base > 1e-12 else float("nan")
+		out["zero_" + name] = err / zero if zero > 1e-12 else float("nan")
+		out["mae_" + name] = float(np.abs(p - t).mean()) / base_a if base_a > 1e-12 else float("nan")
 	with np.errstate(all="ignore"):
+		for tag, pre in (("unexplained", ""), ("zero", "zero_"), ("mae", "mae_")):
+			out[tag] = float(np.nanmean([out[pre + n] for n in NAMES]))
 		out["share"] = float(np.nanmean([out[n] for n in NAMES[:DAYS]]))
 		out["growth"] = float(np.nanmean([out[n] for n in NAMES[DAYS : 2 * DAYS]]))
+	return out
+
+
+def ratios(pred, scaled, valid, mean, kind, types=None, games=None, boot=0):
+	"""The readings (1 no skill, 0 perfect), each pair kind apart (e5 2026-11-22: a pooled ratio is mostly the night's
+	noise): <kind>_<output>, <kind>_unexplained (against the kind's training mean), <kind>_zero (against predicting 0),
+	<kind>_mae; the headline "unexplained" and each output's plain name the two kinds' mean; "share", "growth", "end",
+	"mae" alike; with types the headline on MOVE / TRAVEL / the others apart; with games and boot, the headline's SE
+	over a bootstrap of the games (unexplained_se)."""
+	kind = np.asarray(kind, dtype=np.int64)
+	out = {}
+	per = []
+	for k, label in enumerate(KINDS):
+		sel = kind == k
+		r = _kind_ratios(pred[sel], scaled[sel], valid[sel], mean[k]) if sel.sum() >= 2 else {}
+		per.append(r)
+		for key, v in r.items():
+			out[f"{label}_{key}"] = v
+	with np.errstate(all="ignore"):
+		for key in ("unexplained", "zero", "mae", "share", "growth", *NAMES):
+			vals = [r.get(key, float("nan")) for r in per]
+			out[key] = float(np.nanmean(vals)) if any(v == v for v in vals) else float("nan")
 	if types is not None:
 		for label, sel in (("move", types == int(c.ActionType.MOVE)), ("travel", types == int(c.ActionType.TRAVEL)), ("other", (types != int(c.ActionType.MOVE)) & (types != int(c.ActionType.TRAVEL)))):
-			if sel.sum() >= 2:
-				out["unexplained_" + label] = ratios(pred[sel], scaled[sel], valid[sel], mean)["unexplained"]
+			if sel.sum() >= 4:
+				out["unexplained_" + label] = ratios(pred[sel], scaled[sel], valid[sel], mean, kind[sel])["unexplained"]
+	if games is not None and boot > 0 and len(set(games)) > 1:
+		ids = np.unique(games, return_inverse=True)[1]
+		groups = [np.flatnonzero(ids == g) for g in range(ids.max() + 1)]
+		rng = np.random.default_rng(0)
+		draws = []
+		for _ in range(boot):
+			rows = np.concatenate([groups[g] for g in rng.integers(0, len(groups), len(groups))])
+			draws.append(ratios(pred[rows], scaled[rows], valid[rows], mean, kind[rows])["unexplained"])
+		out["unexplained_se"] = float(np.nanstd(draws))
+	return out
+
+
+def target_stats(target, valid, kind):
+	"""Per pair kind and output: the raw targets' mean, its SE and sd ({kind: {output: (mean, se, sd)}})."""
+	out = {}
+	for k, label in enumerate(KINDS):
+		sel = np.asarray(kind) == k
+		row = {}
+		for j, name in enumerate(NAMES):
+			x = target[sel, j][valid[sel, j]]
+			row[name] = (float(x.mean()), float(x.std() / np.sqrt(len(x))), float(x.std())) if len(x) > 1 else (float("nan"),) * 3
+		out[label] = row
 	return out
 
 
@@ -357,24 +432,26 @@ def train_scorer(model, scorer, tap, optimizer, pool, heldout, scales, critic, c
 
 	started = time.time()
 	target, valid, next_day = critic_targets(critic, pool, device, config)
-	scales.observe(target, valid)
-	scaled = scales.scaled(target, valid)
+	kind = next_day.astype(np.int64)
+	scales.observe(target, valid, kind)
+	scaled, weight = scales.scaled(target, valid, kind)
 	decisions = pair_decisions(pool)
 	chunk = int(getattr(config, "critic_take_chunk", 256) or 256)
 	dlp = getattr(critic_targets, "last_dlogphi", np.zeros(0))
 	sd_now = scales.scale()
-	quiet = (np.abs(np.where(valid, target, 0.0)) < 0.1 * sd_now).all(axis=1) if len(target) else np.zeros(0, bool)  # (every target within 0.1 sd of 0: a move after which nothing happened)
+	quiet = (np.abs(np.where(valid, target, 0.0)) < 0.1 * scales.kind_scale()[kind]).all(axis=1) if len(target) else np.zeros(0, bool)  # (every target within 0.1 of its kind's sd of 0: a move after which nothing happened)
 	metrics = {"scorer_pairs": len(decisions), "scorer_next_day_share": float(np.mean(next_day)) if len(next_day) else float("nan"),
 		"scorer_dlogphi_sd": float(np.std(dlp)) if len(dlp) else float("nan"), "scorer_quiet_share": float(quiet.mean()) if len(quiet) else float("nan"), "scorer_target_sd": dict(zip(NAMES, np.where(valid, target, np.nan).std(0, where=valid).tolist())) if len(decisions) else {}}
 	targets_s = time.time()
 	model.eval()
 	pred = predict(model, scorer, tap, decisions, device, chunk, decode=decode).double().cpu().numpy()
 	types = np.array([d.action_type for d in decisions])
-	fresh = ratios(pred, scaled, valid, scales.mean(), types)
-	scales.note_mean(scaled, valid)
+	fresh = ratios(pred, scaled, valid, scales.mean(), kind, types)
+	scales.note_mean(scaled, valid, kind)
+	metrics["scorer_target_stats"] = target_stats(target, valid, kind)
 	fresh_s = time.time()
 	y = torch.as_tensor(scaled, device=device, dtype=torch.float32)
-	w = torch.as_tensor(valid, device=device, dtype=torch.float32)
+	w = torch.as_tensor(weight, device=device, dtype=torch.float32)  # (0 where invalid; else (pooled sd / the kind's sd)^2)
 	batch = int(getattr(config, "critic_batch", 256) or 256)
 	micro = int(getattr(config, "scorer_micro", 64) or 64)
 	losses, steps = [], 0
@@ -398,7 +475,8 @@ def train_scorer(model, scorer, tap, optimizer, pool, heldout, scales, critic, c
 	held = {}
 	if heldout is not None and len(heldout["decisions"]):
 		hp = predict(model, scorer, tap, heldout["decisions"], device, chunk, decode=decode).double().cpu().numpy()
-		held = ratios(hp, scales.scaled(heldout["target"], heldout["valid"]), heldout["valid"], scales.mean(), np.array([d.action_type for d in heldout["decisions"]]))
+		hkind = heldout["next_day"].astype(np.int64)
+		held = ratios(hp, scales.scaled(heldout["target"], heldout["valid"], hkind)[0], heldout["valid"], scales.mean(), hkind, np.array([d.action_type for d in heldout["decisions"]]), games=heldout.get("games"), boot=int(getattr(config, "scorer_boot", 100) or 0))
 	metrics.update(scorer_loss=float(np.mean(losses)) if losses else float("nan"), scorer_steps=steps, scorer_fresh=fresh, scorer_heldout=held,
 		scorer_scales_frozen=scales.frozen is not None, scorer_scale=dict(zip(NAMES, scales.scale().tolist())),
 		scorer_seconds={"targets": targets_s - started, "fresh": fresh_s - targets_s, "steps": steps_s - fresh_s, "heldout": time.time() - steps_s})
@@ -415,7 +493,8 @@ def heldout_set(critic, groups, scales, config, device, decode=None):
 	if decode is not None:
 		pool["decode"] = decode
 	target, valid, next_day = critic_targets(critic, pool, device, config)
-	return {"decisions": pair_decisions(pool), "target": target, "valid": valid, "next_day": next_day}
+	train = np.asarray(pool["train"])
+	return {"decisions": pair_decisions(pool), "target": target, "valid": valid, "next_day": next_day, "games": np.asarray(pool["games"], dtype=object)[train[0::2]].astype(str)}
 
 
 def trained_set(model, scorer, tap, decisions, device, decode=None):

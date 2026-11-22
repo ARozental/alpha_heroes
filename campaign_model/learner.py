@@ -2185,19 +2185,23 @@ class CampaignLearner:
 		fresh, held = metrics["scorer_fresh"], metrics["scorer_heldout"]
 		fmt = lambda r: " ".join(f"{n} {r.get(n, float('nan')):.3f}" for n in NAMES)  # noqa: E731
 		print(f"campaign scorer update {self.version} ({self.scorer_updates}): {metrics['scorer_pairs']} pairs, {metrics['scorer_steps']} steps, loss {metrics['scorer_loss']:.4f}; "
-			f"held-out unexplained {held.get('unexplained', float('nan')):.4f} (share {held.get('share', float('nan')):.3f} growth {held.get('growth', float('nan')):.3f} end {held.get('end', float('nan')):.3f}); "
+			f"held-out unexplained {held.get('unexplained', float('nan')):.4f} (share {held.get('share', float('nan')):.3f} growth {held.get('growth', float('nan')):.3f} end {held.get('end', float('nan')):.3f}; se {held.get('unexplained_se', float('nan')):.4f}); "
+			f"held-out same-day {held.get('sameday_unexplained', float('nan')):.4f} (vs 0 {held.get('sameday_zero', float('nan')):.4f}) next-day {held.get('nextday_unexplained', float('nan')):.4f} (vs 0 {held.get('nextday_zero', float('nan')):.4f}); "
 			f"fresh {fresh.get('unexplained', float('nan')):.4f}; held-out mae {held.get('mae', float('nan')):.4f}; by type held-out move {held.get('unexplained_move', float('nan')):.3f} travel {held.get('unexplained_travel', float('nan')):.3f} other {held.get('unexplained_other', float('nan')):.3f}; "
 			f"next-day pairs {metrics.get('scorer_next_day_share', float('nan')):.3f}; quiet pairs {metrics.get('scorer_quiet_share', float('nan')):.3f}; sd of the one-step log phi change {metrics.get('scorer_dlogphi_sd', float('nan')):.4g}; scales {'frozen' if metrics['scorer_scales_frozen'] else 'measuring'}; {seconds:.0f} s ("
 			+ " ".join(f"{k} {v:.0f}" for k, v in metrics["scorer_seconds"].items()) + ")", flush=True)
-		print(f"campaign scorer mse ratios held-out: {fmt(held)}", flush=True)
-		print(f"campaign scorer mse ratios fresh: {fmt(fresh)}", flush=True)
-		print("campaign scorer targets' sd (raw): " + " ".join(f"{n} {v:.4g}" for n, v in metrics["scorer_target_sd"].items()) + "  | scales: " + " ".join(f"{n} {v:.4g}" for n, v in metrics["scorer_scale"].items()), flush=True)
+		kfmt = lambda r, k: " ".join(f"{n} {r.get(k + '_' + n, float('nan')):.3f}" for n in NAMES)  # noqa: E731
+		print(f"campaign scorer mse ratios held-out same-day: {kfmt(held, 'sameday')}", flush=True)
+		print(f"campaign scorer mse ratios held-out next-day: {kfmt(held, 'nextday')}", flush=True)
+		print(f"campaign scorer mse ratios fresh: same-day {fresh.get('sameday_unexplained', float('nan')):.4f} next-day {fresh.get('nextday_unexplained', float('nan')):.4f}", flush=True)
+		for kind_label, row in (metrics.get("scorer_target_stats") or {}).items():
+			print(f"campaign scorer targets ({kind_label}, raw: mean +- se, sd): " + " ".join(f"{n} {m:+.4f}+-{se:.4f} sd {sd:.4f}" for n, (m, se, sd) in row.items()), flush=True)
 		w = self.writer
 		for tag, r in (("heldout", held), ("fresh", fresh)):
 			for n, v in r.items():
 				if v == v:
 					w.add_scalar(f"scorer/mse_ratio_{n}_{tag}" if n in NAMES else f"scorer/unexplained_{n}_{tag}" if n != "unexplained" else f"scorer/unexplained_{tag}", float(v), self.version)
-		for n in ("mae", "unexplained_move", "unexplained_travel", "unexplained_other"):
+		for n in ("mae", "unexplained_move", "unexplained_travel", "unexplained_other", "unexplained_se", "sameday_unexplained", "nextday_unexplained", "sameday_zero", "nextday_zero"):
 			v = held.get(n, float("nan"))
 			if v == v:
 				w.add_scalar(f"scorer/{n}_heldout", float(v), self.version)
@@ -2223,7 +2227,7 @@ class CampaignLearner:
 		row = {"version": self.version, "scorer_updates": self.scorer_updates, "pairs": metrics["scorer_pairs"], "steps": metrics["scorer_steps"], "loss": metrics["scorer_loss"], "seconds": seconds,
 			"next_day_share": metrics.get("scorer_next_day_share"), "quiet_share": metrics.get("scorer_quiet_share"), "dlogphi_sd": metrics.get("scorer_dlogphi_sd"), "scales_frozen": int(bool(metrics["scorer_scales_frozen"]))}
 		for tag, r in (("heldout", held), ("fresh", fresh)):
-			for n in ("unexplained", "mae", "share", "growth", "unexplained_move", "unexplained_travel", "unexplained_other", *NAMES, *("mae_" + n for n in NAMES)):
+			for n in sorted(r):
 				row[f"{tag}_{n}"] = r.get(n, float("nan"))
 		for n in NAMES:
 			row[f"target_sd_{n}"] = metrics["scorer_target_sd"].get(n, float("nan"))
