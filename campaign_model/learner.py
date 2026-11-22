@@ -2303,10 +2303,14 @@ class CampaignLearner:
 
 		with self.lock:
 			queue, self.scorer_arm_queue = self.scorer_arm_queue, []
+		allowed = {int(c.ActionType[n]) for n in getattr(self, "scorer_allowed", [])}
 		try:
 			for groups, arms, key in queue:
 				values, types, _ = arm_values(self.critic, groups, arms, self.device, self.config)
 				for arm, v, t in zip(arms, values, types):
+					if arm == "S" and int(t) not in allowed:  # (the served argmax fell back to the policy's own choice: not the scorer's; e5 2026-11-22)
+						self.scorer_arm_fallback = getattr(self, "scorer_arm_fallback", 0) + 1
+						continue
 					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t))])[-self.ARM_KEEP:]
 		except Exception as error:  # noqa: BLE001
 			print(f"campaign: FAILURE: the arms' read ({type(error).__name__}: {str(error)[:200]})", flush=True)
@@ -2329,7 +2333,7 @@ class CampaignLearner:
 			w.add_scalar("scorer/random_move_gap", rand[0], self.version)
 		return ("campaign scorer arms (the critic's mix change s -> s', rolling): " + "  ".join(f"{a} {m:+.5f}+-{se:.5f} (n {n})" for a, (m, se, n) in means.items())
 			+ f"; best_move_gap S-N {best[0]:+.5f}+-{best[1]:.5f}, random_move_gap R-N {rand[0]:+.5f}+-{rand[1]:.5f}; MOVE only: " + "  ".join(f"{a} {m:+.5f} (n {n})" for a, (m, _, n) in mv.items())
-			+ f"; the argmax's types {','.join(getattr(self, 'scorer_allowed', []))}")
+			+ f"; the argmax's types {','.join(getattr(self, 'scorer_allowed', []))}; S arms left out as the policy's own (a type not allowed) {getattr(self, 'scorer_arm_fallback', 0)}")
 
 	def _scorer_csv(self, metrics, seconds):
 		"""One row of run/campaign/scorer_progress.csv an update: the readings (held-out, fresh), per output, the targets'."""
