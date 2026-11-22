@@ -2307,8 +2307,12 @@ class CampaignLearner:
 		try:
 			for groups, arms, key in queue:
 				values, types, _ = arm_values(self.critic, groups, arms, self.device, self.config)
+				from .scorer import allowed_types, fell_back
+
+				s_rows = [g["rows"][0] for g, a in zip(groups, arms) if a == "S"]
+				back = iter(fell_back(self.model, s_rows, allowed_types(self.scorer_type_counts), self.device).tolist())
 				for arm, v, t in zip(arms, values, types):
-					if arm == "S" and int(t) not in allowed:  # (the served argmax fell back to the policy's own choice: not the scorer's; e5 2026-11-22)
+					if arm == "S" and (next(back) or int(t) not in allowed):  # (the served argmax fell back to the policy's own choice: not the scorer's; e5 2026-11-22)
 						self.scorer_arm_fallback = getattr(self, "scorer_arm_fallback", 0) + 1
 						continue
 					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t))])[-self.ARM_KEEP:]

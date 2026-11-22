@@ -686,3 +686,15 @@ def estimated_type_counts(stream, trained_pairs):
 
 	groups = list(getattr(stream, "buffer", []) or []) or list(getattr(stream, "heldout", []) or [])
 	return Counter({t: int(round(share * trained_pairs)) for t, share in type_mix(groups).items()})
+
+
+def fell_back(model, decisions, allowed, device):
+	"""[N] bool: the served argmax had no allowed legal type at these states (ScorerServed then plays the policy's own):
+	the policy's type log-probabilities finite nowhere among the allowed types (allowed: [T] bool)."""
+	if not decisions:
+		return np.zeros(0, dtype=bool)
+	model.eval()
+	with torch.no_grad():
+		out = model(s_rows_inputs(decisions, device))
+	legal = torch.isfinite(out["type_logp"]) & torch.as_tensor(allowed, device=out["type_logp"].device).unsqueeze(0)
+	return (~legal.any(dim=1)).cpu().numpy()
