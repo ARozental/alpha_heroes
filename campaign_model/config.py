@@ -478,6 +478,11 @@ class CampaignConfig:
 	# Stage B (campaign.stage "policy"): the critic frozen (no step: its baselines and the link's targets only); at the
 	# stage's start, before its first game, the policy's shared layers set to the critic's and link_map at the identity
 	policy_body_from_critic: bool = False
+	# The heads-only step (the user, 2026-11-22 09:05: "one where we only train the heads but fast 1e-3 while the body is
+	# frozen as the same weights as the critic"; e5's design 09:06/09:12): in stage "policy", the policy's tensors the
+	# critic's trunk uses (heads_only.frozen_names: the critic body's modules but the policy's own heads, and link_map)
+	# take no gradient and are not in the optimizer, so they stay the critic's; every other policy parameter trains
+	policy_heads_only: bool = False
 	# Stage D (the user, 2026-11-19: "kill the optimizer and train both togather"): a mark; at a start whose checkpoint has
 	# another (or none), both networks' Adam moments fresh and the KL control's lr_scale back to 1, the mark saved so a
 	# restart does not reset again. "" never

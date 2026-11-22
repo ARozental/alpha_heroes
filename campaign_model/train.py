@@ -452,13 +452,18 @@ TRUNK_GROUPS = ("trunk", "embeddings", "type")
 def parameter_groups(model):
 	"""{group: [(name, parameter)]} over GRAD_GROUPS, each parameter in one, in the model's order: the prior corrections
 	(model.prior_corrections), the value heads' (VALUE_MODULES), every embedding table's (nn.Embedding), the action
-	types' bias (type_bias), the trunk the rest. A group may be empty (v1 has no value_hidden)."""
+	types' bias (type_bias), the trunk the rest. A group may be empty (v1 has no value_hidden). The heads-only step's
+	frozen set (model.heads_only_frozen: heads_only.freeze) is in none; any other parameter is in one whatever its
+	requires_grad (features.night_gain's off by design: in the corrections' group as always)."""
 	corrections = {id(p) for p in model.prior_corrections()}
 	value = {id(p) for name in VALUE_MODULES if isinstance(getattr(model, name, None), torch.nn.Module) for p in getattr(model, name).parameters()}
 	privileged = {id(p) for p in model.privileged.parameters()} if isinstance(getattr(model, "privileged", None), torch.nn.Module) else set()
 	embeddings = {id(m.weight) for m in model.modules() if isinstance(m, torch.nn.Embedding)}
 	groups = {name: [] for name in GRAD_GROUPS}
+	frozen = getattr(model, "heads_only_frozen", ())  # (config.policy_heads_only's shared layers: never in the optimizer)
 	for name, p in model.named_parameters():
+		if name in frozen:
+			continue
 		group = "corrections" if id(p) in corrections else "privileged" if id(p) in privileged else "value" if id(p) in value else "embeddings" if id(p) in embeddings else "type" if name == "type_bias" else "trunk"
 		groups[group].append((name, p))
 	return groups

@@ -639,6 +639,7 @@ class CampaignLearner:
 			self.device = device
 		self.model = build_model(self.kwargs).to(device).eval()
 		mark_resets_done(self.model)  # (a fresh model: nothing to reset; a resumed or init_from one is rebuilt and loaded below)
+		self._freeze_heads_only(config)
 		self.optimizer = make_optimizer(self.model, config)
 		self.version, self.lr_scale, self.games_used = 1, 1.0, 0  # version: the served model's (1: as the run starts)
 		self.teacher_weight = config.teacher_kl  # (the teacher KL's weight, adapted after each update: config.teacher_kl_target)
@@ -676,6 +677,7 @@ class CampaignLearner:
 			state = torch.load(latest, map_location=device)
 			self.kwargs = state["model_kwargs"]
 			self.model = build_model(self.kwargs).to(device).eval()
+			self._freeze_heads_only(config)
 			self.optimizer = make_optimizer(self.model, config)
 			if migrated := migrate_subtypes(state, self.model):
 				print(f"campaign: subtype tables folded to {c.SUBTYPE_ROWS} rows (train.migrate_subtypes): {', '.join(migrated)}", flush=True)
@@ -718,6 +720,7 @@ class CampaignLearner:
 			state = torch.load(config.init_from, map_location=device)
 			self.kwargs = state.get("model_kwargs") or self.kwargs
 			self.model = build_model(self.kwargs).to(device).eval()
+			self._freeze_heads_only(config)
 			self.optimizer = make_optimizer(self.model, config)
 			migrate_subtypes(state, self.model)
 			self.model.load_state_dict(state["model"])
@@ -823,6 +826,15 @@ class CampaignLearner:
 			# update's old log-probabilities are the copied policy's own)
 			copied = policy_from_critic(self.model, self.critic)
 			print(f"campaign: stage policy: the policy's shared layers set to the critic's, {copied} tensors; link_map at the identity", flush=True)
+		if self.heads_only:
+			from . import heads_only
+
+			if self.policy_updates == 0:  # (the step's start: Adam fresh over the trained set, the KL control at 1, the clips calibrated anew)
+				self.optimizer = make_optimizer(self.model, config)
+				self.lr_scale, self.grad_clips, self.clip_samples = 1.0, None, []
+			f, fp, t, tp = self.heads_only
+			names = heads_only.frozen_names(self.model)
+			print(f"campaign: heads only: frozen {f} tensors ({fp} parameters), hash {heads_only.tensors_hash(self.model.state_dict(), names)}; trained {t} tensors ({tp} parameters); the optimizer's groups: " + ", ".join(f"{g.get('name')} {sum(p.numel() for p in g['params'])}" for g in self.optimizer.param_groups), flush=True)
 		self.labeler = Labeler(self.labels, self.empire, foresight=self.kwargs.get("architecture") == "v2", share_target=config.share_target)
 		if config.credit == "schedule" and config.share_target != "change":
 			raise SystemExit("campaign.credit 'schedule' reads the share heads as changes: it needs campaign.share_target 'change'")
@@ -2280,6 +2292,17 @@ class CampaignLearner:
 
 	# ---- the loss shares (config.loss_shares) ----
 
+	def _freeze_heads_only(self, config):
+		"""config.policy_heads_only in stage "policy": the frozen set's requires_grad off on the model just built, before its
+		optimizer is made (heads_only.freeze); self.heads_only its sizes, or None."""
+		self.heads_only = None
+		if getattr(config, "policy_heads_only", False):
+			if getattr(config, "stage", "joint") != "policy" or not getattr(config, "policy_body_from_critic", False):
+				raise SystemExit("campaign.policy_heads_only needs campaign.stage 'policy' and campaign.policy_body_from_critic")
+			from . import heads_only
+
+			self.heads_only = heads_only.freeze(self.model)
+
 	def loss_shares(self):
 		"""Each term's share of the shared layers' gradient: the teacher's by how good we are (teacher_share), the rest
 		policy : value : foresight 4 : 3 : 1."""
@@ -2400,6 +2423,7 @@ class CampaignLearner:
 				state["log_norm"][term] = math.log(norm) if old is None else LOSS_SCALE_MEMORY * old + (1 - LOSS_SCALE_MEMORY) * math.log(norm)
 		shares, norms = self.loss_shares(), state["log_norm"]
 		frozen = bool(self.config.loss_shares_freeze) and self.version >= self.config.loss_shares_freeze  # (step 3: measured, not moved)
+		frozen = frozen or bool(getattr(self, "heads_only", None))  # (heads only: no shared layer to balance on; the weights held as they start)
 		if terms == CRITIC_LOSS_TERMS:  # (the separate critic: steered by the last LOSS_SHARE_WINDOW updates' mean shares, bounded)
 			step_by_mean_shares(self, metrics, terms, shares, state, frozen)
 		elif "policy" in norms and not frozen:
