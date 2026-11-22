@@ -2345,6 +2345,18 @@ class CampaignLearner:
 		self.scorer_arm_games_seen = getattr(self, "scorer_arm_games_seen", {"clean": 0, "crashed": 0})
 		self.scorer_arm_games_seen["crashed" if crashed else "clean"] += 1
 		try:
+			from .records import ADVICE, ARM_N, ARM_R, ARM_S, NO_EFFECT
+
+			# (e5 2026-11-22: how far these games are from Nullkiller2's own play) the followed advice that changed nothing:
+			# TURN decisions, no arm's, whose choice is the advice (type, entry), with the record's own NO_EFFECT flag
+			followed = [d for d in game.decisions if d.kind == c.DecisionKind.TURN and not d.flags & (ARM_S | ARM_R | ARM_N) and d.flags & ADVICE and d.advice is not None
+				and d.advice[0] == d.action_type and (d.action_type <= 0 or d.advice[1] == d.index)]
+			failed = [d for d in followed if d.flags & NO_EFFECT]
+			ff = self.scorer_follow_failed = getattr(self, "scorer_follow_failed", None) or {"games": 0, "followed": 0, "failed": 0, "failed_army": 0}
+			ff["games"] += 1
+			ff["followed"] += len(followed)
+			ff["failed"] += len(failed)
+			ff["failed_army"] += sum(1 for d in failed if d.action_type == int(c.ActionType.ARMY))
 			found = arm_pairs(game)
 			if not found:
 				return
@@ -2367,6 +2379,7 @@ class CampaignLearner:
 		the same-day rows the headline, all and overnight beside; each arm's mean and SE, the gaps S - N and R - N with
 		their SE and as effect sizes over the pooled per-row sd; each arm's END share and its type mix) and its TB scorer/
 		charts; None with nothing read yet."""
+		from .records import NO_EFFECT
 		from .scorer import allowed_types, arm_values, fell_back
 
 		with self.lock:
@@ -2381,6 +2394,7 @@ class CampaignLearner:
 				if seen is None:
 					seen = self.scorer_arm_seen = {tuple(r[3]) for rs in self.scorer_arm.values() for r in rs if len(r) > 3}
 				keys = [(str(g.get("map", key)), str(g["rows"][0].color), int(g["rows"][0].day), int(g["rows"][0].today)) for g in groups]
+				g_of = dict(zip(keys, groups))
 				for arm, v, t, night, k in zip(arms, values, types, nd, keys):
 					if k in seen:  # (a game played again after a restart: its decision counted once; e5 2026-11-22)
 						self.scorer_arm_duplicates = getattr(self, "scorer_arm_duplicates", 0) + 1
@@ -2389,10 +2403,12 @@ class CampaignLearner:
 					if arm == "S" and (next(back) or int(t) not in allowed):  # (the served argmax fell back to the policy's own choice: not the scorer's; e5 2026-11-22)
 						self.scorer_arm_fallback = getattr(self, "scorer_arm_fallback", 0) + 1
 						continue
-					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t), bool(night), k)])[-self.ARM_KEEP:]
+					noop = bool(g_of[k]["rows"][0].flags & NO_EFFECT)  # (the arm's own action changed nothing: the record's flag)
+					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t), bool(night), k, noop)])[-self.ARM_KEEP:]
 		except Exception as error:  # noqa: BLE001
 			print(f"campaign: FAILURE: the arms' read ({type(error).__name__}: {str(error)[:200]})", flush=True)
-		rows = {a: [tuple(r[:3]) if len(r) >= 3 else (r[0], r[1], False) for r in self.scorer_arm[a]] for a in ("S", "R", "N")}
+		# (value, type, overnight, no-op: the record's NO_EFFECT, None on rows kept from before it was carried)
+		rows = {a: [(r[0], r[1], bool(r[2]) if len(r) >= 3 else False, r[4] if len(r) >= 5 else None) for r in self.scorer_arm[a]] for a in ("S", "R", "N")}
 		if not any(rows.values()):
 			return None
 		stat = lambda xs: (float(np.mean(xs)), float(np.std(xs) / np.sqrt(len(xs))) if len(xs) > 1 else float("nan"), len(xs)) if xs else (float("nan"), float("nan"), 0)  # noqa: E731
@@ -2422,13 +2438,29 @@ class CampaignLearner:
 				continue
 			end = sum(1 for r in rs if r[1] == int(c.ActionType.END)) / len(rs)
 			by = {}
-			for v, t, night in rs:
+			for v, t, night, _noop in rs:
 				by.setdefault(c.ActionType(t).name if t >= 0 else "?", []).append(v)
 			mix.append(f"{a}: END {end:.2f}; " + " ".join(f"{n} {len(v)} {np.mean(v):+.4f}" for n, v in sorted(by.items(), key=lambda kv: -len(kv[1]))))
+		# (e5 2026-11-22) each arm's no-op share (its own action changed nothing) and the same-day gaps with those rows out
+		noop_part = []
+		same = {a: [r for r in rs if not r[2]] for a, rs in rows.items()}
+		known = {a: [r for r in rs if r[3] is not None] for a, rs in same.items()}
+		for a in ("S", "R", "N"):
+			if known[a]:
+				share = sum(1 for r in known[a] if r[3]) / len(known[a])
+				noop_part.append(f"{a} {share:.3f} of {len(known[a])}")
+				w.add_scalar(f"scorer/arm_{a}_noop_share", share, self.version)
+		out = {a: stat([r[0] for r in known[a] if not r[3]]) for a in ("S", "R", "N")}
+		inn = {a: stat([r[0] for r in known[a]]) for a in ("S", "R", "N")}
+		gap = lambda m, x: (m[x][0] - m["N"][0], float(np.hypot(m[x][1], m["N"][1])))  # noqa: E731
+		gaps = "; ".join(f"{x}-N with them {gap(inn, x)[0]:+.5f}+-{gap(inn, x)[1]:.5f}, without {gap(out, x)[0]:+.5f}+-{gap(out, x)[1]:.5f}" for x in ("S", "R") if known[x] and known["N"])
+		ff = getattr(self, "scorer_follow_failed", None) or {}
 		games = getattr(self, "scorer_arm_games_seen", {})
 		return ("campaign scorer arms (the critic's mix change s -> s', rolling) " + " | ".join(lines)
 			+ f"\ncampaign scorer arms' types (count, mean): " + " || ".join(mix)
-			+ f"\ncampaign scorer arms' bookkeeping: the argmax's types {','.join(getattr(self, 'scorer_allowed', []))}; S arms left out as the policy's own {getattr(self, 'scorer_arm_fallback', 0)}; duplicates left out (a game played again) {getattr(self, 'scorer_arm_duplicates', 0)}; measurement games since the start: clean {games.get('clean', 0)}, crashed {games.get('crashed', 0)} (a crash loses its last turn's records)")
+			+ f"\ncampaign scorer arms' bookkeeping: the argmax's types {','.join(getattr(self, 'scorer_allowed', []))}; S arms left out as the policy's own {getattr(self, 'scorer_arm_fallback', 0)}; duplicates left out (a game played again) {getattr(self, 'scorer_arm_duplicates', 0)}; measurement games since the start: clean {games.get('clean', 0)}, crashed {games.get('crashed', 0)} (a crash loses its last turn's records)"
+			+ f"\ncampaign scorer arms' no-ops (same-day rows whose own action changed nothing, the record's flag; rows with it): " + (", ".join(noop_part) or "none yet") + (f"; {gaps}" if gaps else "")
+			+ (f"; the followed advice that changed nothing: {ff['failed'] / max(ff['games'], 1):.1f} a game ({ff['failed'] / max(ff['followed'], 1):.3f} of {ff['followed']} followed, ARMY {ff['failed_army'] / max(ff['games'], 1):.1f} a game) over {ff['games']} games since the start" if ff.get("games") else ""))
 
 	def _scorer_csv(self, metrics, seconds):
 		"""One row of run/campaign/scorer_progress.csv an update: the readings (held-out, fresh), per output, the targets'."""
