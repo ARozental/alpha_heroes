@@ -895,6 +895,12 @@ class CampaignLearner:
 		self.own_server = server is None
 		self.server = server or InferenceServer(battle_play.SOCKET_DIR / f"campaign-{os.getpid()}.sock", device=inference_device(config.inference_device), family="campaign", model_kwargs=self.kwargs, threads=config.inference_threads, processes=config.inference_processes, tcp_port=port + remote.CAMPAIGN_PORT if port else 0)
 		self.server.set_model("current", self.version, self.model)
+		if getattr(config, "stage", "joint") == "scorer":  # (the scorer served once the server is here; phase 2's arm S asks for it from the first game)
+			CampaignLearner._serve_scorer(self)
+			stream = getattr(self, "nk2_stream", None)
+			if stream is not None and stream.heldout is None and stream.buffer:  # (a carried buffer over the cap starts no new game: the held-out from its games)
+				used = stream.heldout_from_buffer()
+				print(f"campaign: stage scorer: the held-out made from {used} of the carried buffer's games ({sum(g['trained'] for g in stream.heldout or [])} rows; out of the buffer, never trained on)", flush=True)
 		if self.device.type != "cpu":
 			use_fused(self.optimizer)
 		self.finished = []  # finished games: (records.Game, play.GameInfo), from supply.Supply
@@ -2145,7 +2151,6 @@ class CampaignLearner:
 		self.scorer_critic_hash = critic_hash(self.critic)
 		self.scorer_frozen_hash = heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names)
 		del saved
-		CampaignLearner._serve_scorer(self)
 		print(f"campaign: stage scorer: frozen {f} tensors ({fp} parameters), hash {self.scorer_frozen_hash}; trainable {t} tensors ({tp} parameters) besides the scorer's {sum(p_.numel() for p_ in self.scorer.parameters())}; "
 			f"the critic's hash {self.scorer_critic_hash}; {'resumed at scorer update ' + str(self.scorer_updates) if self.scorer_updates else 'the step begins'}; scales {'frozen' if self.scorer_scales.frozen is not None else 'measuring'}; lr {float(getattr(config, 'scorer_lr', 1e-3)):g}", flush=True)
 

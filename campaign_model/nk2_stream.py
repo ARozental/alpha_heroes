@@ -213,6 +213,26 @@ class NK2Stream:
 		all) so a restart reads it as it is."""
 		self.heldout, self.pending = self._draw(self.pending, self.heldout_path), {}
 
+	def heldout_from_buffer(self):
+		"""(the move scorer's phase 2, 2026-11-22: a carried buffer over the cap starts no game, and a held-out that waits
+		for new games never fills) the held-out from the buffer's own games: heldout_games whole games' groups, taken out of
+		the buffer (never trained on), drawn to heldout_rows as a filled one is; the number of games used, 0 with none."""
+		with self.lock:
+			if self.heldout is not None or not self.buffer:
+				return 0
+			by_game = {}
+			for g in self.buffer:
+				by_game.setdefault(g["game"], []).append(g)
+			chosen = list(by_game)[: self.heldout_games]
+			taken = {k: by_game[k] for k in chosen}
+			keep = set(chosen)
+			self.buffer = [g for g in self.buffer if g["game"] not in keep]
+			self.buffer_rows = sum(g["trained"] for g in self.buffer)
+			for k in chosen:
+				self.in_buffer.pop(k, None)
+			self.heldout = self._draw(taken, self.heldout_path)
+			return len(chosen)
+
 	def _draw(self, pending, path):
 		"""Whole groups of the pending games drawn until heldout_rows trained rows, saved to path (whole or not at all)."""
 		every = [g for groups in pending.values() for g in groups]
