@@ -752,6 +752,10 @@ class CampaignConfig:
 	# 2026-11-18: every fourth was the hard quarter, v1 0.000 and v11 0.066 there against 0.144 / 0.141 on the 48),
 	# charted as eval_rep12/ from v1 and v11 recomputed on its setups; "" the setups by eval_own_every
 	eval_own_set: str = ""
+	# OWN's setups each played this many times an evaluation (e5, 2026-11-22: a 12-game eval reads +-0.08, the start
+	# policy 0.125 and 0.204 in two of them; more games on the SAME basis): replicate r of a setup plays its map with the
+	# game's seeds moved (evaluate.replicate_seed; replicate 0 the setup's own, as every evaluation before)
+	eval_own_replicates: int = 1
 	eval_follow_games: int = 0
 	eval_days: int = 56  # (the score at day 28 is logged too: score_d28)
 	# The campaign model samples, as in training (seeded per game and seat: AlphaMapAI's ALPHA_MAP_SEED_<COLOR>). Greedy

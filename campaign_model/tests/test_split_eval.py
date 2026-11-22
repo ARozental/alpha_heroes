@@ -146,3 +146,38 @@ def test_an_eval_game_over_its_memory_cap_is_ended_left_out_counted_and_its_run_
 	assert "game 3 over its memory cap (2.8 GB > 2 GB): left out of the score" in out and "1 game over the memory cap left out of the score (games 3)" in out
 	row = evaluate.evaluate(CampaignConfig(eval_games=6, eval_parallel=6, eval_game_gb=0.0), server, battle, version=8, epoch=1) if not runs.clear() else None
 	assert row["games"] == 6 and row["memory_out"] == 0  # (0: no cap)
+
+
+def test_replicates_play_each_rep12_setup_on_its_map_with_moved_seeds_and_replicate_0_unchanged(monkeypatch):
+	"""(config.eval_own_replicates; e5, 2026-11-22) rep12 x3 = 36 OWN games: each setup three times, on its own map,
+	replicate 0 with the setup's seed exactly as every evaluation before, the others with moved seeds; the rep12 charts
+	average every replicate."""
+	base = dict(eval_games=48, eval_own_games=48, eval_own_every=4, eval_own_set="rep12", eval_follow_games=0, eval_parallel=36)
+	assert plan(CampaignConfig(**base)) == [(i, "own") for i in evaluate.EVAL_SETS["rep12"]]  # (1: as before)
+	maps, seeds = {}, {}
+
+	def play(socket, name, days, seed, settings, game_key, **kwargs):
+		seeds[game_key] = (name, seed)
+		return SimpleNamespace(decisions=[], done={}), SimpleNamespace(status="stopped at day 57", seconds=1.0, run_dir="/nonexistent")
+
+	monkeypatch.setattr(evaluate, "play", play)
+	monkeypatch.setattr(evaluate, "eval_map", lambda seed, players, config: maps.setdefault(seed, f"Maps/x{seed}"))
+	monkeypatch.setattr(evaluate, "memory_allows", lambda **kwargs: True)
+	scores = iter(range(1000))
+	monkeypatch.setattr(evaluate, "score", lambda game, color, players, days, empire=None: {"score": float(next(scores)), "score_d28": 0.0, "players": players, "share": 0.0, "phi": 1.0, "phi_nullkiller": 1.0, "heroes": 1, "heroes_nullkiller": 1.0, "eliminated": False, "won": False, "short": False, "ai_errors": 0})
+	config = CampaignConfig(**base, eval_own_replicates=3)
+	arms = plan(config)
+	assert len(arms) == 36 and Counter(i for i, _ in arms) == {i: 3 for i in evaluate.EVAL_SETS["rep12"]}
+	assert evaluate.replicates(arms) == [0] * 12 + [1] * 12 + [2] * 12
+	row = evaluate.evaluate(config, SimpleNamespace(socket_for=lambda j: f"s{j}"), SimpleNamespace(eval_settings=lambda j: ()), version=7, epoch=1)
+	games = setups(48)
+	per = row["per_game"]
+	assert len(per) == 36 and row["games_own"] == 36
+	for g in per:
+		setup_seed = games[g["setup"]][0]
+		assert g["map"] == f"Maps/x{setup_seed}"  # (the setup's map for every replicate)
+		assert (g["seed"] == setup_seed) == (g["replicate"] == 0)  # (replicate 0: the setup's own seed)
+	assert len({(g["setup"], g["seed"]) for g in per}) == 36  # (no two games of a setup share their seeds)
+	assert evaluate.set_of(per) == "rep12"
+	charts = evaluate.set_charts(per, evaluate.EVAL_SETS["rep12"])
+	assert charts["score_own"] == pytest.approx(np.mean([g["score"] for g in per]))  # (every replicate counted)

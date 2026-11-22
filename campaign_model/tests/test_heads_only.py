@@ -102,3 +102,32 @@ def test_heads_only_outside_stage_policy_stops_the_run():
 	assert learner.heads_only[0] == len(heads_only.frozen_names(model))
 	CampaignLearner._freeze_heads_only(learner, CampaignConfig(**SMALL, critic_net=True))
 	assert learner.heads_only is None
+
+
+def test_a_heads_only_resume_loads_the_trained_sets_moments_and_leaves_the_frozen_set_out():
+	"""The restart path (learner.__init__ on resume: build, freeze, make the optimizer, load_optimizer by name): the
+	trained tensors' Adam moments come back exactly, no frozen tensor enters the optimizer, the frozen set's hash holds."""
+	from campaign_model.train import load_optimizer
+
+	cfg = CampaignConfig(**SMALL, critic_net=True)
+	torch.manual_seed(3)
+	a = build_model(model_kwargs(cfg))
+	heads_only.freeze(a)
+	opt = make_optimizer(a, cfg)
+	out = a(tensors(rich_inputs(4, seed=3)))
+	out["type_logp"].float().nan_to_num(0.0, neginf=0.0).sum().backward()
+	opt.step()
+	saved = {"model": copy.deepcopy(a.state_dict()), "optimizer": copy.deepcopy(opt.state_dict())}
+	b = build_model(model_kwargs(cfg))
+	b.load_state_dict(saved["model"])
+	heads_only.freeze(b)
+	opt_b = make_optimizer(b, cfg)
+	load_optimizer(opt_b, b, saved["optimizer"], saved["model"].keys())
+	names = set(heads_only.frozen_names(b))
+	ids = {id(p): n for n, p in b.named_parameters()}
+	held = {ids[id(p)] for g in opt_b.param_groups for p in g["params"]}
+	assert not held & names and held == {n for n, p in b.named_parameters() if n not in names}
+	moments_a = {n: opt.state[p]["exp_avg"] for n, p in a.named_parameters() if p in opt.state}
+	moments_b = {ids[id(p)]: opt_b.state[p]["exp_avg"] for g in opt_b.param_groups for p in g["params"] if p in opt_b.state}
+	assert moments_a and set(moments_a) == set(moments_b) and all(torch.equal(moments_a[n], moments_b[n]) for n in moments_a)
+	assert heads_only.tensors_hash(b.state_dict(), names) == heads_only.tensors_hash(saved["model"], names)

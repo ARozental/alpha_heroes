@@ -87,8 +87,29 @@ def plan(config):
 	if named:  # (config.eval_own_set: a named set, every one of its setups within eval_own_games)
 		chosen = EVAL_SETS[named]
 		assert max(chosen) < own, f"eval_own_set {named} needs eval_own_games > {max(chosen)}"
-		return [(i, "own") for i in chosen] + [(i, "shown") for i in sorted(i for chosen in by_players.values() for i in chosen)]
-	return [(i, "own") for i in range(own) if i % every == 0] + [(i, "shown") for i in sorted(i for chosen in by_players.values() for i in chosen)]
+		own_setups = list(chosen)
+	else:
+		own_setups = [i for i in range(own) if i % every == 0]
+	reps = max(1, int(getattr(config, "eval_own_replicates", 1) or 1))  # (config.eval_own_replicates: each OWN setup this many times, replicate 0 first)
+	return [(i, "own") for _ in range(reps) for i in own_setups] + [(i, "shown") for i in sorted(i for chosen in by_players.values() for i in chosen)]
+
+
+REPLICATE_STEP = 1_000_033  # (a replicate's game seeds: the setup's moved by this a replicate; its map stays the setup's)
+
+
+def replicate_seed(seed, replicate):
+	"""The game seed of a setup's replicate (config.eval_own_replicates): the setup's own for replicate 0 (every
+	evaluation before the replicates plays exactly as it did), moved for the others; the map is always the setup's."""
+	return seed if replicate <= 0 else (seed + REPLICATE_STEP * replicate) % (2**31 - 1) or 1
+
+
+def replicates(arms):
+	"""Each game's replicate index in plan's list: its (setup, arm)'s count among the games before it."""
+	seen, out = {}, []
+	for key in arms:
+		out.append(seen.get(key, 0))
+		seen[key] = out[-1] + 1
+	return out
 
 
 def eval_score(row):
@@ -287,6 +308,7 @@ def evaluate(config, server, battle, version, epoch, stop=None, model="current")
 	our battles, greedy, unrecorded)."""
 	started = time.time()
 	arms = plan(config)
+	reps = replicates(arms)
 	games = setups(max(config.eval_games, max(i for i, _ in arms) + 1))
 	results = [None] * len(arms)
 	memory_out = []  # (games ended over their memory cap: MemoryGuard)
@@ -312,14 +334,15 @@ def evaluate(config, server, battle, version, epoch, stop=None, model="current")
 			with lock:
 				playing[0] += 1
 			try:
-				play_one(j, i, arm, seed, players, color)
+				play_one(j, i, arm, seed, players, color, reps[j])
 			finally:
 				with lock:
 					playing[0] -= 1
 
-	def play_one(j, i, arm, seed, players, color):  # (j: the game's slot in this evaluation, i: its setup)
+	def play_one(j, i, arm, seed, players, color, replicate=0):  # (j: the game's slot in this evaluation, i: its setup)
 		try:
-			name = eval_map(seed, players, config)
+			name = eval_map(seed, players, config)  # (the setup's map, whatever the replicate)
+			seed = replicate_seed(seed, replicate)  # (the game's seeds: the setup's for replicate 0)
 			# A game the watchdog ended for silence is played again, then left out: it was scored at the last day it reached
 			# (as a time limit's is), and at a resume the inference was not ready yet: four games killed in their first
 			# minute stood in at day 1-3 (scores 0.28-0.72) and lifted v229's eval from 0.219 to 0.267 (2026-10-31)
@@ -339,7 +362,7 @@ def evaluate(config, server, battle, version, epoch, stop=None, model="current")
 				print(f"campaign eval: game {j} {info.status[:60]}" + (": played again" if not attempt else ": left out"), flush=True)
 			if info.status.startswith(STALLED):
 				raise RuntimeError(f"stalled twice ({info.status[:100]})")
-			results[j] = {**score(game, color, players, config.eval_days), "setup": i, "arm": arm, "seed": seed, "map": name, "color": color, "temperature": config.eval_temperature, "empire": EVAL_EMPIRE_VERSION, "seconds_limit": config.eval_seconds, "status": info.status, "seconds": round(info.seconds, 1), "failures": failure_counts(game.decisions)}
+			results[j] = {**score(game, color, players, config.eval_days), "setup": i, "arm": arm, "replicate": replicate, "seed": seed, "map": name, "color": color, "temperature": config.eval_temperature, "empire": EVAL_EMPIRE_VERSION, "seconds_limit": config.eval_seconds, "status": info.status, "seconds": round(info.seconds, 1), "failures": failure_counts(game.decisions)}
 			if info.status.startswith("stopped at day") or "exit code 0" in info.status:
 				shutil.rmtree(info.run_dir, ignore_errors=True)  # (a failed game's logs are kept)
 		except Exception as error:  # left out of the score, counted
@@ -397,7 +420,11 @@ def split_row(played):
 		idle = [r["failures"]["idle_movement"] for r in games if "failures" in r]
 		out[f"idle_movement_{name}"] = sum(h for h, _ in idle) / sum(t for _, t in idle) if sum(t for _, t in idle) else float("nan")
 	out["phi_own"] = mean([r["phi"] for r in played if r["arm"] == "own"])
-	own = {r["setup"]: r["score"] for r in played if r["arm"] == "own"}
+	own_all = {}
+	for r in played:  # (a setup's OWN score: the mean of its replicates, config.eval_own_replicates)
+		if r["arm"] == "own":
+			own_all.setdefault(r["setup"], []).append(r["score"])
+	own = {i: float(np.mean(v)) for i, v in own_all.items()}
 	diff = [r["score"] - own[r["setup"]] for r in played if r["arm"] == "shown" and r["setup"] in own]
 	out["follow_minus_own"], out["follow_minus_own_se"] = mean(diff), se(diff)
 	return out
@@ -415,10 +442,13 @@ def set_of(games):
 def set_charts(games, chosen):
 	"""SET_CHARTS' values of an evaluation's OWN games on the setups `chosen` (an earlier, larger evaluation's recomputed
 	on a set's: its per-game records), or None when it lacks any of them."""
-	own = {g["setup"]: g for g in games if g.get("arm") == "own" and "setup" in g}
+	own = {}
+	for g in games:  # (every replicate of a setup: config.eval_own_replicates)
+		if g.get("arm") == "own" and "setup" in g:
+			own.setdefault(g["setup"], []).append(g)
 	if not all(i in own for i in chosen):
 		return None
-	picked = [own[i] for i in chosen]
+	picked = [g for i in chosen for g in own[i]]
 	scores = [float(g["score"]) for g in picked]
 	out = {"score_own": float(np.mean(scores)), "score_own_se": float(np.std(scores, ddof=1) / np.sqrt(len(scores))),
 		"score_own_d28": float(np.mean([g["score_d28"] for g in picked])), "eliminated_own": sum(bool(g["eliminated"]) for g in picked), "won_own": sum(bool(g["won"]) for g in picked)}
