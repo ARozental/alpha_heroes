@@ -467,6 +467,11 @@ class CampaignConfig:
 	# uniformly (the scorer's top, a random legal option, Nullkiller2's advice: AlphaMapAI.h armEvery); never trained on
 	scorer_arm_games: int = 0
 	scorer_arm_every: int = 3
+	# the arms drawn (of S, R, N; e5 2026-11-22: R off for a stretch if the crashes stay) and the R arm's types: drawn among
+	# the legal ones of this list, the scorer arm's allowed set (END, MOVE, BUILD, RECRUIT, HIRE, ARMY, TRADE, MULTI: the
+	# types NK2 plays, 500+ pairs), so R is the same option set as S with no skill; "" every type
+	scorer_arm_arms: str = "SRN"
+	scorer_arm_types: str = "0,1,2,3,4,5,7,13"
 	# The credit of four points (e5 for the user, 2026-11-19: "we want to at the very least ensure an average effect for
 	# each 2/5/7/end day points"): each horizon's credit (the share's real change less its baseline, mixed with the log
 	# growth's by today's w(day)), and the end's (the week of V_end, labels.end_advantages), each standardized over the

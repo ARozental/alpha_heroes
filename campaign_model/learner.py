@@ -1060,7 +1060,7 @@ class CampaignLearner:
 		(labeler.py), with the features as they are."""
 		self._log_game(key, map_name, players, game, info)
 		if getattr(self.config, "stage", "joint") == "scorer":  # (the move scorer's measurement games: read, never trained on)
-			CampaignLearner._arm_game(self, key, game)
+			CampaignLearner._arm_game(self, key, game, info)
 			return
 		# A game is checked before it is trained on, and one that fails the check is left out with a FAILURE: a sign of a
 		# bug elsewhere. Any AI error (a good game reports none: 8,118 of joint5's 10,206 games had none, 46 one or two),
@@ -2303,12 +2303,16 @@ class CampaignLearner:
 
 	ARM_KEEP = 2000  # (each arm's newest pairs in the rolling reading)
 
-	def _arm_game(self, key, game):
+	def _arm_game(self, key, game, info=None):
 		"""campaign.stage "scorer": a measurement game (AlphaMapAI seats following Nullkiller2, its arm decisions flagged):
 		never trained on; its arm pairs (scorer.arm_pairs) as the scorer's groups, kept apart (run/campaign/arm_pairs,
 		one file a game) and queued for the critic's read at the next update (the trainer's thread)."""
 		from .scorer import arm_pairs, pair_groups
 
+		status = str(getattr(info, "status", "") or "")
+		crashed = "exit code" in status and "exit code 0" not in status
+		self.scorer_arm_games_seen = getattr(self, "scorer_arm_games_seen", {"clean": 0, "crashed": 0})
+		self.scorer_arm_games_seen["crashed" if crashed else "clean"] += 1
 		try:
 			found = arm_pairs(game)
 			if not found:
@@ -2366,7 +2370,8 @@ class CampaignLearner:
 			w.add_scalar("scorer/random_move_gap", rand[0], self.version)
 		return ("campaign scorer arms (the critic's mix change s -> s', rolling): " + "  ".join(f"{a} {m:+.5f}+-{se:.5f} (n {n})" for a, (m, se, n) in means.items())
 			+ f"; best_move_gap S-N {best[0]:+.5f}+-{best[1]:.5f}, random_move_gap R-N {rand[0]:+.5f}+-{rand[1]:.5f}; MOVE only: " + "  ".join(f"{a} {m:+.5f} (n {n})" for a, (m, _, n) in mv.items())
-			+ f"; the argmax's types {','.join(getattr(self, 'scorer_allowed', []))}; S arms left out as the policy's own (a type not allowed) {getattr(self, 'scorer_arm_fallback', 0)}")
+			+ f"; the argmax's types {','.join(getattr(self, 'scorer_allowed', []))}; S arms left out as the policy's own (a type not allowed) {getattr(self, 'scorer_arm_fallback', 0)}"
+			+ f"; measurement games since the start: clean {getattr(self, 'scorer_arm_games_seen', {}).get('clean', 0)}, crashed {getattr(self, 'scorer_arm_games_seen', {}).get('crashed', 0)} (a crash loses its last turn's records: its arms then not countable)")
 
 	def _scorer_csv(self, metrics, seconds):
 		"""One row of run/campaign/scorer_progress.csv an update: the readings (held-out, fresh), per output, the targets'."""

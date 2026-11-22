@@ -899,6 +899,8 @@ class Runner:
 			settings["ALPHA_MAP_FOLLOW_ADVICE"] = "1"
 			settings["ALPHA_MAP_ARM_EVERY"] = str(int(getattr(self.config.campaign, "scorer_arm_every", 3)))
 			settings["ALPHA_MAP_ARM_SEED"] = str(int(seed) * 104729 + 7)
+			settings["ALPHA_MAP_ARM_ARMS"] = str(getattr(self.config.campaign, "scorer_arm_arms", "SRN"))
+			settings["ALPHA_MAP_ARM_TYPES"] = str(getattr(self.config.campaign, "scorer_arm_types", ""))
 		return tuple(settings.items())
 
 	def campaign(self, spec, stop=None):

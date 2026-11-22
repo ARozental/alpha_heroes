@@ -321,6 +321,14 @@ void AlphaMapAI::initAdvice()
 	armEvery = std::max(0, std::stoi(adviceEnvironment("ALPHA_MAP_ARM_EVERY", "0"))); // (the move scorer's arm: AlphaMapAI.h)
 	armSpan = std::max(1, std::stoi(adviceEnvironment("ALPHA_MAP_ARM_SPAN", "10")));
 	armRng.seed(std::stoull(adviceEnvironment("ALPHA_MAP_ARM_SEED", "0")) * 1000003ULL + static_cast<uint64_t>(playerID.getNum()) * 7919ULL + 17ULL);
+	armArms = adviceEnvironment("ALPHA_MAP_ARM_ARMS", "SRN");
+	{
+		std::stringstream types(adviceEnvironment("ALPHA_MAP_ARM_TYPES", ""));
+		std::string item;
+		while(std::getline(types, item, ','))
+			if(!item.empty())
+				armTypes.push_back(std::stoi(item));
+	}
 #ifdef ALPHA_MAP_NK2_ADVICE
 	if(adviceProbability <= 0 && !nk2Inputs)
 		return;

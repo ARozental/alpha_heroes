@@ -393,6 +393,8 @@ class AlphaMapAI : public CAdventureAI
 	int armDay = -1;
 	int armAt = -1;
 	std::mt19937_64 armRng;
+	std::string armArms = "SRN"; // (ALPHA_MAP_ARM_ARMS: the arms drawn, of S, R, N; e5 2026-11-22)
+	std::vector<int> armTypes; // (ALPHA_MAP_ARM_TYPES, comma-separated ActionTypes: R draws its type among these legal ones, the scorer arm's own option set; empty: every type)
 	// Its first request matching nothing of ours (a teleport's move, a boat, a disband): the advice is the first task of its
 	// plan whose first step is an entry of ours (planFirstStep), flagged RECORD_FALLBACK; counted apart in adviceJson
 	bool adviceFallback = false;

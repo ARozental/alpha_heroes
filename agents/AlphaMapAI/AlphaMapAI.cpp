@@ -602,6 +602,8 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 		{
 			arm = std::uniform_int_distribution<int>(0, 2)(armRng);
 			armAt = -1;
+			if(armArms.find("SRN"[arm]) == std::string::npos)
+				arm = -1; // (an arm off: ALPHA_MAP_ARM_ARMS)
 			if(arm == 2 && !advice)
 				arm = -1; // (no null arm without the advice in this state)
 		}
@@ -664,12 +666,31 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 			for(size_t i = 0; i < memory.size() && i < next.size(); ++i)
 				memory[i] = std::llround(std::clamp(next[i], -1.0f, 1.0f) * MEMORY_SCALE);
 		}
-		if(arm == 1) // (R: every draw uniform over the legal entries)
+		if(arm == 1) // (R: the type uniform over the legal ones of ALPHA_MAP_ARM_TYPES, the scorer arm's option set; then every draw uniform over the legal entries)
 		{
+			Outputs limited = outputs;
+			if(!armTypes.empty())
+			{
+				auto & types = limited.values[static_cast<size_t>(Out::type_logp)];
+				for(size_t t = 0; t < types.size(); ++t)
+					if(std::find(armTypes.begin(), armTypes.end(), static_cast<int>(t)) == armTypes.end())
+						types[t] = -std::numeric_limits<float>::infinity();
+			}
+			bool any = false;
+			for(const float v : limited[Out::type_logp])
+				any = any || std::isfinite(v);
 			const double kept = temperature;
-			temperature = 1e9;
-			choice = sample(decision, outputs);
-			temperature = kept;
+			if(any)
+			{
+				temperature = 1e9;
+				choice = sample(decision, limited);
+				temperature = kept;
+			}
+			else
+			{
+				arm = -1; // (no allowed legal type here: not an arm)
+				choice = sample(decision, outputs);
+			}
 		}
 		else
 			choice = sample(decision, outputs);
