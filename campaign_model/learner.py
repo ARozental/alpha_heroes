@@ -2172,7 +2172,7 @@ class CampaignLearner:
 			self.scorer_type_counts = estimated_type_counts(self.nk2_stream, self.scorer_updates * int(self.config.nk2_rows) // 2)
 			print(f"campaign: stage scorer: the types' pair counts estimated (a checkpoint without them): " + ", ".join(f"{c.ActionType(t).name} {n}" for t, n in sorted(self.scorer_type_counts.items())), flush=True)
 		self.scorer_arm_queue = []  # (the measurement games' arm pairs waiting for the critic's read: (groups, arms, key))
-		self.scorer_arm = {arm: [tuple(r) for r in (saved.get("scorer_arm") or {}).get(arm, [])] for arm in ("S", "R", "N", "D", "M")}  # (each arm's (critic mix change, the played type, overnight), the newest ARM_KEEP; kept over restarts)
+		self.scorer_arm = {arm: [tuple(r) for r in (saved.get("scorer_arm") or {}).get(arm, [])] for arm in ("S", "R", "N", "D", "M", "E")}  # (E restored too: restart 2's E rows were dropped at restart 3, 2026-11-22 22:26)  # (each arm's (critic mix change, the played type, overnight), the newest ARM_KEEP; kept over restarts)
 		self.scorer_arm_games_seen = dict(saved.get("scorer_arm_games_seen") or {"clean": 0, "crashed": 0})
 		self.scorer_arm_fallback = int(saved.get("scorer_arm_fallback", 0) or 0)
 		self.scorer_phase = saved.get("scorer_phase")  # (phase 2.1's ramp and guard: kept over restarts; the guard's level is this start's own)
