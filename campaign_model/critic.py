@@ -129,6 +129,9 @@ class FreeHead(nn.Module):
 		}
 
 
+POLICY_ONLY_SCALARS = ("hall_bonus", "save_day_cost")  # (batch 2, 2026-11-23: CustomFeatures' scalars only the policy's decide reads)
+
+
 class Critic(nn.Module):
 	"""The critic network: trunk(x) -> (S [B, 3d], value_hidden [B, d], Phi [B]); head(...) -> raw outputs; outputs(raw,
 	share_logit) -> the value heads' dict as the losses and the credit read it."""
@@ -136,6 +139,11 @@ class Critic(nn.Module):
 	def __init__(self, dim=64, cell_dim=16, heads=4, layers=2, share_target="share", free_head=True, days=0):
 		super().__init__()
 		self.body = CampaignModelV2(dim=dim, cell_dim=cell_dim, heads=heads, layers=layers, share_target=share_target)
+		for name in POLICY_ONLY_SCALARS:  # (batch 2's policy scalars: the critic never reads them; plain tensors here, so its state, optimizer and hash stay as they were)
+			features = self.body.features
+			if name in features._parameters:
+				value = features._parameters.pop(name).detach()
+				object.__setattr__(features, name, value)
 		for name in POLICY_ONLY:
 			if hasattr(self.body, name):
 				delattr(self.body, name)

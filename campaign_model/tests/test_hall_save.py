@@ -91,3 +91,15 @@ def test_the_eval_only_line_is_always_ready_and_its_tick_runs_no_update():
 
 	me = SimpleNamespace(config=SimpleNamespace(scorer_eval_only=True, stage="scorer"))
 	assert CampaignLearner.ready(me) is True
+
+
+def test_the_critic_has_no_batch2_scalars_in_its_state():
+	from campaign_model.critic import Critic
+
+	critic = Critic(dim=32, cell_dim=8, heads=2, layers=1) if "dim" in Critic.__init__.__code__.co_varnames else None
+	if critic is None:
+		return
+	keys = critic.state_dict().keys()
+	assert not any("hall_bonus" in k or "save_day_cost" in k for k in keys)
+	bonus, cost = critic.body.features.hall_weights()
+	assert abs(float(bonus) - 2.0) < 1e-6 and abs(float(cost) - 0.5) < 1e-6
