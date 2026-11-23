@@ -525,6 +525,9 @@ class CampaignConfig:
 	scorer_dgate_capped: float = 0.2
 	scorer_dgate_steps: float = 48.0
 	scorer_dshare_max: float = 0.125
+	scorer_eval_sampled: bool = False  # (e5 for the user, 2026-11-22 23:5x: the eval plays the SAMPLED policy, "scorer_sampled" at the capped gain, folder eval_sampled/; no prior baseline, the argmax's off)
+	scorer_eval_first_own: int = 0  # (the first sampled eval only after this many updates with own rows since this start)
+	scorer_eval_hold_slots: int = 0  # (while a scorer eval plays, this many measurement slots held free; 0: every slot, as before)
 	scorer_eval_hold_arms: bool = True  # (no new measurement game starts while a scorer eval plays: the PC's cores)
 	# The credit of four points (e5 for the user, 2026-11-19: "we want to at the very least ensure an average effect for
 	# each 2/5/7/end day points"): each horizon's credit (the share's real change less its baseline, mixed with the log

@@ -517,8 +517,11 @@ class Games(IterableDataset):
 		shared, kind = self.shared, self.kind
 		if (self.run_dir / "drain").exists():  # (runtime/drain_restart.sh: the games playing finish, no new one starts)
 			return None
-		if kind == "campaign" and getattr(shared, "hold_campaign", None) is not None and shared.hold_campaign.value:
-			return None
+		hold = int(shared.hold_campaign.value) if kind == "campaign" and getattr(shared, "hold_campaign", None) is not None else 0
+		if hold:  # (a scorer eval playing: this many of the campaign slots kept free (e5 2026-11-22 23:5x: four of fourteen); a hold at or over the ceiling, none start)
+			with shared.lock:
+				if shared.local[kind].value + shared.remote[kind].value >= shared.ceilings[kind] - hold:
+					return None
 		with shared.lock:
 			# (while an eval game waits for memory only a kind's last game starts: memory_allows' LAST_GAME_GB, so the
 			# trainer, waiting for games, never waits on the eval)

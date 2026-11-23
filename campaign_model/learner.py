@@ -2177,7 +2177,7 @@ class CampaignLearner:
 		self.scorer_arm_fallback = int(saved.get("scorer_arm_fallback", 0) or 0)
 		self.scorer_phase = saved.get("scorer_phase")  # (phase 2.1's ramp and guard: kept over restarts; the guard's level is this start's own)
 		if self.scorer_phase:
-			self.scorer_phase = {**self.scorer_phase, "fits": [], "level": None, "guard_on": False}
+			self.scorer_phase = {**self.scorer_phase, "fits": [], "level": None, "guard_on": False, "e_gate": []}  # (the E gate's means: this start's E days only)
 		regime = str(getattr(config, "scorer_arm_regime", "") or "")
 		if regime != str(saved.get("scorer_arm_regime", "") or ""):  # (another input regime: the window's rows never pooled with this one's)
 			print(f"campaign: stage scorer: the arm window's regime {saved.get('scorer_arm_regime', '') or 'none'} -> {regime or 'none'}: the window emptied ({sum(len(v) for v in self.scorer_arm.values())} rows of the old regime set aside; arm_pairs/ kept)", flush=True)
@@ -2264,6 +2264,7 @@ class CampaignLearner:
 
 		metrics = train_scorer(self.model, self.scorer, self.scorer_tap, Optimizers(self.scorer_optimizer, getattr(self, "scorer_entry_optimizer", None)), pool, self.scorer_heldout, self.scorer_scales, self.critic, self.config, self.device, ema=self.scorer_ema,
 			own_kinds=[g.get("own_kind", "D") for g in own] if own else None)
+		self.scorer_own_updates_here = int(getattr(self, "scorer_own_updates_here", 0) or 0) + int(bool(metrics.get("scorer_own_rows")))  # (the sampled eval's first one waits for config.scorer_eval_first_own of these)
 		self.scorer_own_metrics = {k: metrics.get(k) for k in ("scorer_own_rows", "scorer_own_target_share", "scorer_own_weight", "scorer_own_loss_share", "scorer_d_army", "scorer_merit_by_type", "scorer_merit_overnight")}
 		with self.scorer_ema.applied():  # (the averaged weights' readings: the held-out and the old ruler; e5 for the user, 2026-11-22 15:53)
 			avg = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout, self.scorer_scales, self.device, self.config, boot=int(getattr(self.config, "scorer_boot", 100) or 0))
@@ -2390,7 +2391,13 @@ class CampaignLearner:
 		if every <= 0 or self.evaluating():
 			return
 		st = self.scorer_eval_state = getattr(self, "scorer_eval_state", None) or {"prior_ok": False, "last": None}
-		if not st.get("scorer_ok"):  # (e5 2026-11-22 19:3x: the served scorer's eval FIRST, the user waits for it; the baseline frames it after)
+		if bool(getattr(self.config, "scorer_eval_sampled", False)):  # (e5 for the user, 2026-11-22 23:5x: the sampled policy is the player; its own schedule)
+			if int(getattr(self, "scorer_own_updates_here", 0) or 0) < int(getattr(self.config, "scorer_eval_first_own", 0) or 0):
+				return
+			if st.get("sampled_last") is not None and self.scorer_updates - int(st["sampled_last"]) < every:
+				return
+			which = "sampled"
+		elif not st.get("scorer_ok"):  # (e5 2026-11-22 19:3x: the served scorer's eval FIRST, the user waits for it; the baseline frames it after)
 			which = "scorer"
 		elif not st.get("prior_ok") and int(st.get("prior_tries", 0) or 0) < 2:  # (the baseline until it has run, two tries at most)
 			which = "prior"
@@ -2402,9 +2409,9 @@ class CampaignLearner:
 		def run():
 			from battle_model import supply as supply_module
 
-			held = getattr(supply_module.SHARED, "hold_campaign", None) if bool(getattr(self.config, "scorer_eval_hold_arms", True)) and which == "scorer" else None  # (the served scorer's eval only: the measurement slots back once its games are done)
-			if held is not None:  # (the measurement games held for the eval's length: the PC short of cores; e5 2026-11-22)
-				held.value = 1
+			held = getattr(supply_module.SHARED, "hold_campaign", None) if bool(getattr(self.config, "scorer_eval_hold_arms", True)) and which in ("scorer", "sampled") else None  # (the served scorer's eval only: the measurement slots back once its games are done)
+			if held is not None:  # (the measurement games held for the eval's length: the PC short of cores; e5 2026-11-22; scorer_eval_hold_slots of them, else every one)
+				held.value = int(getattr(self.config, "scorer_eval_hold_slots", 0) or 0) or 1_000_000
 			ok, failed = False, False
 			try:
 				ok = CampaignLearner._scorer_eval(self, which) is not None  # (None: cut by the run's stop, not a try)
@@ -2417,11 +2424,13 @@ class CampaignLearner:
 				if which == "prior":
 					st["prior_tries"] = int(st.get("prior_tries", 0) or 0) + int(failed)  # (two failures at most; a stop's cut costs none)
 					st["prior_ok"] = st.get("prior_ok") or ok
+				elif which == "sampled":
+					st["sampled_last"] = int(self.scorer_updates)  # (a failed one waits for the schedule's next too)
 				else:
 					st["scorer_ok"] = st.get("scorer_ok") or ok or failed  # (a failed one is not retried at once: the schedule's next)
 					st["last"] = int(self.scorer_updates)
 
-		print(f"campaign scorer eval: starting the {'prior-only start policy (the path baseline)' if which == 'prior' else 'served scorer'} at scorer update {self.scorer_updates}", flush=True)
+		print(f"campaign scorer eval: starting the {'prior-only start policy (the path baseline)' if which == 'prior' else 'sampled scorer (gain ' + format(max(float(getattr(self, 'scorer_gain', 0.0) or 0.0), 1e-6), '.4g') + ')' if which == 'sampled' else 'served scorer'} at scorer update {self.scorer_updates}", flush=True)
 		self.evaluation = threading.Thread(target=run, daemon=True, name="campaign-scorer-eval")
 		self.evaluation.start()
 
@@ -2460,7 +2469,7 @@ class CampaignLearner:
 		with self.model_lock:
 			version = self.version
 			allowed = allowed_types(self.scorer_type_counts)
-			folder = self.out / ("eval_prior" if which == "prior" else "eval_scorer")  # (its own eval.csv and eval_games.jsonl: paired only with its own kind's)
+			folder = self.out / ("eval_prior" if which == "prior" else "eval_sampled" if which == "sampled" else "eval_scorer")  # (its own eval.csv and eval_games.jsonl: paired only with its own kind's)
 			records = folder / f"records_v{version}"  # (e5 2026-11-22 19:4x: each game's TURN records and the weights it played, for a read of the seat's choices)
 			records.mkdir(parents=True, exist_ok=True)
 			if which == "prior":
@@ -2470,8 +2479,9 @@ class CampaignLearner:
 				torch.save({k: v.detach().cpu() for k, v in prior.state_dict().items()}, records / "policy_state.pt")
 			else:
 				name = "scorer_eval"
+				gain = max(float(getattr(self, "scorer_gain", 0.0) or 0.0), 1e-6) if which == "sampled" else 0.0  # (the sampled policy at the update's capped gain, as "scorer_sampled" is served)
 				with self.scorer_ema.applied():
-					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"))
+					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, gain, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"))
 				self.server.set_model(name, version, state)
 				torch.save(state, records / "served_state.pt")
 			self.battle.pin_eval()
@@ -2514,7 +2524,7 @@ class CampaignLearner:
 			se = float(row.get("score_own_se") if row.get("score_own_se", "") != "" else row.get("score_se"))
 		except (TypeError, ValueError):
 			se = float("nan")
-		tag = "prior" if which == "prior" else "scorer"
+		tag = "prior" if which == "prior" else "sampled" if which == "sampled" else "scorer"
 		if score == score:
 			self.writer.add_scalar(f"scorer/eval_{tag}_score", float(score), self.version)
 			self.writer.add_scalar(f"scorer/eval_{tag}_score_se", float(se), self.version)
@@ -2530,7 +2540,7 @@ class CampaignLearner:
 			rep0 = [g["score"] for g in games if g.get("replicate", 0) == 0]
 			per_game_fb = mean([g.get("fallback", 0) / max(g.get("turn", 0), 1) for g in games])
 			per_game_early = mean([g.get("early_end", 0) / max(g.get("days_played", 0), 1) for g in games])
-			label = "the prior-only start policy" if which == "prior" else "the served scorer"
+			label = "the prior-only start policy" if which == "prior" else "the sampled scorer" if which == "sampled" else "the served scorer"
 			mix = " ".join(f"{t} {n / max(turn_n, 1):.3f}" for t, n in types.most_common(8))
 			share = lambda key: (lambda tot: " ".join(f"{t} {n / max(sum(tot.values()), 1):.3f}" for t, n in tot.most_common(6)))(sum((Counter(g.get(key) or {}) for g in games), Counter()))  # noqa: E731
 			loops = [g["loops_cut"] for g in games if g.get("loops_cut") is not None]
@@ -2629,10 +2639,10 @@ class CampaignLearner:
 		except Exception as error:  # noqa: BLE001 (the gain kept as it was)
 			print(f"campaign: FAILURE: the sampled policy's gain ({type(error).__name__}: {str(error)[:200]})", flush=True)
 
-	def _day_stats(self, kind):
+	def _day_stats(self, kind, only=None):
 		"""(the day kinds) over the arm window's same-day rows of a kind ("D" or "M"): {days, steps_a_day, total, army}:
 		TURN steps a player-day, the day's mean total mix change, the ARMY share of its steps; None with none."""
-		rs = [r for r in (self.scorer_arm.get(kind) or []) if len(r) >= 4 and not r[2]]
+		rs = [r for r in (self.scorer_arm.get(kind) or []) if len(r) >= 4 and not r[2] and (only is None or tuple(r[3][:3]) in only)]
 		if not rs:
 			return None
 		days = {}
@@ -2643,7 +2653,24 @@ class CampaignLearner:
 		mix = Counter(c.ActionType(r[1]).name if r[1] >= 0 else "?" for r in rs)
 		return {"days": len(days), "steps_a_day": float(np.mean(steps)), "total": float(np.mean([sum(r[0] for r in v) for v in days.values()])),
 			"army": sum(1 for r in rs if r[1] == int(c.ActionType.ARMY)) / len(rs), "capped": float(np.mean([n >= cap - 1 for n in steps])) if cap > 0 else float("nan"),
-			"mix": " ".join(f"{t} {n / len(rs):.2f}" for t, n in mix.most_common(4))}
+			"mix": " ".join(f"{t} {n / len(rs):.2f}" for t, n in mix.most_common(4)), "build": mix.get("BUILD", 0) / len(rs), "recruit": mix.get("RECRUIT", 0) / len(rs)}
+
+	def _e_gate_reading(self, ph, eday, mday):
+		"""(e5 for the user, 2026-11-22 23:5x) the E gate, each update: the E days played since this start (the arm window's
+		rows of days first read in this process) under 48 TURN steps a day and ARMY under 0.30 of their steps, 5-update
+		means; E's BUILD and RECRUIT shares (the whole window's and this start's) beside the M days' (NK2's advice)."""
+		here = CampaignLearner._day_stats(self, "E", only=getattr(self, "scorer_e_here", None) or set())
+		hist = ph.setdefault("e_gate", [])
+		if here is not None:
+			hist.append((here["steps_a_day"], here["army"]))
+			del hist[:-5]
+		m5 = lambda i: float(np.mean([h[i] for h in hist])) if len(hist) >= 5 else float("nan")  # noqa: E731
+		steps5, army5 = m5(0), m5(1)
+		ok = steps5 == steps5 and steps5 < 48 and army5 < 0.30
+		sh = lambda x: "none" if x is None else f"BUILD {x['build']:.3f} RECRUIT {x['recruit']:.3f}"  # noqa: E731
+		days = here["days"] if here is not None else 0
+		return (f"the E gate (E days since this start {days}" + (f", {here['steps_a_day']:.1f} TURN steps a day, ARMY {here['army']:.2f}" if here is not None else "")
+			+ f"; 5-update steps {steps5:.1f} (< 48), ARMY {army5:.2f} (< 0.30): {'HOLDS' if ok else 'not yet'}); E {sh(here)} (this start), {sh(eday)} (the window) against M {sh(mday)}; ")
 
 	@staticmethod
 	def _merit_reading(om):
@@ -2738,6 +2765,7 @@ class CampaignLearner:
 				+ own_part
 				+ f"the own steps this update {getattr(self, 'scorer_own_last', 0)} by kind {getattr(self, 'scorer_own_kinds', {})} (factor {ph['own_factor']:.3f}), the ring {len(ring)} (held out {len(getattr(self, 'scorer_own_held', []) or [])}), distinct army states {st.get('distinct', 0) / max(st.get('steps', 0), 1):.2f}; "
 				f"the own-step ruler unexplained {own_r.get('unexplained', float('nan')):.4f} same-day {own_r.get('sameday_unexplained', float('nan')):.4f} ARMY {own_r.get('unexplained_army', float('nan')):.4f}; "
+				f"{CampaignLearner._e_gate_reading(self, ph, eday, mday)}"
 				f"{CampaignLearner._merit_reading(om)}"
 				f"the guard: same-day fit (averaged) {fit:.4f}, 5-update mean {mean5:.4f}, level {ph['level'] if ph['level'] is not None else float('nan'):.4f}{' GUARD ON' if ph['guard_on'] else ''}; the critic's hash {critic_hash(self.critic) == self.scorer_critic_hash}, the frozen set unchanged {heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names) == self.scorer_frozen_hash}", flush=True)
 			w = self.writer
@@ -2866,6 +2894,9 @@ class CampaignLearner:
 						continue
 					noop = bool(g_of[k]["rows"][0].flags & NO_EFFECT)  # (the arm's own action changed nothing: the record's flag)
 					self.scorer_arm.setdefault(arm, [])
+					if arm == "E":  # (the E gate: E days played since this start)
+						self.scorer_e_here = getattr(self, "scorer_e_here", None) or set()
+						self.scorer_e_here.add(tuple(k[:3]))
 					if arm in "DE":
 						self.scorer_arm_new_de = getattr(self, "scorer_arm_new_de", 0) + 1  # (this read's new scorer-day rows: the ramp steps only on fresh ones)
 					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t), bool(night), k, noop, int(g_of[k]["rows"][0].today), int(moving_of[k]))])[-(self.ARM_KEEP_DAY if arm in "DME" else self.ARM_KEEP):]  # (E a day kind too: kept at 2,000 rows it held its newest ~30 days, 2026-11-22 23:0x)

@@ -215,3 +215,56 @@ def test_gain_capped_and_said(monkeypatch):
 		CampaignLearner._set_gain(me, [{"rows": [object()], "own_kind": "E"}], None)
 		assert me.scorer_gain == want and seen == [want]
 		assert (me.scorer_gain_capped == 1011.0) if cap else (me.scorer_gain_capped is None)
+
+
+def test_hold_slots_keeps_that_many_campaign_slots_free(monkeypatch, tmp_path):
+	"""(e5 2026-11-22 23:5x) hold_campaign = n: a campaign game starts only while fewer than ceiling - n play; a hold at
+	or over the ceiling (the old "every slot") starts none; 0 holds nothing."""
+	from battle_model import supply as supply_module
+
+	monkeypatch.setattr(supply_module, "memory_allows", lambda shared=None, playing=None: True)
+	V = lambda v: SimpleNamespace(value=v)  # noqa: E731
+	for hold, playing, starts in ((4, 10, False), (4, 9, True), (1_000_000, 0, False), (0, 13, True)):
+		shared = SimpleNamespace(hold_campaign=V(hold), lock=threading.Lock(), local={"campaign": V(playing)}, remote={"campaign": V(0)}, ceilings={"campaign": 14}, eval_waiting=V(0))
+		me = SimpleNamespace(shared=shared, kind="campaign", run_dir=tmp_path, cpu_slot=None, _claim_cpu=lambda: None)
+		got = supply_module.Games.place(me)
+		assert (got == ("here", None)) == starts, (hold, playing, got)
+
+
+def test_sampled_eval_waits_for_own_rows_then_every(monkeypatch):
+	"""(e5 2026-11-22 23:5x) scorer_eval_sampled: no eval before scorer_eval_first_own updates with own rows since this
+	start; then the sampled one, and the next only scorer_eval_every updates later."""
+	ran = []
+	monkeypatch.setattr(CampaignLearner, "_scorer_eval", lambda self, which: ran.append(which) or {"ok": 1})
+	from battle_model import supply as supply_module
+
+	monkeypatch.setattr(supply_module, "SHARED", SimpleNamespace(hold_campaign=SimpleNamespace(value=0)))
+	cfg = SimpleNamespace(scorer_eval_every=20, scorer_eval_sampled=True, scorer_eval_first_own=5, scorer_eval_hold_arms=True, scorer_eval_hold_slots=4)
+	me = SimpleNamespace(config=cfg, scorer_eval_state={"prior_ok": True, "last": 100, "scorer_ok": True}, scorer_updates=230, scorer_own_updates_here=4, evaluating=lambda: False, scorer_gain=250.0)
+	CampaignLearner._maybe_scorer_eval(me)
+	assert ran == [] and not hasattr(me, "evaluation")
+	me.scorer_own_updates_here = 5
+	CampaignLearner._maybe_scorer_eval(me)
+	me.evaluation.join(5)
+	assert ran == ["sampled"] and me.scorer_eval_state["sampled_last"] == 230
+	me.scorer_updates = 249
+	CampaignLearner._maybe_scorer_eval(me)
+	assert ran == ["sampled"]
+	me.scorer_updates = 250
+	CampaignLearner._maybe_scorer_eval(me)
+	me.evaluation.join(5)
+	assert ran == ["sampled", "sampled"]
+
+
+def test_e_gate_this_starts_days_only(monkeypatch):
+	"""(e5 2026-11-22 23:5x) the E gate over the E days read in this start only: 5-update means of their TURN steps a day
+	(< 48) and ARMY share (< 0.30); the window's older long ARMY days left out."""
+	A, M = int(c.ActionType.ARMY), int(c.ActionType.MOVE)
+	old = [(0.0, A, False, ("g0", 0, d)) for d in range(3) for _ in range(64)]
+	new = [(0.0, A if i < 2 else M, False, ("g1", 0, d)) for d in range(4) for i in range(10)]
+	me = SimpleNamespace(scorer_arm={"E": old + new}, scorer_e_here={("g1", 0, d) for d in range(4)}, config=SimpleNamespace(scorer_dcap=64))
+	ph = {}
+	for k in range(5):
+		line = CampaignLearner._e_gate_reading(me, ph, None, None)
+		assert ("HOLDS" in line) == (k == 4), line
+	assert "E days since this start 4, 10.0 TURN steps a day, ARMY 0.20" in line
