@@ -2408,7 +2408,7 @@ class CampaignLearner:
 		scorer.ScorerServed from the averaged weights, as "scorer" is served), the battles' pinned; evaluate.evaluate with
 		a per-game reading of the seat's TURN decisions (the scorer's: those of a type it may not choose are the
 		policy's own, its fallbacks; the type mix; the day's END within its first ten decisions); its row to
-		eval_scorer.csv / eval_prior.csv (never eval.csv), its lines and TB scorer/eval_*."""
+		eval_scorer/ and eval_prior/ (each its own eval.csv and eval_games.jsonl; never the run's), its lines and TB scorer/eval_*."""
 		from . import evaluate
 		from .scorer import allowed_types, served_state
 
@@ -2436,24 +2436,42 @@ class CampaignLearner:
 		row = evaluate.evaluate(self.config, self.server, self.battle, version=version, epoch=self.scorer_updates, stop=self.stop, model=name, per_game=per_game)
 		if row is None:
 			return None
+		# (the row first, then the lines: a reading's error never loses the games; a split evaluation's score is
+		# score_own, its old score columns "" (evaluate.split_row's SHOWN_ONLY): evaluate.eval_score reads either)
+		folder = self.out / ("eval_prior" if which == "prior" else "eval_scorer")  # (its own eval.csv and eval_games.jsonl: paired only with its own kind's)
+		folder.mkdir(exist_ok=True)
+		evaluate.log({k: v for k, v in row.items()}, folder / "eval.csv", None)
 		games = row.get("per_game", [])
-		turn_n = sum(g.get("turn", 0) for g in games)
-		types = Counter()
-		for g in games:
-			types.update(g.get("types", {}))
-		days = sum(g.get("days_played", 0) for g in games)
-		rep0 = [g["score"] for g in games if g.get("replicate", 0) == 0]
-		label = "the prior-only start policy" if which == "prior" else "the served scorer"
-		mix = " ".join(f"{t} {n / max(turn_n, 1):.3f}" for t, n in types.most_common(8))
-		print(f"campaign scorer eval ({label}, {name} v{version}, scorer update {self.scorer_updates}): score {row['score']:.4f} +- {row['score_se']:.4f} over {row['games']} games ({row['failed']} failed; "
-			f"2p {row['score_2p']:.3f} 3p {row['score_3p']:.3f} 4p {row['score_4p']:.3f}; replicate 0 alone {np.mean(rep0) if rep0 else float('nan'):.4f} over {len(rep0)}, beside joint10's start 0.165 at 12); "
-			f"eliminated {row['eliminated']}, won {row['won']}; the seat's TURN decisions {turn_n}, fallbacks (a type it may not choose: the policy's own) {sum(g.get('fallback', 0) for g in games)} "
-			f"({sum(g.get('fallback', 0) for g in games) / max(turn_n, 1):.4f}); the day ended within its first ten decisions {sum(g.get('early_end', 0) for g in games) / max(days, 1):.3f} of {days} player-days; "
-			f"types: {mix}; {time.time() - began:.0f} s", flush=True)
-		evaluate.log({k: v for k, v in row.items()}, self.out / ("eval_prior.csv" if which == "prior" else "eval_scorer.csv"), None)
+		score = evaluate.eval_score(row)
+		try:
+			se = float(row.get("score_own_se") if row.get("score_own_se", "") != "" else row.get("score_se"))
+		except (TypeError, ValueError):
+			se = float("nan")
 		tag = "prior" if which == "prior" else "scorer"
-		self.writer.add_scalar(f"scorer/eval_{tag}_score", float(row["score"]), self.version)
-		self.writer.add_scalar(f"scorer/eval_{tag}_score_se", float(row["score_se"]), self.version)
+		if score == score:
+			self.writer.add_scalar(f"scorer/eval_{tag}_score", float(score), self.version)
+			self.writer.add_scalar(f"scorer/eval_{tag}_score_se", float(se), self.version)
+		try:
+			turn_n = sum(g.get("turn", 0) for g in games)
+			types = Counter()
+			for g in games:
+				types.update(g.get("types", {}))
+			days = sum(g.get("days_played", 0) for g in games)
+			fallback = sum(g.get("fallback", 0) for g in games)
+			mean = lambda xs: float(np.mean(xs)) if xs else float("nan")  # noqa: E731
+			by_p = {n: mean([g["score"] for g in games if g.get("players") == n]) for n in (2, 3, 4)}
+			rep0 = [g["score"] for g in games if g.get("replicate", 0) == 0]
+			per_game_fb = mean([g.get("fallback", 0) / max(g.get("turn", 0), 1) for g in games])
+			per_game_early = mean([g.get("early_end", 0) / max(g.get("days_played", 0), 1) for g in games])
+			label = "the prior-only start policy" if which == "prior" else "the served scorer"
+			mix = " ".join(f"{t} {n / max(turn_n, 1):.3f}" for t, n in types.most_common(8))
+			print(f"campaign scorer eval ({label}, {name} v{version}, scorer update {self.scorer_updates}): score {score:.4f} +- {se:.4f} over {len(games)} games ({row.get('failed', 0)} failed; "
+				f"2p {by_p[2]:.3f} 3p {by_p[3]:.3f} 4p {by_p[4]:.3f}; replicate 0 alone {mean(rep0):.4f} over {len(rep0)}, beside joint10's start 0.165 at 12); "
+				f"eliminated {sum(g.get('eliminated', 0) for g in games)}, won {sum(g.get('won', 0) for g in games)}; the seat's TURN decisions {turn_n}, fallbacks (a type it may not choose: the policy's own) {fallback} "
+				f"({fallback / max(turn_n, 1):.4f}; a game's mean {per_game_fb:.4f}); the day ended within its first ten decisions {sum(g.get('early_end', 0) for g in games) / max(days, 1):.3f} of {days} player-days (a game's mean {per_game_early:.3f}); "
+				f"types: {mix}; {time.time() - began:.0f} s", flush=True)
+		except Exception as error:  # noqa: BLE001 (a reading: the row is saved above)
+			print(f"campaign: FAILURE: the scorer eval's line ({type(error).__name__}: {str(error)[:200]}); its row saved in {folder.name}/eval.csv, score {score}", flush=True)
 		return row
 
 	def _arm_game(self, key, game, info=None, map_name=""):

@@ -123,3 +123,30 @@ def test_arms_recomputed_after_a_targets_change(tmp_path, monkeypatch, capsys):
 	assert not me.scorer_arm_recompute and [r[0] for r in me.scorer_arm["S"]] == [0.01] and [r[0] for r in me.scorer_arm["N"]] == [-0.01]  # (the stale row gone)
 	assert "recomputed from 1 stored games" in out and "S-N +0.02000" in out and "the old rule (neutral) on the same rows" in out and "S-N +0.10000" in out
 	assert "neutral" in seen_rules and None in seen_rules
+
+
+def test_scorer_eval_reads_a_split_row(tmp_path, monkeypatch, capsys):
+	"""A split evaluation's row (evaluate.split_row: the old score columns "", score_own set): the line reads score_own,
+	the row is saved to eval_scorer/eval.csv before any line, the per-game fallbacks and types averaged (2026-11-22 19:23:
+	the first scorer eval's games were lost to row['score'] == '')."""
+	import contextlib
+
+	import campaign_model.evaluate as E
+	import campaign_model.scorer as Sc
+	from campaign_model.evaluate import SHOWN_ONLY
+
+	games = [{"score": 0.2, "players": 2, "replicate": 0, "arm": "own", "setup": 1, "eliminated": 0, "won": 0, "turn": 100, "fallback": 2, "types": {"MOVE": 60, "ARMY": 30, "END": 10}, "early_end": 3, "days_played": 20},
+		{"score": 0.4, "players": 3, "replicate": 1, "arm": "own", "setup": 1, "eliminated": 1, "won": 0, "turn": 50, "fallback": 0, "types": {"MOVE": 40, "END": 10}, "early_end": 1, "days_played": 10}]
+	row = {**{k: "" for k in SHOWN_ONLY}, "version": 5, "epoch": 3, "games": 2, "failed": 0, "score_own": 0.3, "score_own_se": 0.1, "per_game": games}
+	monkeypatch.setattr(E, "evaluate", lambda *a, **k: dict(row))
+	logged = []
+	monkeypatch.setattr(E, "log", lambda r, path, writer=None: logged.append(path))
+	monkeypatch.setattr(Sc, "served_state", lambda *a, **k: {})
+	ema = SimpleNamespace(applied=lambda: contextlib.nullcontext())
+	me = SimpleNamespace(model_lock=threading.Lock(), version=5, scorer_type_counts={MOVE: 999, ARMY: 999}, server=SimpleNamespace(set_model=lambda *a: None), battle=SimpleNamespace(pin_eval=lambda: 1),
+		scorer_ema=ema, model=None, scorer=None, scorer_scales=None, config=None, stop=None, scorer_updates=3, out=tmp_path, writer=W())
+	out = CampaignLearner._scorer_eval(me, "scorer")
+	text = capsys.readouterr().out
+	assert out is not None and logged and logged[0] == tmp_path / "eval_scorer" / "eval.csv"
+	assert "score 0.3000 +- 0.1000 over 2 games" in text and "2p 0.200 3p 0.400" in text and "fallbacks (a type it may not choose: the policy's own) 2 (0.0133; a game's mean 0.0100)" in text
+	assert "MOVE 0.667" in text and "ARMY 0.200" in text and "FAILURE" not in text
