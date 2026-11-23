@@ -666,6 +666,7 @@ ARM_SWITCHES = {
 	"Y1": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_net": True},
 	"F": {"recruit_offer": True, "move_plain_group": True, "charge_net": True},
 	"H": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_net": True, "hall_bonus": True},
+	"H2": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True},
 	"Y2": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_net": True, "hall_bonus": True, "hall_save": True},
 	"G": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True},
 }
@@ -2209,7 +2210,7 @@ class CampaignLearner:
 		self.scorer_critic_hash = critic_hash(self.critic)
 		self.scorer_frozen_hash = heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names)
 		del saved
-		before_batch2 = [n for n in self.scorer_frozen_names if n not in ("features.hall_bonus", "features.save_day_cost")]  # (batch 2's two scalars, frozen too: the set as it was, for the restarts' gate)
+		before_batch2 = [n for n in self.scorer_frozen_names if n not in ("features.hall_bonus", "features.save_day_cost", "features.force_loss")]  # (batch 2's two scalars, frozen too: the set as it was, for the restarts' gate)
 		print(f"campaign: stage scorer: frozen {f} tensors ({fp} parameters), hash {self.scorer_frozen_hash}; the set before batch 2: {len(before_batch2)} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), before_batch2)}; trainable {t} tensors ({tp} parameters) besides the scorer's {sum(p_.numel() for p_ in self.scorer.parameters())}; "
 			f"the critic's hash {self.scorer_critic_hash}; {'resumed at scorer update ' + str(self.scorer_updates) if self.scorer_updates else 'the step begins'}; scales {'frozen' if self.scorer_scales.frozen is not None else 'measuring'}; lr {float(getattr(config, 'scorer_lr', 1e-3)):g}", flush=True)
 
@@ -2528,15 +2529,23 @@ class CampaignLearner:
 		if self.evaluating():
 			time.sleep(5)
 			return False
-		arms = [a.strip() for a in str(getattr(self.config, "scorer_eval_arms", "") or "").split(",") if a.strip()]
-		todo = [a for a in arms if not CampaignLearner._played(self, a, 0)]
+		specs = [a.strip() for a in str(getattr(self.config, "scorer_eval_arms", "") or "").split(",") if a.strip()]
+
+		def parse(spec):  # ("ARM", "ARM@start" or "ARM@startxcount": the replicates start.. (count: eval_own_replicates unless given))
+			arm, _, rest = spec.partition("@")
+			start, _, count = rest.partition("x")
+			return arm, int(start or 0), int(count) if count else int(getattr(self.config, "eval_own_replicates", 1) or 1)
+
+		arms = [parse(a) for a in specs]
+		todo = [a for a in arms if not CampaignLearner._played(self, a[0], a[1])]
 		if not todo:
 			if not getattr(self, "scorer_eval_only_done", False):
-				print(f"campaign scorer eval-only: every arm played ({', '.join(arms)})", flush=True)
+				print(f"campaign scorer eval-only: every arm played ({', '.join(specs)})", flush=True)
 				self.scorer_eval_only_done = True
 			time.sleep(30)
 			return False
-		which = todo[0]
+		which, start, count = todo[0]
+		self.eval_only_rep = (start, count)
 		st = self.scorer_eval_state = getattr(self, "scorer_eval_state", None) or {}
 
 		def run():
@@ -2545,7 +2554,7 @@ class CampaignLearner:
 			except BaseException as error:  # noqa: BLE001 (a reading)
 				print(f"campaign: FAILURE: the eval-only arm {which} ({type(error).__name__}: {str(error)[:300]})", flush=True)
 
-		print(f"campaign scorer eval: starting the arm {which} ({', '.join(k for k, v in ARM_SWITCHES.get(which, {}).items() if v) or 'the prior alone'}), eval-only, {int(getattr(self.config, 'eval_own_replicates', 1) or 1)} replicates", flush=True)
+		print(f"campaign scorer eval: starting the arm {which} ({', '.join(k for k, v in ARM_SWITCHES.get(which, {}).items() if v) or 'the prior alone'}), eval-only, replicates {start}..{start + count - 1}", flush=True)
 		self.evaluation = threading.Thread(target=run, daemon=True, name="campaign-scorer-eval")
 		self.evaluation.start()
 		return False
@@ -2719,6 +2728,8 @@ class CampaignLearner:
 			elif bool(getattr(self.config, "scorer_eval_rp", False)) and which in ("R", "P"):  # (R r0, P r1, R r1, P r2, ...)
 				n = int((getattr(self, "scorer_eval_state", None) or {}).get("rp_n", 0) or 0)
 				replicate = n // 2 if which == "R" else (n + 1) // 2  # (its own eval.csv and eval_games.jsonl: paired only with its own kind's)
+			if bool(getattr(self.config, "scorer_eval_only", False)) and getattr(self, "eval_only_rep", None):  # (the eval-only line's arm@start)
+				replicate = int(self.eval_only_rep[0])
 			records = folder / f"records_v{version}"  # (e5 2026-11-22 19:4x: each game's TURN records and the weights it played, for a read of the seat's choices)
 			records.mkdir(parents=True, exist_ok=True)
 			if which == "prior":
@@ -2764,7 +2775,12 @@ class CampaignLearner:
 				"early_end": sum(1 for d in ds if d.action_type == end_t and d.today < 10), "days_played": days, **CampaignLearner._eval_columns(self, [d for d in game.decisions if d.kind in (turn, int(c.DecisionKind.EXCHANGE))], game, color)}
 
 		began = time.time()
-		row = evaluate.evaluate(self.config, self.server, self.battle, version=version, epoch=self.scorer_updates, stop=self.stop, model=name, per_game=per_game, replicate=replicate)
+		cfg = self.config
+		if bool(getattr(cfg, "scorer_eval_only", False)) and getattr(self, "eval_only_rep", None):  # (the arm's own replicate count)
+			from dataclasses import replace as _replace
+
+			cfg = _replace(cfg, eval_own_replicates=int(self.eval_only_rep[1]))
+		row = evaluate.evaluate(cfg, self.server, self.battle, version=version, epoch=self.scorer_updates, stop=self.stop, model=name, per_game=per_game, replicate=replicate)
 		if row is None:
 			return None
 		# (the row first, then the lines: a reading's error never loses the games; a split evaluation's score is

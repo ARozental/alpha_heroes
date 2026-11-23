@@ -373,6 +373,7 @@ class CustomFeatures(nn.Module):
 		# GARRISON_SWAP; each new option rare at the start: army_slot_priors, multi_priors_16)
 		self.army_within, self.army_swap, self.slot_default, self.slot_swap, self.slot_stay = zeros(), zeros(), zeros(), zeros(), zeros()
 		self.hall_bonus, self.save_day_cost = zeros(), zeros()  # (batch 2, e5 for the user 2026-11-23: hall_weights)
+		self.force_loss = zeros()  # (charge_linear, the user via e5 2026-11-23 09:45: force_loss_scale)
 		self.multi_split, self.multi_merge, self.multi_garrison = zeros(), zeros(), zeros()
 		# (deploy 85, the user 2026-11-16: "going in with a minus and going out is not (trainable bias from 0?)": GARRISON_SWAP's
 		# prior on the pure OUT rows, its own learned start from 0; garrison_out_rows, multi_garrison_out_start)
@@ -501,7 +502,7 @@ class CustomFeatures(nn.Module):
 			self.fight_sharpness, self.enemy_value, self.hero_value, self.danger_gain, self.meeting_gain, self.explore_gain, self.class_gain, self.travel_exponent,
 			self.end_coupling, self.travel_coupling, self.garrison_penalty, self.fort_gain, self.safety, self.trade_unlock, self.trade_cost, self.recruit_yes, self.visit_yes, self.select_pick, self.artifact_cost, self.multi_weight, self.give_all_cost, self.gather_risk, self.gather_cost, self.disband_cost, self.drop_scale, self.drop_sign, self.trade_waste,
 			self.recruit_all, self.recruit_hero, self.recruit_level, self.army_take, self.army_gather,
-			self.hall_bonus, self.save_day_cost,
+			self.hall_bonus, self.save_day_cost, self.force_loss,
 			self.army_within, self.army_swap, self.slot_default, self.slot_swap, self.slot_stay, self.multi_split, self.multi_merge, self.multi_garrison, self.multi_garrison_out, self.hero_table, self.town_bonus, self.chest_main_xp,
 			self.book_main, self.book_other,
 			self.swap_gain, self.swap_slot, self.last_swap,
@@ -687,6 +688,11 @@ class CustomFeatures(nn.Module):
 		day until the target is affordable, 0.5 at the start, 0..2): the save entry = the target's own BUILD prior + the
 		bonus - the cost x features.days_to_afford."""
 		return ft.bounded(self.hall_bonus, 0.0, 4.0, 2.0, CORRECTION_STEP), ft.bounded(self.save_day_cost, 0.0, 2.0, 0.5, CORRECTION_STEP)
+
+	def force_loss_scale(self):
+		"""(charge_linear) the logits a force buy pays a unit of (what its trades lose of Φ / the purchase's price): LINEAR in
+		that ratio (the user, 2026-11-23: no log scale on a loss), 3 at the start, 0..10."""
+		return ft.bounded(self.force_loss, 0.0, 10.0, 3.0, CORRECTION_STEP)
 
 	def army_take_value(self):
 		"""army_take's value in logits (a whole stack from a town's garrison into a hero there; 1.5 at the start)."""
@@ -1292,6 +1298,8 @@ class CustomFeatures(nn.Module):
 		"""What one unit of each resource is worth to us [B, R] (schema 12's resource_worth: a purchase short of resources
 		trades away what loses the least of it, AlphaMapAI's plan): VCMI's prices, the ones its market's offers come from
 		and Φ counts resources at."""
+		if getattr(self, "charge_linear_on", False):  # (charge_linear: the empire's own worth of a unit, so the agent sells what Φ loses least of)
+			return ft.marginal_worth(x, self)
 		return self.resource_price.unsqueeze(0).expand(x["g_day"].shape[0], -1)
 
 	def recruit_fit(self, x):
@@ -1993,7 +2001,7 @@ class PairBias(nn.Module):
 TAKE_LEAD_MARGIN = 1.0  # (config.take_best_leads: TAKE_BEST's lead over GIVE_ALL in starting preference, at least)
 EXCHANGE_CLOSE_START = 1.6  # (END's starting preference in an EXCHANGE decision: set from a fresh model's dialogs, 2026-11-18)
 
-ADDED = ("features.army_within", "features.army_swap", "features.slot_default", "features.slot_swap", "features.slot_stay", "features.swap_gain", "features.swap_slot", "features.last_swap", "features.multi_split", "features.multi_merge", "features.multi_garrison", "features.multi_garrison_out", "features.hero_table", "features.town_bonus", "features.chest_main_xp", "features.book_main", "features.book_other", "buy_book_reset", "recruit_target_reset", "features.move_discount", "features.safety", "features.trade_unlock", "features.trade_cost", "features.recruit_yes", "features.visit_yes", "features.select_pick", "features.artifact_cost", "features.meeting_gain", "features.multi_weight", "features.give_all_cost", "features.gather_risk", "features.gather_cost", "features.disband_cost", "features.drop_scale", "features.drop_sign", "features.trade_waste", "encode_tiles.unseen_exit", "features.night_gain", "features.nk_gain", "features.nk_gain_fallback", "features.nk_survival", "features.nk_risk", "features.nk_beta", "features.nk_beta_fallback", "features.nk_label_gain", "features.nk_label", "features.nk_follow_shift", "features.nk_follow", "features.adv_gain_shift", "features.adv_gain", "features.town_guard_shift", "features.town_guard", "features.build_income_gain", "features.build_production_gain", "features.build_prior_gain", "features.build_faction_bias", "features.build_economy", "features.exchange_close", "features.exchange_close_on", "features.take_leads_on", "features.hall_bonus", "features.save_day_cost")  # (2026-11-04: at 0, their starts: safety 6; TRADE's unlock 2, cost 0.5; YES at a dwelling, a guard, a quest 4; a selection's pick 3)
+ADDED = ("features.army_within", "features.army_swap", "features.slot_default", "features.slot_swap", "features.slot_stay", "features.swap_gain", "features.swap_slot", "features.last_swap", "features.multi_split", "features.multi_merge", "features.multi_garrison", "features.multi_garrison_out", "features.hero_table", "features.town_bonus", "features.chest_main_xp", "features.book_main", "features.book_other", "buy_book_reset", "recruit_target_reset", "features.move_discount", "features.safety", "features.trade_unlock", "features.trade_cost", "features.recruit_yes", "features.visit_yes", "features.select_pick", "features.artifact_cost", "features.meeting_gain", "features.multi_weight", "features.give_all_cost", "features.gather_risk", "features.gather_cost", "features.disband_cost", "features.drop_scale", "features.drop_sign", "features.trade_waste", "encode_tiles.unseen_exit", "features.night_gain", "features.nk_gain", "features.nk_gain_fallback", "features.nk_survival", "features.nk_risk", "features.nk_beta", "features.nk_beta_fallback", "features.nk_label_gain", "features.nk_label", "features.nk_follow_shift", "features.nk_follow", "features.adv_gain_shift", "features.adv_gain", "features.town_guard_shift", "features.town_guard", "features.build_income_gain", "features.build_production_gain", "features.build_prior_gain", "features.build_faction_bias", "features.build_economy", "features.exchange_close", "features.exchange_close_on", "features.take_leads_on", "features.hall_bonus", "features.save_day_cost", "features.force_loss")  # (2026-11-04: at 0, their starts: safety 6; TRADE's unlock 2, cost 0.5; YES at a dwelling, a guard, a quest 4; a selection's pick 3)
 # Parts added since, by prefix: a checkpoint without them loads them as a new model starts them, heads nothing the AI
 # reads depends on (their losses only: 2026-11-02, foresight.plan*, model_v2.plan_of) or layers whose output starts at 0
 # (2026-11-03: model_v2's pair_fight and move_fight, the fight features; 2026-11-04: its strength estimates' pair_strength,

@@ -129,7 +129,7 @@ class FreeHead(nn.Module):
 		}
 
 
-POLICY_ONLY_SCALARS = ("hall_bonus", "save_day_cost")  # (batch 2, 2026-11-23: CustomFeatures' scalars only the policy's decide reads)
+POLICY_ONLY_SCALARS = ("hall_bonus", "save_day_cost", "force_loss")  # (batch 2, 2026-11-23: CustomFeatures' scalars only the policy's decide reads)
 
 
 class Critic(nn.Module):

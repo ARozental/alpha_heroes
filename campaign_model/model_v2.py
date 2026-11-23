@@ -1185,7 +1185,13 @@ class CampaignModelV2(nn.Module):
 		# entry's views, the fixed prior (features.build_prior: its gold by value_logit, each faction's own bias), which
 		# the type's offer takes as MOVE's does
 		build_known = self.features.build_prior(x, known)
-		if getattr(self.features, "charge_net_on", False):  # (batch 1f as e5 set it for the user, 2026-11-23 08:4x: a force buy's entry = value_logit(its worth - trade_cost x the gold of worth its trades lose); the charge is that entry's difference from the entry without the trades)
+		if getattr(self.features, "charge_linear_on", False):  # (the user via e5, 2026-11-23 09:45: a force buy pays force_loss_scale x what its trades lose of Φ (stock_value, the empire's own) / the building's price, linear; the entry's worth as if affordable)
+			faction = vocab_index(x["t_faction"][:, :TO], c.FACTION_VOCAB)
+			cost = self.features.building_resources[faction]  # [B, TO, NB, R]
+			price = (cost * self.features.resource_price).sum(dim=-1).clamp(min=1.0)
+			lost = ft.trade_loss(x, self.features, cost) * x["build_short"][:, :TO].to(cost.dtype)
+			build_charge = self.features.force_loss_scale() * lost / price
+		elif getattr(self.features, "charge_net_on", False):  # (batch 1f as e5 set it for the user, 2026-11-23 08:4x: a force buy's entry = value_logit(its worth - trade_cost x the gold of worth its trades lose); the charge is that entry's difference from the entry without the trades)
 			build_charge = build_known - self.features.build_prior(x, known, lost=trade_cost * known.build_trade)
 		hall_on, save_on = getattr(self.features, "hall_bonus_on", False), getattr(self.features, "hall_save_on", False)
 		if hall_on or save_on:  # (batch 2, e5 for the user 2026-11-23: the hall chain's target + hall_bonus; a save entry = that + nothing traded - save_day_cost x the days to afford it)
@@ -1217,7 +1223,13 @@ class CampaignModelV2(nn.Module):
 			creature_i = vocab_index(x["t_available_creature"][:, :TO], c.CREATURE_VOCAB)
 			price_one = (self.features.creature_resources[creature_i] * self.features.resource_price).sum(dim=-1).clamp(min=1.0)
 			recruit_charge = (1.5 * trade_cost * known.recruit_trade / price_one)[..., None, None].expand_as(learned[A_.RECRUIT])
-		if getattr(self.features, "charge_net_on", False):  # (batch 1f, charge_net: value_logit(worth) - value_logit(worth - trade_cost x lost); lost is one creature's trades, where not one is affordable alone and the entry buys one)
+		if getattr(self.features, "charge_linear_on", False):  # (charge_linear: one creature's trades' loss of Φ / its price, linear; where not one is affordable alone)
+			creature_i = vocab_index(x["t_available_creature"][:, :TO], c.CREATURE_VOCAB)
+			cost = self.features.creature_resources[creature_i]  # [B, TO, LV, R]
+			price_one = (cost * self.features.resource_price).sum(dim=-1).clamp(min=1.0)
+			lost = ft.trade_loss(x, self.features, cost) * known.recruit_short.to(cost.dtype)
+			recruit_charge = (self.features.force_loss_scale() * lost / price_one)[..., None, None].expand_as(learned[A_.RECRUIT])
+		elif getattr(self.features, "charge_net_on", False):  # (batch 1f, charge_net: value_logit(worth) - value_logit(worth - trade_cost x lost); lost is one creature's trades, where not one is affordable alone and the entry buys one)
 			gross = ft.recruit_worth(x, self.features, known.recruit_short)
 			net = gross - (trade_cost * known.recruit_trade).unsqueeze(-1)
 			recruit_charge = (ft.value_logit(gross) - ft.value_logit(net))[..., None].expand_as(learned[A_.RECRUIT])

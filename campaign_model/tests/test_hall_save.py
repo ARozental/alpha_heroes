@@ -103,3 +103,42 @@ def test_the_critic_has_no_batch2_scalars_in_its_state():
 	assert not any("hall_bonus" in k or "save_day_cost" in k for k in keys)
 	bonus, cost = critic.body.features.hall_weights()
 	assert abs(float(bonus) - 2.0) < 1e-6 and abs(float(cost) - 0.5) < 1e-6
+
+
+def test_trade_loss_is_phi_exact_and_zero_without_a_shortfall():
+	from campaign_model.tests.test_scorer import _setup
+
+	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
+	xs = {k: torch.from_numpy(v) for k, v in x.items()}
+	t = policy.features
+	have = xs["g_resources"].clamp(min=0).float()
+	none = ft.trade_loss(xs, t, (have * 0.5).unsqueeze(1))  # (affordable: nothing traded)
+	assert torch.equal(none, torch.zeros_like(none))
+	cost = have.clone().unsqueeze(1)
+	cost[..., 6] = cost[..., 6] + 1000.0  # (1000 gold short)
+	lost = ft.trade_loss(xs, t, cost)
+	assert (lost >= 0).all()
+	with torch.no_grad():
+		t.force_loss.zero_()
+	assert abs(float(t.force_loss_scale()) - 3.0) < 1e-6
+
+
+def test_the_eval_only_arms_parse_their_replicates(tmp_path):
+	import json
+
+	from campaign_model.learner import CampaignLearner
+
+	folder = tmp_path / "eval_tilt_H"
+	folder.mkdir()
+	(folder / "eval_games.jsonl").write_text(json.dumps({"replicate": 0, "setup": 1}) + "\n")
+	started = []
+	me = SimpleNamespace(config=SimpleNamespace(scorer_eval_only=True, stage="scorer", scorer_eval_arms="H,H@3,X@4x2", eval_own_replicates=3), out=tmp_path, scorer_ema=object(), evaluating=lambda: False)
+	import threading
+
+	real = threading.Thread
+	threading.Thread = lambda target, daemon, name: SimpleNamespace(start=lambda: started.append(me.eval_only_rep))
+	try:
+		CampaignLearner._eval_only_tick(me)
+	finally:
+		threading.Thread = real
+	assert started == [(3, 3)]

@@ -1370,6 +1370,56 @@ def market_rates(x, t):
 	return give, get
 
 
+def marginal_worth(x, t):
+	"""(charge_linear, the user via e5 2026-11-23 09:45) what one more or one fewer unit of each resource is worth to Φ
+	now [B, R] (gold): its price x stock_marginal at our stock (1 up to the resource's threshold, falling toward
+	phi_stock_floor beyond it): the empire's own value of a unit, so resources held far beyond need sell first."""
+	held = x["g_resources"].clamp(min=0).float()
+	return t.resource_price * stock_marginal(held, stock_thresholds(x, t), t.phi_stock_floor)
+
+
+def trade_loss(x, t, cost):
+	"""(charge_linear) what Φ loses in the trades a purchase short of resources makes [...] (gold, never below 0), cost
+	[B, ..., R] the purchase's resources: AlphaMapAI's tradesFor mirrored (each resource short in turn, bought from the
+	spare resource that gives away the least worth a unit bought, marginal_worth x give / get, the spares depleted as
+	it goes; continuous lots), then Φ's change from it exactly: the stock_value of the units sold lost, less the
+	stock_value the units bought add, each at its price (empire.empire_value's resources part)."""
+	R = c.N_RESOURCES
+	shape = cost.shape
+	b = shape[0]
+	flat = cost.reshape(b, -1, R).float()
+	have = x["g_resources"].clamp(min=0).float()[:, None, :]  # [B, 1, R]
+	need = (flat - have).clamp(min=0.0)
+	spare = (have - flat).clamp(min=0.0)
+	give, get = market_rates(x, t)  # [B, R sold, R bought]
+	worth = marginal_worth(x, t)  # [B, R]
+	sold = torch.zeros_like(flat)
+	bought = torch.zeros_like(flat)
+	ids = torch.arange(R, device=flat.device)
+	for buy in range(R):
+		g, q = give[:, None, :, buy], get[:, None, :, buy]  # [B, 1, R sold]
+		unit = worth[:, None, :] * g / q  # [B, 1, R]: worth given away a unit bought
+		for _ in range(R - 1):
+			left = need[..., buy]
+			usable = (spare >= g) & (ids != buy) & (left > 0).unsqueeze(-1)
+			score = torch.where(usable, unit.expand_as(spare), torch.full_like(spare, float("inf")))
+			best = score.argmin(dim=-1, keepdim=True)
+			ok = torch.isfinite(score.gather(-1, best)).squeeze(-1)
+			rate = (g.expand_as(spare).gather(-1, best) / q.expand_as(spare).gather(-1, best)).squeeze(-1)  # units sold a unit bought
+			take = torch.minimum(left, spare.gather(-1, best).squeeze(-1) / rate) * ok
+			spare = spare.scatter_add(-1, best, -(take * rate).unsqueeze(-1))
+			sold = sold.scatter_add(-1, best, (take * rate).unsqueeze(-1))
+			need = need.clone()
+			need[..., buy] = left - take
+			bought[..., buy] = bought[..., buy] + take
+	threshold = stock_thresholds(x, t)[:, None, :]
+	held = have.expand_as(flat)
+	price = t.resource_price
+	out_ = ((stock_value(held, threshold, t.phi_stock_floor) - stock_value(held - sold, threshold, t.phi_stock_floor)) * price).sum(dim=-1)
+	in_ = ((stock_value(held + bought, threshold, t.phi_stock_floor) - stock_value(held, threshold, t.phi_stock_floor)) * price).sum(dim=-1)
+	return (out_ - in_).clamp(min=0.0).reshape(shape[:-1])
+
+
 def recruit_worth(x, t, cannot):
 	"""(config.recruit_offer, e5 for the user 2026-11-23 04:1x) what each RECRUIT entry buys, at Φ's own creature values
 	[B, TO, LV, N_RECRUIT_AMOUNTS] (gold of worth; the targets broadcast): its creatures x (cost + u), the worth Φ prices a

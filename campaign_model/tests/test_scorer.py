@@ -516,7 +516,8 @@ def test_batch1_switches_off_identical_and_on_only_their_tables():
 	policy.eval()
 	allowed = {"army_group": {"army_logp", "type_logp"}, "fight_group": {"move_logp", "type_logp"}, "recruit_same": {"recruit_logp", "type_logp"},
 		"army_return": {"army_logp", "multi_logp", "type_logp"}, "cast_bias": {"type_logp"}, "charge_ratio": {"build_logp", "recruit_logp", "type_logp"},
-		"charge_net": {"build_logp", "recruit_logp", "type_logp"}}
+		"charge_net": {"build_logp", "recruit_logp", "type_logp"},
+		"charge_linear": {"build_logp", "recruit_logp", "type_logp", "resource_worth"}}
 	with torch.no_grad():
 		base = policy(xs)
 	for name, may in allowed.items():
