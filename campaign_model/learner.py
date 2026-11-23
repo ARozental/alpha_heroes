@@ -897,6 +897,13 @@ class CampaignLearner:
 			# update's old log-probabilities are the copied policy's own)
 			copied = policy_from_critic(self.model, self.critic)
 			print(f"campaign: stage policy: the policy's shared layers set to the critic's, {copied} tensors; link_map at the identity", flush=True)
+			before = {n: float(b_) for n, b_ in self.model.features.named_buffers() if n.startswith(("empire_", "phi_")) and b_.numel() == 1}
+			self._ramp_no_town()  # (the copy brings the critic body's empire_/phi_ buffers, the checkpoint's: joint10p served v1913 at stock floor 1/3 against the run's 0.10 until update 1914's ramp; the run's values again, as served)
+			self._ramp_phi()
+			self._unit_rule()
+			mirror_empire(self.critic.body, self.model)
+			moved = {n: (v, float(getattr(self.model.features, n))) for n, v in before.items() if float(getattr(self.model.features, n)) != v}
+			print(f"campaign: stage policy: the run's Φ set again after the copy: {', '.join(f'{n} {a_:.4g} -> {b_:.4g}' for n, (a_, b_) in moved.items()) or 'nothing changed'}", flush=True)
 			if getattr(self, "heads_only", None) is not None:  # (the frozen set's hash after the copy: the run's own reference)
 				from . import heads_only
 
