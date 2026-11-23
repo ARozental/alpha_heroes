@@ -2360,14 +2360,17 @@ class CampaignLearner:
 
 		try:
 			allowed = allowed_types(self.scorer_type_counts)
-			gain = float(getattr(self, "scorer_gain", 0.0) or 0.0) if float(getattr(self.config, "scorer_entropy", 0.0) or 0.0) > 0 else 0.0  # (restart 2: the sampled policy's gain; 0 the argmax)
+			gain = float(getattr(self, "scorer_gain", 0.0) or 0.0) if float(getattr(self.config, "scorer_entropy", 0.0) or 0.0) > 0 else 0.0  # (restart 2: the sampled policy's gain, served as "scorer_sampled")
 			ema = getattr(self, "scorer_ema", None)
 			if ema is not None:  # (served from the averaged weights)
 				with ema.applied():
-					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, gain)
+					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, 0.0)
 			else:
-				state = served_state(self.model, self.scorer, self.scorer_scales, allowed, gain)
+				state = served_state(self.model, self.scorer, self.scorer_scales, allowed, 0.0)
 			self.server.set_model("scorer", self.version, state)
+			if gain > 0:  # (restart 2: the argmax "scorer" for the S arm and D days, the sampled policy "scorer_sampled" for E days)
+				state["gain"] = torch.as_tensor(float(gain), dtype=torch.float32)
+				self.server.set_model("scorer_sampled", self.version, state)
 			self.scorer_allowed = [c.ActionType(t).name for t in np.flatnonzero(allowed)]
 		except Exception as error:  # noqa: BLE001
 			print(f"campaign: FAILURE: the scorer not served ({type(error).__name__}: {str(error)[:200]})", flush=True)
@@ -2574,7 +2577,10 @@ class CampaignLearner:
 			for g in groups:  # (the game's map: with its seed in the name, a game played again after a restart is known; the de-duplication's key)
 				g["map"] = str(map_name)
 			arms = [a for _, _, a in found]
-			CampaignLearner._own_steps_in(self, [g for g, a in zip(groups, arms) if a == "D"])
+			for g, a in zip(groups, arms):
+				if a in "DE":
+					g["own_kind"] = a  # (restart 2: the own steps' kind, D the argmax's, E the sampled policy's)
+			CampaignLearner._own_steps_in(self, [g for g, a in zip(groups, arms) if a in "DE"])
 			folder = self.out / "arm_pairs"
 			folder.mkdir(exist_ok=True)
 			with (folder / f"{key}.pkl").open("wb") as f:
@@ -2595,8 +2601,9 @@ class CampaignLearner:
 		try:
 			from .scorer import allowed_types, gain_for_entropy, s_rows_inputs, served_entropy, served_parts
 
-			rows = [g["rows"][0] for g in own][:256] if own else [pool["decisions"][i] for i in np.asarray(pool["train"])[0::2][:256]]
-			self.scorer_gain_rows = "own" if own else "nk2"
+			e_rows = [g["rows"][0] for g in own if g.get("own_kind") == "E"]
+			rows = (e_rows or [g["rows"][0] for g in own] or [pool["decisions"][i] for i in np.asarray(pool["train"])[0::2]])[:256]
+			self.scorer_gain_rows = "own E" if e_rows else "own D" if own else "nk2"
 			allowed = torch.as_tensor(allowed_types(self.scorer_type_counts), dtype=torch.bool, device=self.device)
 			scale = torch.as_tensor(self.scorer_scales.scale(), dtype=torch.float32, device=self.device)
 			self.model.train(False)
@@ -2605,6 +2612,14 @@ class CampaignLearner:
 				scope = str(getattr(self.config, "scorer_entropy_scope", "types") or "types")
 				self.scorer_gain = float(gain_for_entropy(parts, target, scope=scope))
 				self.scorer_gain_entropy = float(served_entropy(*parts, self.scorer_gain, scope=scope).mean())
+				d_rows = [g["rows"][0] for g in own if g.get("own_kind") == "D"][:256]
+				if d_rows:  # (restart 2: END's margin under the argmax's top option on the update's D steps)
+					from .scorer import end_margins
+
+					margin, ok = end_margins(*served_parts(self.model, self.scorer, self.scorer_tap, s_rows_inputs(d_rows, self.device), scale, allowed))
+					m = margin[ok].float().cpu().numpy()
+					self.scorer_d_margin = (float(np.median(m)) if len(m) else float("nan"), float(1 - ok.float().mean()))
+			self.scorer_own_kinds = dict(Counter(g.get("own_kind", "?") for g in own))
 		except Exception as error:  # noqa: BLE001 (the gain kept as it was)
 			print(f"campaign: FAILURE: the sampled policy's gain ({type(error).__name__}: {str(error)[:200]})", flush=True)
 
@@ -2617,8 +2632,12 @@ class CampaignLearner:
 		days = {}
 		for r in rs:
 			days.setdefault(tuple(r[3][:3]), []).append(r)
-		return {"days": len(days), "steps_a_day": float(np.mean([len(v) for v in days.values()])), "total": float(np.mean([sum(r[0] for r in v) for v in days.values()])),
-			"army": sum(1 for r in rs if r[1] == int(c.ActionType.ARMY)) / len(rs)}
+		cap = int(getattr(self.config, "scorer_dcap", 0) or 0)
+		steps = [len(v) for v in days.values()]
+		mix = Counter(c.ActionType(r[1]).name if r[1] >= 0 else "?" for r in rs)
+		return {"days": len(days), "steps_a_day": float(np.mean(steps)), "total": float(np.mean([sum(r[0] for r in v) for v in days.values()])),
+			"army": sum(1 for r in rs if r[1] == int(c.ActionType.ARMY)) / len(rs), "capped": float(np.mean([n >= cap - 1 for n in steps])) if cap > 0 else float("nan"),
+			"mix": " ".join(f"{t} {n / len(rs):.2f}" for t, n in mix.most_common(4))}
 
 	def _phase21(self, avg):
 		"""(phase 2.1, the user 2026-11-22 21:06) each update: the play share's ramp (config.scorer_sday_share, +step an update;
@@ -2653,28 +2672,42 @@ class CampaignLearner:
 			if ph["guard_on"] and not was:
 				ph["own_factor"] *= 0.5
 				print(f"campaign scorer phase 2.1: GUARD: the never-seen held-out's same-day fit (averaged weights) 5-update mean {mean5:.4f} against its level {ph['level']:.4f} at this start (+{mean5 - ph['level']:.4f} > {getattr(self.config, 'scorer_guard_rise', 0.05)}): the own share halved (factor {ph['own_factor']:.3f}), the play ramp held", flush=True)
-			d, mday = CampaignLearner._day_stats(self, "D"), CampaignLearner._day_stats(self, "M")
+			d, eday, mday = CampaignLearner._day_stats(self, "D"), CampaignLearner._day_stats(self, "E"), CampaignLearner._day_stats(self, "M")
 			if d is not None:
 				ph["steps"] = (ph["steps"] + [d["steps_a_day"]])[-50:]
+				ph["capped"] = (ph.get("capped", []) + [d["capped"]])[-50:]
 			steps5 = float(np.mean(ph["steps"][-5:])) if ph["steps"] else float("nan")
+			capped5 = float(np.nanmean(ph.get("capped", [])[-5:])) if ph.get("capped") else float("nan")
 			free, loop = float(getattr(self.config, "scorer_sday_free", 0.25)), float(getattr(self.config, "scorer_sday_loop", 64.0))
+			dcap = int(getattr(self.config, "scorer_dcap", 0) or 0)
+			if dcap > 0:  # (restart 2's loop gate: D days at the cap under 0.2 of them and their steps under 48)
+				gate = capped5 == capped5 and capped5 < float(getattr(self.config, "scorer_dgate_capped", 0.2)) and steps5 == steps5 and steps5 < float(getattr(self.config, "scorer_dgate_steps", 48.0))
+			else:
+				gate = steps5 == steps5 and steps5 < loop
 			before = ph["share"]
-			if not ph["guard_on"] and (ph["share"] < free or (steps5 == steps5 and steps5 < loop)):
+			if not ph["guard_on"] and (ph["share"] < free or gate or dcap > 0):  # (past the free share with the D days capped: E days alone are what is added, D held below)
 				ph["share"] = min(1.0, ph["share"] + float(getattr(self.config, "scorer_sday_step", 0.01)))
-				if before < free <= ph["share"] and not (steps5 == steps5 and steps5 < loop):
+				if dcap <= 0 and before < free <= ph["share"] and not gate:
 					ph["share"] = max(before, free)  # (to the free cap, no further while the loop holds)
+			dmax = float(getattr(self.config, "scorer_dshare_max", 0.125))
+			split = 0.5 if (ph["share"] <= free or gate) else min(0.5, dmax / max(ph["share"], 1e-9))  # (the D days' share of the S-days: half and half, D held at dshare_max of player-days past the free share unless the gate holds)
+			ph["dsplit"] = split
 			shared = getattr(supply_module.SHARED, "sday_share", None)
 			if shared is not None:
 				shared.value = float(ph["share"])
+			shared_split = getattr(supply_module.SHARED, "dsplit", None)
+			if shared_split is not None:
+				shared_split.value = float(split)
 			ring = getattr(self, "scorer_own", None) or []
 			st = getattr(self, "scorer_own_stats", None) or {}
 			own_r = getattr(self, "scorer_own_last_read", {}) or {}
-			fmt = lambda x: "none yet" if x is None else f"{x['days']} days, {x['steps_a_day']:.1f} TURN steps a day, ARMY {x['army']:.3f}, the day's total {x['total']:+.4f}"  # noqa: E731
-			print(f"campaign scorer phase 2.1: S-day {fmt(d)} | M-day {fmt(mday)}; the play share {before:.3f} -> {ph['share']:.3f} (S-day steps a day, 5-update mean {steps5:.1f}; free to {free}, past it under {loop:.0f}); "
-				f"the own share supplied {getattr(self, 'scorer_own_last', 0)} pairs this update (factor {ph['own_factor']:.3f}), the ring {len(ring)} (held out {len(getattr(self, 'scorer_own_held', []) or [])}), distinct army states {st.get('distinct', 0) / max(st.get('steps', 0), 1):.2f}; "
-				f"the own-step ruler unexplained {own_r.get('unexplained', float('nan')):.4f} same-day {own_r.get('sameday_unexplained', float('nan')):.4f}; "
-				+ (f"the sampled policy's gain {getattr(self, 'scorer_gain', 0.0):.4g} (entropy {getattr(self, 'scorer_gain_entropy', float('nan')):.3f} on the {getattr(self, 'scorer_gain_rows', '?')} rows, target {getattr(self.config, 'scorer_entropy', 0)}); " if float(getattr(self.config, "scorer_entropy", 0.0) or 0.0) > 0 else "the served scorer the argmax; ")
-				+ f"the guard: same-day fit (averaged) {fit:.4f}, 5-update mean {mean5:.4f}, level {ph['level'] if ph['level'] is not None else float('nan'):.4f}{' GUARD ON' if ph['guard_on'] else ''}; the critic's hash {critic_hash(self.critic) == self.scorer_critic_hash}, the frozen set unchanged {heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names) == self.scorer_frozen_hash}", flush=True)
+			fmt = lambda x, k: "none yet" if x is None else f"{x['days']} days, {x['steps_a_day']:.1f} TURN steps a day" + (f" (at the cap {x['capped']:.2f})" if k == "D" and x["capped"] == x["capped"] else "") + f", types {x['mix']}, the day's total {x['total']:+.4f}"  # noqa: E731
+			dm = getattr(self, "scorer_d_margin", (float("nan"), float("nan")))
+			print(f"campaign scorer phase 2.1: D {fmt(d, 'D')}; END's margin under the top {dm[0]:.4f} (END the top on {dm[1]:.2f} of D steps) | E {fmt(eday, 'E')}; the gain {getattr(self, 'scorer_gain', 0.0):.4g}, the type's entropy {getattr(self, 'scorer_gain_entropy', float('nan')):.3f} on the {getattr(self, 'scorer_gain_rows', '?')} rows (target {getattr(self.config, 'scorer_entropy', 0)}) | M {fmt(mday, 'M')}; "
+				f"the play share {before:.3f} -> {ph['share']:.3f}, D's part of it {split:.3f} (the D gate: capped 5-update {capped5:.2f}, steps {steps5:.1f}: {'PASSED' if gate else 'not yet'}); "
+				f"the own steps this update {getattr(self, 'scorer_own_last', 0)} by kind {getattr(self, 'scorer_own_kinds', {})} (factor {ph['own_factor']:.3f}), the ring {len(ring)} (held out {len(getattr(self, 'scorer_own_held', []) or [])}), distinct army states {st.get('distinct', 0) / max(st.get('steps', 0), 1):.2f}; "
+				f"the own-step ruler unexplained {own_r.get('unexplained', float('nan')):.4f} same-day {own_r.get('sameday_unexplained', float('nan')):.4f} ARMY {own_r.get('unexplained_army', float('nan')):.4f}; "
+				f"the guard: same-day fit (averaged) {fit:.4f}, 5-update mean {mean5:.4f}, level {ph['level'] if ph['level'] is not None else float('nan'):.4f}{' GUARD ON' if ph['guard_on'] else ''}; the critic's hash {critic_hash(self.critic) == self.scorer_critic_hash}, the frozen set unchanged {heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names) == self.scorer_frozen_hash}", flush=True)
 			w = self.writer
 			w.add_scalar("scorer/phase_play_share", float(ph["share"]), self.version)
 			if d is not None:

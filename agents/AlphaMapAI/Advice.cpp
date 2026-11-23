@@ -323,6 +323,8 @@ void AlphaMapAI::initAdvice()
 	armRng.seed(std::stoull(adviceEnvironment("ALPHA_MAP_ARM_SEED", "0")) * 1000003ULL + static_cast<uint64_t>(playerID.getNum()) * 7919ULL + 17ULL);
 	armArms = adviceEnvironment("ALPHA_MAP_ARM_ARMS", "SRN");
 	armSdayShare = std::stod(adviceEnvironment("ALPHA_MAP_ARM_SDAY_SHARE", "-1"));
+	armDsplit = std::stod(adviceEnvironment("ALPHA_MAP_ARM_DSPLIT", "0.5"));
+	armDcap = std::max(0, std::stoi(adviceEnvironment("ALPHA_MAP_ARM_DCAP", "0")));
 	{
 		std::stringstream types(adviceEnvironment("ALPHA_MAP_ARM_TYPES", ""));
 		std::string item;

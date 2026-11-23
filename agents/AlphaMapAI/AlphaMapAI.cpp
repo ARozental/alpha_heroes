@@ -594,23 +594,25 @@ void AlphaMapAI::refreshArmDay()
 	if(today == armDay)
 		return;
 	armDay = today;
-	const bool dayKinds = armArms.find('D') != std::string::npos || armArms.find('M') != std::string::npos;
+	const bool dayKinds = armArms.find_first_of("DME") != std::string::npos;
 	const bool armToday = (today + playerID.getNum()) % armEvery == 0;
 	if(dayKinds && armToday) // (the kind first, among the mask's letters: a day kind from the day's first decision on)
 	{
 		char kind = armArms[std::uniform_int_distribution<size_t>(0, armArms.size() - 1)(armRng)];
-		if(armSdayShare >= 0 && armArms.find('D') != std::string::npos) // (phase 2.1's play share: an S-day at that chance, else the others alike)
+		const bool hasD = armArms.find('D') != std::string::npos, hasE = armArms.find('E') != std::string::npos;
+		if(armSdayShare >= 0 && (hasD || hasE)) // (phase 2.1's play share: an S-day at that chance (D or E, armDsplit), else the others alike)
 		{
 			std::string rest;
 			for(const char k : armArms)
-				if(k != 'D')
+				if(k != 'D' && k != 'E')
 					rest += k;
 			const bool sday = std::uniform_real_distribution<double>(0.0, 1.0)(armRng) < armSdayShare;
-			kind = sday || rest.empty() ? 'D' : rest[std::uniform_int_distribution<size_t>(0, rest.size() - 1)(armRng)];
+			const char scorerDay = hasD && hasE ? (std::uniform_real_distribution<double>(0.0, 1.0)(armRng) < armDsplit ? 'D' : 'E') : hasD ? 'D' : 'E';
+			kind = sday || rest.empty() ? scorerDay : rest[std::uniform_int_distribution<size_t>(0, rest.size() - 1)(armRng)];
 		}
-		if(kind == 'D' || kind == 'M')
+		if(kind == 'D' || kind == 'M' || kind == 'E')
 		{
-			dayKind = kind == 'D' ? 3 : 4;
+			dayKind = kind == 'D' ? 3 : kind == 'M' ? 4 : 5;
 			dayKindDate = today;
 			armAt = -1;
 		}
@@ -629,7 +631,7 @@ bool AlphaMapAI::sdayStep()
 	if(armEvery <= 0)
 		return false;
 	refreshArmDay();
-	return dayKind == 3 && dayKindDate == cb->getDate(Date::DAY);
+	return (dayKind == 3 || dayKind == 5) && dayKindDate == cb->getDate(Date::DAY);
 }
 
 Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & advice, const std::optional<PlanTargets> & plan, const std::vector<std::pair<int, int>> & accept)
@@ -639,7 +641,7 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 	if(armEvery > 0 && decision.kind == DecisionKind::TURN)
 	{
 		const int today = cb->getDate(Date::DAY);
-		const bool dayKinds = armArms.find('D') != std::string::npos || armArms.find('M') != std::string::npos;
+		const bool dayKinds = armArms.find_first_of("DME") != std::string::npos;
 		refreshArmDay();
 		if(dayKindDate == today && dayKind >= 3)
 			arm = dayKind == 4 && !advice ? -1 : dayKind; // (an M step without the advice in this state: not one)
@@ -682,7 +684,7 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 				std::scoped_lock lock(inferenceMutex);
 				if(!inference)
 					throw std::runtime_error("no model");
-				version = inference->request(arm == 0 || arm == 3 ? std::string("scorer") : modelName, 1, inputs, reply);
+				version = inference->request(arm == 0 || arm == 3 ? std::string("scorer") : arm == 5 ? std::string("scorer_sampled") : modelName, 1, inputs, reply);
 				break;
 			}
 			catch(const std::exception & e)
@@ -755,6 +757,13 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 			choice.cell = advice->cell;
 			choice.logp = 0;
 		}
+		bool capped = false;
+		if(arm == 3 && armDcap > 0 && decisionsToday >= armDcap - 1) // (a D day's cap: its armDcap-th TURN decision ends the day, flagged)
+		{
+			choice = Choice();
+			choice.type = static_cast<int>(ActionType::END);
+			capped = true;
+		}
 		Record entry;
 		entry.day = cb->getDate(Date::DAY);
 		entry.kind = static_cast<int>(decision.kind);
@@ -767,7 +776,7 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 			entry.flags |= RECORD_ADVICE | (adviceFallback ? RECORD_FALLBACK : 0);
 		}
 		if(arm >= 0)
-			entry.flags |= arm == 0 ? RECORD_ARM_S : arm == 1 ? RECORD_ARM_R : arm == 2 ? RECORD_ARM_N : arm == 3 ? RECORD_ARM_SDAY : RECORD_ARM_MDAY;
+			entry.flags |= (arm == 0 ? RECORD_ARM_S : arm == 1 ? RECORD_ARM_R : arm == 2 ? RECORD_ARM_N : arm == 3 ? RECORD_ARM_SDAY : arm == 4 ? RECORD_ARM_MDAY : RECORD_ARM_EDAY) | (capped ? RECORD_ARM_DCAP : 0);
 		if(plan)
 		{
 			entry.plan = plan;

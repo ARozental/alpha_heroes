@@ -144,6 +144,8 @@ constexpr uint32_t RECORD_ARM_R = 512; // ... a uniformly random legal option pl
 constexpr uint32_t RECORD_ARM_N = 1024; // ... Nullkiller2's advised option played (the null arm)
 constexpr uint32_t RECORD_ARM_SDAY = 2048; // (ALPHA_MAP_ARM_ARMS "D") the S-day arm: the scorer's top option at every TURN decision of that player's day
 constexpr uint32_t RECORD_ARM_MDAY = 4096; // (ALPHA_MAP_ARM_ARMS "M") the M-day arm: Nullkiller2's advice at every TURN decision of that player's day
+constexpr uint32_t RECORD_ARM_EDAY = 8192; // (ALPHA_MAP_ARM_ARMS "E", restart 2) the E-day arm: the served sampled scorer ("scorer_sampled") at every TURN decision of the day
+constexpr uint32_t RECORD_ARM_DCAP = 16384; // (ALPHA_MAP_ARM_DCAP) a D day's decision turned into END: the day's cap reached
 constexpr uint32_t RECORD_PARTNER = 128; // (ALPHA_MAP_TEACHER_PAIRS) the teacher's next TURN record after one the day's draw kept: the move scorer's s' (campaign_model/scorer.py)
 constexpr uint32_t RECORD_HUMAN = 32; // a human player's decision (Recorder.cpp), recorded as a teacher's: its choice the player's
 
@@ -401,7 +403,9 @@ class AlphaMapAI : public CAdventureAI
 	// served scorer's top option (asked of "scorer", never the advice), M Nullkiller2's advice, each record flagged
 	// RECORD_ARM_SDAY / RECORD_ARM_MDAY; an S, R or N kind is one decision at armAt, as before. Without D and M the draw is
 	// the old one, its stream unchanged)
-	int dayKind = -1; // (3 D, 4 M; -1 none)
+	int dayKind = -1; // (3 D, 4 M, 5 E; -1 none)
+	double armDsplit = 0.5; // (ALPHA_MAP_ARM_DSPLIT, restart 2: an S-day is a D day (the argmax) at this chance, else an E day (the sampled scorer), with both in the mask)
+	int armDcap = 0; // (ALPHA_MAP_ARM_DCAP: a D day ends at its armDcap-th TURN decision, the forced END flagged RECORD_ARM_DCAP; 0 no cap)
 	size_t dayArm = 0; // (with the day kinds: the S, R or N kind drawn for the day's one arm decision)
 	double armSdayShare = -1; // (ALPHA_MAP_ARM_SDAY_SHARE, phase 2.1: an arm day is an S-day at this chance, else one of the mask's other letters uniformly; < 0: every letter alike)
 	void refreshArmDay(); // (the day's arm draw, once a day: before the advice is asked, so an S-day step asks no advisor)

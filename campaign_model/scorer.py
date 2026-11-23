@@ -529,7 +529,7 @@ def ratios(pred, scaled, valid, mean, kind, types=None, games=None, boot=0):
 			vals = [r.get(key, float("nan")) for r in per]
 			out[key] = float(np.nanmean(vals)) if any(v == v for v in vals) else float("nan")
 	if types is not None:
-		for label, sel in (("move", types == int(c.ActionType.MOVE)), ("travel", types == int(c.ActionType.TRAVEL)), ("other", (types != int(c.ActionType.MOVE)) & (types != int(c.ActionType.TRAVEL)))):
+		for label, sel in (("move", types == int(c.ActionType.MOVE)), ("travel", types == int(c.ActionType.TRAVEL)), ("army", types == int(c.ActionType.ARMY)), ("other", (types != int(c.ActionType.MOVE)) & (types != int(c.ActionType.TRAVEL)))):
 			if sel.sum() >= 4:
 				out["unexplained_" + label] = ratios(pred[sel], scaled[sel], valid[sel], mean, kind[sel])["unexplained"]
 	if games is not None and boot > 0 and len(set(games)) > 1:
@@ -673,7 +673,7 @@ def finite(x):
 
 # ---- phase 2: the scorer's top option, served (e5 for the user, 2026-11-22 14:14) ----
 
-ARM_FLAGS = {"S": 256, "R": 512, "N": 1024, "D": 2048, "M": 4096}  # (AlphaMapAI.h RECORD_ARM_*: the measurement arm a record played; D, M the day kinds, every TURN decision of a player's day)
+ARM_FLAGS = {"S": 256, "R": 512, "N": 1024, "D": 2048, "M": 4096, "E": 8192}  # (AlphaMapAI.h RECORD_ARM_*: the measurement arm a record played; D, M the day kinds, every TURN decision of a player's day)
 ALLOWED_MIN_ROWS = 500  # (a type in the argmax only with this many NK2 pairs trained on: TRAVEL and the unseen types out)
 END_SHARE = 0.10  # (the belly credit's end share)
 
@@ -777,6 +777,20 @@ def sampled_logits(out, type_score, legal, tables, gain):
 	centred = torch.where(legal, s_t - mean, torch.zeros_like(s_t))
 	type_logp = torch.where(finite, torch.log_softmax(torch.where(finite, prior_t + gain * centred, neg(prior_t)), dim=1), prior_t)
 	return type_logp, new_tables
+
+
+def end_margins(out, type_score, legal, tables):
+	"""[N] the argmax's top option's score less END's (types and the scored tables' best entries, as sampled_logits' gain 0),
+	on the rows where END is legal-and-allowed and not the top; and [N] bool those rows."""
+	neg = lambda t: torch.full_like(t, float("-inf"))  # noqa: E731
+	cand = torch.where(legal, type_score, neg(type_score))
+	for t, (es, el, key) in tables.items():
+		v = torch.where(el, type_score[:, t : t + 1] + es, neg(es))
+		cand[:, t] = torch.where(legal[:, t], v.max(dim=1).values, neg(type_score[:, t]))
+	top_val, top = cand.max(dim=1)
+	end = int(c.ActionType.END)
+	ok = torch.isfinite(cand[:, end]) & (top != end)
+	return (top_val - cand[:, end]), ok
 
 
 def served_entropy(out, type_score, legal, tables, gain, scope="all"):

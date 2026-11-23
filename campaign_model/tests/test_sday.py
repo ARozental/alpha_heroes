@@ -109,7 +109,7 @@ def test_sampled_gain_set_on_own_rows(monkeypatch):
 		model=SimpleNamespace(train=lambda flag: None), scorer=None, scorer_tap=None, scorer_ema=SimpleNamespace(applied=lambda: contextlib.nullcontext()))
 	own = [{"rows": [d(3, i, ARMY, ARM_SDAY)]} for i in range(5)]
 	CampaignLearner._set_gain(me, own, None)
-	assert me.scorer_gain == 1.0 and me.scorer_gain_rows == "own" and seen["n"] == 5
+	assert me.scorer_gain == 1.0 and me.scorer_gain_rows == "own D" and seen["n"] == 5  # (no E rows: the own rows as they are)
 	pool = {"decisions": [d(3, i, MOVE, 0) for i in range(8)], "train": np.arange(8)}
 	CampaignLearner._set_gain(me, [], pool)
 	assert me.scorer_gain_rows == "nk2" and seen["n"] == 4  # (the pairs' s rows: every other trained row)
@@ -149,3 +149,33 @@ def test_optimizers_step_both():
 	assert float(a) == 0.0 and float(b2) == 0.0
 	opt.zero_grad()
 	assert a.grad is None and b2.grad is None
+
+
+def test_restart2_split_gate_and_names(monkeypatch):
+	"""(restart 2) with D days capped (scorer_dcap 64): the share rises past 0.25 with D held at 0.125 of player-days
+	(split 0.125 / share) while the D gate (capped < 0.2, steps < 48) fails, half and half once it holds; the served
+	"scorer" the argmax (gain 0) and "scorer_sampled" the gain."""
+	from battle_model import supply as supply_module
+
+	import campaign_model.heads_only as H
+
+	shared = SimpleNamespace(sday_share=SimpleNamespace(value=-1.0), dsplit=SimpleNamespace(value=0.5))
+	monkeypatch.setattr(supply_module, "SHARED", shared)
+	monkeypatch.setattr(S, "critic_hash", lambda critic: "h")
+	monkeypatch.setattr(H, "tensors_hash", lambda state, names: "f")
+	cfg = SimpleNamespace(scorer_sday_share=0.24, scorer_sday_step=0.01, scorer_sday_free=0.25, scorer_sday_loop=64.0, scorer_guard_rise=0.05, scorer_dcap=64, scorer_dgate_capped=0.2, scorer_dgate_steps=48.0, scorer_dshare_max=0.125, scorer_entropy=0.5)
+	day_rows = lambda kind_steps: [(0.0, ARMY, False, ("m", "RED", day, i), False, i, 1) for day in range(4) for i in range(kind_steps)]  # noqa: E731
+	me = SimpleNamespace(config=cfg, scorer_arm={"D": day_rows(63), "E": day_rows(10), "M": []}, writer=W(), version=1, critic=None, scorer_critic_hash="h", model=SimpleNamespace(state_dict=lambda: {}), scorer_frozen_names=[], scorer_frozen_hash="f")
+	for _ in range(5):
+		CampaignLearner._phase21(me, {"sameday_unexplained": 0.7})
+	assert me.scorer_phase["share"] > 0.25 and abs(shared.dsplit.value - 0.125 / me.scorer_phase["share"]) < 1e-9  # (every D day at the cap: the gate fails, D held at 0.125)
+	me.scorer_arm["D"] = day_rows(30)
+	for _ in range(6):
+		CampaignLearner._phase21(me, {"sameday_unexplained": 0.7})
+	assert shared.dsplit.value == 0.5  # (the gate holds: half and half)
+	served = {}
+	me2 = SimpleNamespace(config=cfg, scorer_type_counts={}, scorer_gain=3.0, scorer_ema=None, model=None, scorer=None, scorer_scales=None, version=7, server=SimpleNamespace(set_model=lambda name, v, state: served.__setitem__(name, float(state["gain"]))))
+	monkeypatch.setattr(S, "allowed_types", lambda counts: np.ones(14, bool))
+	monkeypatch.setattr(S, "served_state", lambda model, scorer, scales, allowed, gain=0.0: {"gain": __import__("torch").as_tensor(float(gain))})
+	CampaignLearner._serve_scorer(me2)
+	assert served == {"scorer": 0.0, "scorer_sampled": 3.0}

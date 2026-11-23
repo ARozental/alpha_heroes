@@ -516,6 +516,14 @@ class CampaignConfig:
 	# with a table's entries, met the target through MOVE's entries and left the type near-certain: the loop stayed), or
 	# "all" (the type's plus each table's the scorer tells apart)
 	scorer_entropy_scope: str = "types"
+	# (restart 2, e5 for the user 2026-11-22 21:5x) a D day (the argmax: the probe of the scorer's worst overestimates) ends
+	# at its scorer_dcap-th TURN decision (forced, flagged; 0 no cap); the loop gate: the share of D days at the cap (a
+	# 5-update mean) under scorer_dgate_capped and their mean steps under scorer_dgate_steps; past scorer_sday_free the
+	# D days held at scorer_dshare_max of player-days (E days the rest) unless the gate holds
+	scorer_dcap: int = 0
+	scorer_dgate_capped: float = 0.2
+	scorer_dgate_steps: float = 48.0
+	scorer_dshare_max: float = 0.125
 	scorer_eval_hold_arms: bool = True  # (no new measurement game starts while a scorer eval plays: the PC's cores)
 	# The credit of four points (e5 for the user, 2026-11-19: "we want to at the very least ensure an average effect for
 	# each 2/5/7/end day points"): each horizon's credit (the share's real change less its baseline, mixed with the log
