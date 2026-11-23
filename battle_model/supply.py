@@ -472,6 +472,9 @@ class Shared:
 		# Eval games waiting for memory (evaluate.py): no training game starts here meanwhile, or the training's took each
 		# freed GB first and eval 53's 48 games waited 17 minutes without one starting (2026-11-01 15:20-15:37 CST)
 		self.eval_waiting = ctx.Value("i", 0, lock=False)
+		# (the move scorer's evals, e5 2026-11-22: the PC short of cores while one plays) no new campaign (measurement) game
+		# starts while it is set; the NK2 generators and the games playing go on
+		self.hold_campaign = ctx.Value("i", 0, lock=False)
 		self.ceilings = dict(ceilings)  # kind -> games of it at once on this machine
 		self.local = {kind: ctx.Value("i", 0, lock=False) for kind in ceilings}  # playing here now
 		# (campaign.nk2_client_cpus) which of the list's CPUs a local NK2 game holds now: claimed when a game is placed here,
@@ -511,6 +514,8 @@ class Games(IterableDataset):
 		"""("here", None), ("remote", connection) or None (nothing free now): local first, then a remote slot."""
 		shared, kind = self.shared, self.kind
 		if (self.run_dir / "drain").exists():  # (runtime/drain_restart.sh: the games playing finish, no new one starts)
+			return None
+		if kind == "campaign" and getattr(shared, "hold_campaign", None) is not None and shared.hold_campaign.value:
 			return None
 		with shared.lock:
 			# (while an eval game waits for memory only a kind's last game starts: memory_allows' LAST_GAME_GB, so the

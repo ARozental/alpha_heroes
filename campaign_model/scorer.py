@@ -136,6 +136,35 @@ def neutral_adjust(today):
 	return adjust
 
 
+LAST_INPUTS = ("g_last_type", "g_last_index", "g_last_changed", "g_decisions_today")  # (the previous action's inputs and the day's count)
+
+
+def carry_adjust(pool, names=LAST_INPUTS):
+	"""(rule "carry", e5 for the user, 2026-11-22 18:2x) pool_states' adjust: every row its own recorded previous-action
+	inputs, but a same-day pair's s' row s's (LAST_INPUTS copied from s): the action's identity hidden as the neutral
+	rule hides it, s exactly as recorded. A next-day pair's s' keeps its own (a day's first decision, truly)."""
+	from .records import decode_fields
+
+	train = np.asarray(pool["train"])
+	days = np.array([d.day for d in pool["decisions"]])
+	rec = decode_fields(pool["decisions"], LAST_INPUTS)
+	src = np.arange(len(pool["decisions"]))
+	same = days[train[1::2]] == days[train[0::2]]
+	src[train[1::2][same]] = train[0::2][same]
+	values = {n: np.asarray(rec[n])[src] for n in names}
+	cache = {}
+
+	def adjust(rows, x):
+		x = dict(x)
+		idx = np.asarray(rows)
+		for n in names:
+			v = torch.as_tensor(values[n][idx], device=x[n].device)
+			x[n] = v.to(x[n].dtype).reshape(x[n].shape)
+		return x
+
+	return adjust
+
+
 def pool_today(pool):
 	"""[m] each row's g_decisions_today for neutral_adjust: a pair's s' row takes its s row's (its pair's first trained
 	row, train[2j] / train[2j + 1]), every other row its own (Decision.today: the TURN decisions earlier that day)."""
@@ -145,14 +174,27 @@ def pool_today(pool):
 	return today
 
 
-def critic_targets(critic, pool, device, config):
+def critic_targets(critic, pool, device, config, rule=None):
 	"""The pairs' 15 raw targets [P, OUTPUTS] (float64) and their validity [P, OUTPUTS] from the frozen critic read at
-	every row with the neutral inputs (pool_states with pool["adjust"]: eager, no graph, no card cache), no gradient."""
+	every row with the previous action's inputs by rule (config.scorer_target_rule unless given): "neutral" (a day's
+	first decision's values on every row, the day's count s's), "carry" (carry_adjust: s as recorded, s' given s's) or
+	"recorded" (the rows as they are: the action shows, the reading's calibration reference); pool_states with
+	pool["adjust"]: eager, no graph, no card cache; no gradient."""
 	from .labels import GROWTH_CAP, PHI_FLOOR
 	from .train import critic_outputs, pool_states
 
 	pool = dict(pool)
-	pool["adjust"] = neutral_adjust(pool_today(pool))
+	rule = rule or str(getattr(config, "scorer_target_rule", "neutral") or "neutral")
+	if rule == "neutral":
+		pool["adjust"] = neutral_adjust(pool_today(pool))
+	elif rule == "carry":
+		pool["adjust"] = carry_adjust(pool)
+	elif rule == "carry_last":  # (the reading's split: only the previous action's three inputs carried, s' keeps its own day's count)
+		pool["adjust"] = carry_adjust(pool, LAST_INPUTS[:3])
+	elif rule == "carry_today":  # (only the day's count carried: s' keeps its own previous action)
+		pool["adjust"] = carry_adjust(pool, LAST_INPUTS[3:])
+	elif rule != "recorded":
+		raise ValueError(f"scorer_target_rule {rule!r}: neutral, carry or recorded")
 	with torch.no_grad():
 		t, hidden, phi, _, m, _ = pool_states(critic, pool, device, config, players=True, chunk=int(getattr(config, "critic_take_chunk", 256) or 256))
 		out = critic_outputs(critic, hidden, phi, t["rivals"], t["mask"], t["share_logit"].float())

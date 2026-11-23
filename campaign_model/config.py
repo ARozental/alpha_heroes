@@ -479,7 +479,11 @@ class CampaignConfig:
 	# (eval_own_set, eval_own_replicates): the prior-only start policy (scorer_eval_prior's, the path's baseline) once,
 	# then the served scorer at once and every scorer_eval_every scorer updates; 0 = none
 	scorer_eval_every: int = 0
+	# (e5 for the user, 2026-11-22 18:2x) the previous action's inputs at the pairs' critic reads (scorer.critic_targets):
+	# "neutral" (a first decision's values everywhere), "carry" (s as recorded, s' given s's), "recorded"
+	scorer_target_rule: str = "neutral"
 	scorer_eval_prior: str = ""
+	scorer_eval_hold_arms: bool = True  # (no new measurement game starts while a scorer eval plays: the PC's cores)
 	# The credit of four points (e5 for the user, 2026-11-19: "we want to at the very least ensure an average effect for
 	# each 2/5/7/end day points"): each horizon's credit (the share's real change less its baseline, mixed with the log
 	# growth's by today's w(day)), and the end's (the week of V_end, labels.end_advantages), each standardized over the

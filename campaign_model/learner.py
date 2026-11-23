@@ -2355,11 +2355,18 @@ class CampaignLearner:
 			return
 
 		def run():
+			from battle_model import supply as supply_module
+
+			held = getattr(supply_module.SHARED, "hold_campaign", None) if bool(getattr(self.config, "scorer_eval_hold_arms", True)) else None
+			if held is not None:  # (the measurement games held for the eval's length: the PC short of cores; e5 2026-11-22)
+				held.value = 1
 			try:
 				CampaignLearner._scorer_eval(self, which)
 			except BaseException as error:  # noqa: BLE001 (a reading: never the run's end)
 				print(f"campaign: FAILURE: the scorer's eval ({which}) ({type(error).__name__}: {str(error)[:300]})", flush=True)
 			finally:
+				if held is not None:
+					held.value = 0
 				if which == "prior":
 					st["prior_done"] = True
 				else:
