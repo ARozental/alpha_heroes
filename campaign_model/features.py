@@ -1378,6 +1378,9 @@ def marginal_worth(x, t):
 	return t.resource_price * stock_marginal(held, stock_thresholds(x, t), t.phi_stock_floor)
 
 
+ARMY_GATE_DANGER = 0.1  # (H6's gate, replay only: a town whose garrison alone faces a danger above this needs troops back)
+
+
 def force_charge(t, ratio):
 	"""(charge_linear) a force buy's charge in logits from its ratio (Φ's trade loss / the purchase's price): linear,
 	force_loss_scale x ratio; with force_loss_convex (e5's grid, 2026-11-23 10:4x) scale x ratio x (1 + ratio): small

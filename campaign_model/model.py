@@ -1218,7 +1218,13 @@ class CustomFeatures(nn.Module):
 		slow, foreign = c.MultiKind.DROP_SLOW, c.MultiKind.DROP_FOREIGN
 		drops = self.drop_prior(x, f, torch.stack([gains[:, :HO, slow], gains[:, :HO, foreign]], dim=-1))
 		if getattr(self, "army_return_on", False):  # (batch 1c, e5 for the user 2026-11-23: a drop into a garrison priced as the hero-to-town move it is, -army_take; a disband as before)
-			drops = torch.where(x["h_drop_kept"][:, :HO].bool(), -self.army_take_value() * torch.ones_like(drops), drops)
+			price = -self.army_take_value() * torch.ones_like(drops)
+			if getattr(self, "army_return_gate_on", False):  # (H6, replay only: a drop into a garrison that does not cover its town's danger is free)
+				needy = (f.left_danger[:, : c.OWN_TOWNS] > ft.ARMY_GATE_DANGER)  # [B, TO]
+				visiting = x["t_visiting"][:, : c.OWN_TOWNS]  # [B, TO] hero tokens
+				hero_need = ((visiting.unsqueeze(-1) == torch.arange(HO, device=visiting.device)) & needy.unsqueeze(-1)).any(dim=1)  # [B, HO]
+				price = price * (~hero_need).to(price.dtype).unsqueeze(-1)
+			drops = torch.where(x["h_drop_kept"][:, :HO].bool(), price, drops)
 		prior[:, :HO, slow], prior[:, :HO, foreign] = drops[..., 0], drops[..., 1]
 		cost = torch.zeros_like(prior)
 		weaker = (1.0 - self.stronger_receiver(x, f)) * self.give_all_cost_weight()

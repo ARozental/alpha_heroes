@@ -1291,7 +1291,10 @@ class CampaignModelV2(nn.Module):
 		if getattr(self.features, "army_return_on", False):  # (batch 1c: a whole stack from a hero into a town's garrison, the mirror of army_take: out and back sum to 0)
 			hd = torch.arange(HD, device=src.device)
 			hero_to_town = ((hd < HO)[:, None] & (hd >= HO)[None, :] & (hd < HO + TO)[None, :]).to(prior[A_.ARMY].dtype)
-			prior[A_.ARMY] = prior[A_.ARMY] - self.features.army_take_value() * hero_to_town[None, :, None, :, None] * whole
+			covered = torch.ones(b, HD, device=src.device, dtype=prior[A_.ARMY].dtype)
+			if getattr(self.features, "army_return_gate_on", False):  # (H6, e5 2026-11-23 11:2x, replay only: a move into a garrison that does not cover its town's danger (left_danger above ARMY_GATE_DANGER) is free)
+				covered[:, HO : HO + TO] = (known.left_danger[:, :TO] <= ft.ARMY_GATE_DANGER).to(covered.dtype)
+			prior[A_.ARMY] = prior[A_.ARMY] - self.features.army_take_value() * hero_to_town[None, :, None, :, None] * covered[:, None, None, :, None] * whole
 		if getattr(self.features, "army_group_on", False):  # (batch 1a: the legal entries the prior cannot tell apart (exactly 0) count as one option, each less log(their number))
 			zero = (prior[A_.ARMY] == 0) & x["army_mask"].bool()
 			n = zero.flatten(1).sum(dim=1).clamp(min=1).to(prior[A_.ARMY].dtype)

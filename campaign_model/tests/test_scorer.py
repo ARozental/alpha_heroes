@@ -520,7 +520,8 @@ def test_batch1_switches_off_identical_and_on_only_their_tables():
 		"charge_linear": {"build_logp", "recruit_logp", "type_logp", "resource_worth"},
 		"force_loss_high": {"build_logp", "recruit_logp", "type_logp"},
 		"save_blocks_recruit": {"recruit_logp", "type_logp"},
-		"save_recruit_price": {"build_logp", "type_logp"}}
+		"save_recruit_price": {"build_logp", "type_logp"},
+		"army_return_gate": {"army_logp", "multi_logp", "type_logp"}}
 	with torch.no_grad():
 		base = policy(xs)
 	for name, may in allowed.items():
