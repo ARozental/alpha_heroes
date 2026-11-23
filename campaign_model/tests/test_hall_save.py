@@ -142,3 +142,28 @@ def test_the_eval_only_arms_parse_their_replicates(tmp_path):
 	finally:
 		threading.Thread = real
 	assert started == [(3, 3)]
+
+
+def test_y4_blocks_a_saving_towns_recruits_and_prices_the_save_by_them():
+	from campaign_model.tests.test_scorer import _setup
+
+	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
+	xs = {k: torch.from_numpy(v) for k, v in x.items()}
+	with_saves, _ = _with_saves(xs)
+	with_saves["t_saving"] = torch.zeros_like(with_saves["t_saving"])
+	with_saves["t_saving"][:, 0] = True
+	policy.eval()
+	t = policy.features
+	t.hall_save_on = True
+	try:
+		with torch.no_grad():
+			plain = policy(with_saves)
+			t.save_blocks_recruit_on = True
+			blocked = policy(with_saves)
+			t.save_recruit_price_on = True
+			priced = policy(with_saves)
+	finally:
+		t.hall_save_on = t.save_blocks_recruit_on = t.save_recruit_price_on = False
+	assert torch.isinf(blocked["recruit_logp"][:, 0]).all()
+	assert torch.equal(torch.nan_to_num(plain["recruit_logp"][:, 1:]).isinf(), torch.nan_to_num(blocked["recruit_logp"][:, 1:]).isinf())
+	assert torch.isfinite(priced["type_logp"]).any()

@@ -1688,7 +1688,7 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 		// it, the model's choice (2026-10-28, the user: "buy and give it to the hero" in one decision, not two)
 		const CGHeroInstance * visitor = town->getVisitingHero();
 		const std::array<const CArmedInstance *, N_RECRUIT_TARGETS> into = {town->getUpperArmy(), visitor && visitor->tempOwner == playerID ? visitor : nullptr};
-		for(int level = 0; !saving && level < std::min<int>(town->creatures.size(), N_LEVELS); ++level)
+		for(int level = 0; level < std::min<int>(town->creatures.size(), N_LEVELS); ++level) // (a saving town recruits still: the save blocks its BUILD only, e5 for the user 2026-11-23 10:2x; the model's switch save_blocks_recruit blocks them on its side)
 		{
 			const auto & [count, ids] = town->creatures[level];
 			if(ids.empty() || count <= 0)

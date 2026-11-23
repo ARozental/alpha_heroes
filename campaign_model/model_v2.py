@@ -641,6 +641,9 @@ class CampaignModelV2(nn.Module):
 		x = self.read_inputs(x)
 		if "build_save" in x and not getattr(getattr(self, "features", None), "hall_save_on", False):  # (batch 2: a schema-22 client's save entries are not ours with the switch off: the model as before, bit for bit)
 			x = {**x, "build_mask": x["build_mask"] & ~x["build_save"].bool()}
+		if "t_saving" in x and getattr(getattr(self, "features", None), "save_blocks_recruit_on", False):  # (Y4: a town that saved today recruits nothing, the model's side: the client keeps RECRUIT legal since 10:2x)
+			saving = x["t_saving"][:, : c.OWN_TOWNS].bool().reshape(x["t_saving"].shape[0], c.OWN_TOWNS, *([1] * (x["recruit_mask"].dim() - 2)))
+			x = {**x, "recruit_mask": x["recruit_mask"] & ~saving}
 		known = self.domain_knowledge(x)
 		state = self.encode(x)
 		state = self.take_sides(state)
@@ -1247,6 +1250,13 @@ class CampaignModelV2(nn.Module):
 			offers[A_.RECRUIT] = -pause_weight * known.recruit_pause + best_legal(worth - recruit_charge, x["recruit_mask"])
 		else:
 			offers[A_.RECRUIT] = -pause_weight * known.recruit_pause + best_legal(-recruit_charge, x["recruit_mask"])  # (no army bought while saving for a hall: Nullkiller2's habit)
+		if getattr(self.features, "save_recruit_price_on", False) and getattr(self.features, "hall_save_on", False):  # (Y4: a save gives up the town's recruits today: its entry less the town's best legal RECRUIT entry, when that is above 0)
+			rmask = x["recruit_mask"][:, :TO].bool()
+			flat = prior[A_.RECRUIT].expand(rmask.shape).reshape(b, TO, -1).masked_fill(~rmask.reshape(b, TO, -1), -1e4)
+			forgone = flat.amax(dim=-1).clamp(min=0.0)  # [B, TO] (0 where nothing is legal)
+			save = x["build_save"][:, :TO].to(build_known.dtype)
+			prior[A_.BUILD] = prior[A_.BUILD] - forgone.unsqueeze(-1) * save
+			offers[A_.BUILD] = best_legal(build_known - build_charge - forgone.unsqueeze(-1) * save, x["build_mask"])
 		# HIRE: the town's query against each hero for hire (the same hero space as ours) + what the hire does to Φ
 		worth = torch.cat([scales(known.tavern_worth.clamp(min=0), (1000, 3000, 10000)), torch.tanh(known.hire_gain / 2000).unsqueeze(-1)], dim=-1)
 		learned[A_.HIRE] = torch.einsum("btd,bsd->bts", self.hire_q(own_towns), self.hire_k(state.tavern)) / math.sqrt(d) + self.hire_worth(worth).squeeze(-1).unsqueeze(1)
