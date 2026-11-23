@@ -2361,7 +2361,7 @@ class CampaignLearner:
 		def run():
 			from battle_model import supply as supply_module
 
-			held = getattr(supply_module.SHARED, "hold_campaign", None) if bool(getattr(self.config, "scorer_eval_hold_arms", True)) else None
+			held = getattr(supply_module.SHARED, "hold_campaign", None) if bool(getattr(self.config, "scorer_eval_hold_arms", True)) and which == "scorer" else None  # (the served scorer's eval only: the measurement slots back once its games are done)
 			if held is not None:  # (the measurement games held for the eval's length: the PC short of cores; e5 2026-11-22)
 				held.value = 1
 			ok, failed = False, False
@@ -2433,7 +2433,19 @@ class CampaignLearner:
 		def per_game(game, color):
 			ds = [d for d in game.decisions if d.kind == turn and d.action_type >= 0]
 			days = len({d.day for d in ds})
-			return {"turn": len(ds), "fallback": sum(1 for d in ds if not allowed[d.action_type]), "types": dict(Counter(c.ActionType(d.action_type).name for d in ds)),
+			name_of = lambda d: c.ActionType(d.action_type).name  # noqa: E731
+			# (e5 2026-11-22 19:3x: the loop's measures) the type mix in the day's first 32 TURN decisions (NK2's mean a day)
+			# and after; the longest run of one type within a day; the loop guard's drops (a state of today's again) from
+			# the seat's summary, when the game sent one (a game cut at its time limit may not)
+			run, best, last = 0, 0, None
+			for d in ds:
+				key = (d.day, d.action_type)
+				run = run + 1 if key == last else 1
+				best, last = max(best, run), key
+			summary = (game.done or {}).get(color) or {}
+			return {"turn": len(ds), "fallback": sum(1 for d in ds if not allowed[d.action_type]), "types": dict(Counter(name_of(d) for d in ds)),
+				"types_first32": dict(Counter(name_of(d) for d in ds if d.today < 32)), "types_after32": dict(Counter(name_of(d) for d in ds if d.today >= 32)),
+				"longest_run": best, "last_day": max((d.day for d in ds), default=0), "loops_cut": summary.get("loops_cut"), "loops_cut_types": summary.get("loops_cut_types"),
 				"early_end": sum(1 for d in ds if d.action_type == end_t and d.today < 10), "days_played": days}
 
 		began = time.time()
@@ -2469,6 +2481,13 @@ class CampaignLearner:
 			per_game_early = mean([g.get("early_end", 0) / max(g.get("days_played", 0), 1) for g in games])
 			label = "the prior-only start policy" if which == "prior" else "the served scorer"
 			mix = " ".join(f"{t} {n / max(turn_n, 1):.3f}" for t, n in types.most_common(8))
+			share = lambda key: (lambda tot: " ".join(f"{t} {n / max(sum(tot.values()), 1):.3f}" for t, n in tot.most_common(6)))(sum((Counter(g.get(key) or {}) for g in games), Counter()))  # noqa: E731
+			loops = [g["loops_cut"] for g in games if g.get("loops_cut") is not None]
+			short = sum(1 for g in games if "time limit" in str(g.get("status", "")) or g.get("short"))
+			print(f"campaign scorer eval's loop ({label}): TURN decisions a day {turn_n / max(days, 1):.1f} (NK2's 32); days reached mean {mean([g.get('last_day', 0) for g in games]):.1f} of {getattr(self.config, 'eval_days', '?')} (games cut at the time limit {short} of {len(games)}); "
+				f"the longest run of one type in a day: median {float(np.median([g.get('longest_run', 0) for g in games])) if games else float('nan'):.0f}, max {max([g.get('longest_run', 0) for g in games], default=0)}; "
+				f"loop guard drops a day {sum(loops) / max(sum(g.get('days_played', 0) for g in games if g.get('loops_cut') is not None), 1):.2f} ({len(loops)} games with a summary); "
+				f"types in the day's first 32 decisions: {share('types_first32')} | after: {share('types_after32')}", flush=True)
 			print(f"campaign scorer eval ({label}, {name} v{version}, scorer update {self.scorer_updates}): score {score:.4f} +- {se:.4f} over {len(games)} games ({row.get('failed', 0)} failed; "
 				f"2p {by_p[2]:.3f} 3p {by_p[3]:.3f} 4p {by_p[4]:.3f}; replicate 0 alone {mean(rep0):.4f} over {len(rep0)}, beside joint10's start 0.165 at 12); "
 				f"eliminated {sum(g.get('eliminated', 0) for g in games)}, won {sum(g.get('won', 0) for g in games)}; the seat's TURN decisions {turn_n}, fallbacks (a type it may not choose: the policy's own) {fallback} "

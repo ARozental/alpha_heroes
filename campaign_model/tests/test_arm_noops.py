@@ -150,3 +150,4 @@ def test_scorer_eval_reads_a_split_row(tmp_path, monkeypatch, capsys):
 	assert out is not None and logged and logged[0] == tmp_path / "eval_scorer" / "eval.csv"
 	assert "score 0.3000 +- 0.1000 over 2 games" in text and "2p 0.200 3p 0.400" in text and "fallbacks (a type it may not choose: the policy's own) 2 (0.0133; a game's mean 0.0100)" in text
 	assert "MOVE 0.667" in text and "ARMY 0.200" in text and "FAILURE" not in text
+	assert "campaign scorer eval's loop (the served scorer): TURN decisions a day 5.0" in text  # (150 decisions over 30 days played)
