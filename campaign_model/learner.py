@@ -2368,8 +2368,8 @@ class CampaignLearner:
 			else:
 				state = served_state(self.model, self.scorer, self.scorer_scales, allowed, 0.0)
 			self.server.set_model("scorer", self.version, state)
-			if gain > 0:  # (restart 2: the argmax "scorer" for the S arm and D days, the sampled policy "scorer_sampled" for E days)
-				state["gain"] = torch.as_tensor(float(gain), dtype=torch.float32)
+			if float(getattr(self.config, "scorer_entropy", 0.0) or 0.0) > 0:  # (restart 2: the argmax "scorer" for the S arm and D days, the sampled policy "scorer_sampled" for E days; served from the start, a vanishing gain (the prior) until the first bisection: an E day asking an unserved name aborted, 9 games at 22:01, 2026-11-22)
+				state["gain"] = torch.as_tensor(float(gain) if gain > 0 else 1e-6, dtype=torch.float32)
 				self.server.set_model("scorer_sampled", self.version, state)
 			self.scorer_allowed = [c.ActionType(t).name for t in np.flatnonzero(allowed)]
 		except Exception as error:  # noqa: BLE001
@@ -2602,8 +2602,8 @@ class CampaignLearner:
 			from .scorer import allowed_types, gain_for_entropy, s_rows_inputs, served_entropy, served_parts
 
 			e_rows = [g["rows"][0] for g in own if g.get("own_kind") == "E"]
-			rows = (e_rows or [g["rows"][0] for g in own] or [pool["decisions"][i] for i in np.asarray(pool["train"])[0::2]])[:256]
-			self.scorer_gain_rows = "own E" if e_rows else "own D" if own else "nk2"
+			rows = (e_rows or [pool["decisions"][i] for i in np.asarray(pool["train"])[0::2]])[:256]  # (E's own rows, else NK2's; never D's: the loop's positions gave g 1,212 against ~220, 2026-11-22 22:09)
+			self.scorer_gain_rows = "own E" if e_rows else "nk2"
 			allowed = torch.as_tensor(allowed_types(self.scorer_type_counts), dtype=torch.bool, device=self.device)
 			scale = torch.as_tensor(self.scorer_scales.scale(), dtype=torch.float32, device=self.device)
 			self.model.train(False)

@@ -108,8 +108,9 @@ def test_sampled_gain_set_on_own_rows(monkeypatch):
 	me = SimpleNamespace(config=SimpleNamespace(scorer_entropy=2.0), scorer_type_counts={}, device=torch.device("cpu"), scorer_scales=SimpleNamespace(scale=lambda: np.ones(15)),
 		model=SimpleNamespace(train=lambda flag: None), scorer=None, scorer_tap=None, scorer_ema=SimpleNamespace(applied=lambda: contextlib.nullcontext()))
 	own = [{"rows": [d(3, i, ARMY, ARM_SDAY)]} for i in range(5)]
-	CampaignLearner._set_gain(me, own, None)
-	assert me.scorer_gain == 1.0 and me.scorer_gain_rows == "own D" and seen["n"] == 5  # (no E rows: the own rows as they are)
+	pool0 = {"decisions": [d(3, i, MOVE, 0) for i in range(8)], "train": np.arange(8)}
+	CampaignLearner._set_gain(me, own, pool0)
+	assert me.scorer_gain == 1.0 and me.scorer_gain_rows == "nk2"  # (no E rows: NK2's, never D's)
 	pool = {"decisions": [d(3, i, MOVE, 0) for i in range(8)], "train": np.arange(8)}
 	CampaignLearner._set_gain(me, [], pool)
 	assert me.scorer_gain_rows == "nk2" and seen["n"] == 4  # (the pairs' s rows: every other trained row)
@@ -179,3 +180,6 @@ def test_restart2_split_gate_and_names(monkeypatch):
 	monkeypatch.setattr(S, "served_state", lambda model, scorer, scales, allowed, gain=0.0: {"gain": __import__("torch").as_tensor(float(gain))})
 	CampaignLearner._serve_scorer(me2)
 	assert served == {"scorer": 0.0, "scorer_sampled": 3.0}
+	me2.scorer_gain = 0.0  # (before the first bisection: served all the same, at a vanishing gain)
+	CampaignLearner._serve_scorer(me2)
+	assert served["scorer_sampled"] == float(__import__("torch").as_tensor(1e-6, dtype=__import__("torch").float32))
