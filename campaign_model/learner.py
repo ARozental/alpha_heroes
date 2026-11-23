@@ -1144,6 +1144,8 @@ class CampaignLearner:
 
 	def ready(self):
 		"""Whether an update's games are in (what _take would take); campaign.stage "critic": the NK2 stream's take."""
+		if bool(getattr(self.config, "scorer_eval_only", False)):  # (the eval-only line: no take; its tick (_eval_only_tick) waits by itself)
+			return True
 		if nk2_only(self.config):  # (stage "scorer" too: the same take)
 			return CampaignLearner.critic_ready(self)
 		with self.lock:

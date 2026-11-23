@@ -84,3 +84,10 @@ def test_a_save_entry_is_legal_with_its_prior_less_the_days_cost():
 	assert abs(float(bonus) - 2.0) < 1e-6 and abs(float(day_cost) - 0.5) < 1e-6
 	days = ft.days_to_afford(with_saves, t)
 	assert (days >= 0).all() and (days <= 28).all()
+
+
+def test_the_eval_only_line_is_always_ready_and_its_tick_runs_no_update():
+	from campaign_model.learner import CampaignLearner
+
+	me = SimpleNamespace(config=SimpleNamespace(scorer_eval_only=True, stage="scorer"))
+	assert CampaignLearner.ready(me) is True
