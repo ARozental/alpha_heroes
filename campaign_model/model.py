@@ -2021,7 +2021,6 @@ ADDED_HEADS = (  # (+ trade_option: TRADE's options' cost and unlock; option_fla
 	# model_v2.migrate_option_head)
 	"features.empire_alpha",  # (ALPHA: a checkpoint from before keeps the loading model's, its process's EmpireConfig, never 0)
 	"build_loss_view.",  # (2026-11-23: the force-buy views' tiny layers, the loading model's own zero-output init)
-	"force_relief.",  # (2026-11-23 12:3x: the force-buy charge's relief, zero at its init)
 	"recruit_loss_view.",
 	"features.empire_no_town",  # (B2's no-town factor, as ALPHA: the loading model's, its process's EmpireConfig)
 	"features.phi_hero_base",  # (Φ's hero base, its armyless share and the lead weight, 2026-11-15: as ALPHA, the loading model's)

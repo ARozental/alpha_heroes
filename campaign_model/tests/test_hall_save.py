@@ -187,33 +187,3 @@ def test_the_force_buy_views_start_at_zero_and_the_critic_has_none():
 			assert torch.equal(torch.nan_to_num(with_views[k]), torch.nan_to_num(without[k])), k
 	body = Critic(dim=32, cell_dim=8, heads=2, layers=1).body
 	assert not hasattr(body, "build_loss_view") and not hasattr(body, "recruit_loss_view")
-
-
-def test_the_force_relief_starts_at_zero_and_relieves_only_the_charge():
-	from campaign_model.critic import Critic
-	from campaign_model.tests.test_scorer import _setup
-
-	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
-	xs = {k: torch.from_numpy(v) for k, v in x.items()}
-	xs["build_short"] = torch.ones_like(xs["build_short"])  # (every building short: force entries where legal)
-	policy.eval()
-	t = policy.features
-	t.charge_linear_on = True
-	try:
-		with torch.no_grad():
-			with_layer = policy(xs)
-			layer = policy.force_relief
-			del policy.force_relief
-			without = policy(xs)
-			policy.force_relief = layer
-			layer.bias.fill_(10.0)  # (relief 1: no charge)
-			relieved = policy(xs)
-			layer.bias.zero_()
-	finally:
-		t.charge_linear_on = False
-	for k in with_layer:
-		if torch.is_tensor(with_layer[k]):
-			assert torch.equal(torch.nan_to_num(with_layer[k]), torch.nan_to_num(without[k])), k
-	moved = {k for k in with_layer if torch.is_tensor(with_layer[k]) and not torch.equal(torch.nan_to_num(with_layer[k]), torch.nan_to_num(relieved[k]))}
-	assert moved <= {"build_logp", "recruit_logp", "type_logp"}, moved
-	assert not hasattr(Critic(dim=32, cell_dim=8, heads=2, layers=1).body, "force_relief")
