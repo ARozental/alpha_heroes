@@ -1370,6 +1370,26 @@ def market_rates(x, t):
 	return give, get
 
 
+def recruit_worth(x, t, cannot):
+	"""(config.recruit_offer, e5 for the user 2026-11-23 04:1x) what each RECRUIT entry buys, at Φ's own creature values
+	[B, TO, LV, N_RECRUIT_AMOUNTS] (gold of worth; the targets broadcast): its creatures x (cost + u), the worth Φ prices a
+	creature at (model.multi_gain's RECRUIT_ALL, the same currency as BUILD's and HIRE's). The creatures an entry buys: its
+	fraction of what can be recruited (available and affordable from all our resources), rounded up (RECRUIT_FRACTIONS'
+	rule); one where not one is affordable alone (cannot: the agent trades for it, purchase_trades)."""
+	creatures = x["t_available_creature"][:, : c.OWN_TOWNS]
+	index = vocab_index(creatures, c.CREATURE_VOCAB)
+	have = x["g_resources"].clamp(min=0).float()  # [B, R]
+	cost = t.creature_resources[index]  # [B, TO, LV, R]
+	afford = torch.where(cost > 0, torch.floor(have[:, None, None, :] / cost.clamp(min=1e-6)), torch.full_like(cost, 1e9)).amin(dim=-1)
+	available = x["t_available"][:, : c.OWN_TOWNS].clamp(min=0).float() * (creatures >= 0)
+	can = torch.minimum(available, afford)
+	fractions = constant(c.RECRUIT_FRACTIONS, have.device, torch.float32)
+	bought = torch.ceil(can.unsqueeze(-1) * fractions)  # [B, TO, LV, AM]
+	bought = torch.where(cannot.unsqueeze(-1), torch.minimum(available, torch.ones_like(available)).unsqueeze(-1).expand_as(bought), bought)
+	worth = (t.creature_cost[index] + t.creature_unit[index]) * (creatures >= 0)
+	return bought * worth.unsqueeze(-1)
+
+
 def purchase_trades(x, t):
 	"""What a purchase short of resources costs Φ in the trades the agent makes for it (AlphaMapAI::payByTrades, since
 	2026-11-04: building or recruiting trades for itself, the user's): (each building's [B, TO, N_BUILDINGS] where

@@ -383,3 +383,71 @@ def test_move_entries_tilt_keeps_the_prior_type_bit_for_bit_and_changes_only_mov
 	differ = [k for k in outs["W"] if torch.is_tensor(outs["W"][k]) and not torch.equal(outs["W"][k], outs["P"][k])]
 	assert differ == ["move_logp"], differ
 	assert torch.allclose(torch.nan_to_num(outs["P"]["move_logp"], neginf=-1e9), torch.nan_to_num(plain["move_logp"], neginf=-1e9), atol=1e-4)
+
+
+def _recruit_inputs(x, creature, gold, available):
+	"""Rows 0..: RECRUIT legal at town 0 level 0 (every amount, both targets), its creature and count, our gold."""
+	x = {k: v.copy() for k, v in x.items()}
+	x["recruit_mask"][:] = False
+	x["recruit_mask"][:, 0, 0] = True
+	x["t_available_creature"][:, 0, 0] = creature
+	x["t_available"][:, 0, 0] = available
+	x["g_resources"][:, 6] = gold
+	return x
+
+
+def test_recruit_offer_off_is_identical_and_on_changes_only_the_type():
+	"""(config.recruit_offer, e5 for the user 2026-11-23) off (the attribute unset or False): the forward bit for bit as
+	before; on: only the type log-probabilities move (every table the same), RECRUIT's up where a recruit buys worth; the
+	worth: the creatures an entry buys x (cost + u), its fraction of the affordable rounded up, one when none is."""
+	from campaign_model import constants as c
+	from campaign_model import features as ft
+
+	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
+	t = policy.features
+	creature = int(next(i for i in range(1, c.CREATURE_VOCAB) if float(t.creature_cost[i]) > 0 and float(t.creature_resources[i].sum()) == float(t.creature_resources[i, 6])))
+	price = float(t.creature_resources[creature, 6])
+	xr = _recruit_inputs(x, creature, gold=price * 10 + 1, available=25)
+	xs = {k: torch.from_numpy(v) for k, v in xr.items()}
+	policy.eval()
+	with torch.no_grad():
+		base = policy(xs)
+		t.recruit_offer_on = False
+		off = policy(xs)
+		t.recruit_offer_on = True
+		on = policy(xs)
+		cannot = torch.zeros(len(xr["g_day"]), c.OWN_TOWNS, c.N_LEVELS, dtype=torch.bool)
+		worth = ft.recruit_worth(xs, t, cannot)
+	t.recruit_offer_on = False
+	for k in base:
+		if torch.is_tensor(base[k]):
+			assert torch.equal(base[k], off[k]), k
+	moved = [k for k in base if torch.is_tensor(base[k]) and not torch.equal(base[k], on[k])]
+	assert moved == ["type_logp"], moved
+	turn = xs["g_kind"] == c.DecisionKind.TURN
+	r = int(c.ActionType.RECRUIT)
+	assert bool((on["type_logp"][turn, r] > base["type_logp"][turn, r]).all())
+	unit = float(t.creature_cost[creature] + t.creature_unit[creature])
+	assert torch.allclose(worth[0, 0, 0], torch.tensor([3.0, 5.0, 8.0, 10.0]) * unit)  # (10 affordable of 25: ceil(10 x 0.25, 0.5, 0.75, 1))
+	cannot[:, 0, 0] = True
+	assert torch.allclose(ft.recruit_worth(xs, t, cannot)[0, 0, 0], torch.full((4,), unit))
+
+
+def test_arm_r_served_differs_from_p_only_in_the_type():
+	"""(restart 7) arm R's served state (recruit_offer on) against arm P's: the same served path; only type_logp differs."""
+	from campaign_model import constants as c
+	from campaign_model.scorer import ScorerServed, Scales, served_state
+
+	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
+	t = policy.features
+	creature = int(next(i for i in range(1, c.CREATURE_VOCAB) if float(t.creature_cost[i]) > 0))
+	xs = {k: torch.from_numpy(v) for k, v in _recruit_inputs(x, creature, 5000, 20).items()}
+	allowed = np.ones(len(c.ActionType), dtype=bool)
+	outs = {}
+	for arm in "RP":
+		m = ScorerServed(copy.deepcopy(policy))
+		m.load_state_dict(served_state(policy, m.scorer, Scales(), allowed, 1e-6, end_zero=True, tilt="move_entries", recruit_offer=(arm == "R")))
+		with torch.no_grad():
+			outs[arm] = m.eval()(xs)
+	differ = [k for k in outs["R"] if torch.is_tensor(outs["R"][k]) and not torch.equal(outs["R"][k], outs["P"][k])]
+	assert differ == ["type_logp"], differ

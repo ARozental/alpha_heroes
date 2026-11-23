@@ -295,3 +295,38 @@ def test_tilt_arms_alternate_on_one_replicate_then_pair(monkeypatch, tmp_path):
 	monkeypatch.setattr("builtins.print", lambda *a, **k: lines.append(" ".join(map(str, a))))
 	CampaignLearner._tilt_pairs(SimpleNamespace(out=tmp_path))
 	assert "6 pairs over 3 setups" in lines[-1] and "score +0.2000 +- 0.0000" in lines[-1], lines[-1]
+
+
+def test_rp_schedule_and_pairs_with_backfill(monkeypatch, tmp_path):
+	"""(restart 7) scorer_eval_rp: R r0, P r1, R r1, P r2; the pairs R - P read a folder's backfill.jsonl for the columns
+	its older games lack."""
+	import json
+
+	ran = []
+	monkeypatch.setattr(CampaignLearner, "_scorer_eval", lambda self, which: ran.append(which) or {"ok": 1})
+	from battle_model import supply as supply_module
+
+	monkeypatch.setattr(supply_module, "SHARED", SimpleNamespace(hold_campaign=SimpleNamespace(value=0)))
+	cfg = SimpleNamespace(scorer_eval_every=10, scorer_eval_sampled=True, scorer_eval_rp=True, scorer_eval_tilt_arms=False, scorer_eval_first_own=5, scorer_eval_hold_arms=True, scorer_eval_hold_slots=4)
+	me = SimpleNamespace(config=cfg, scorer_eval_state={"tilt_n": 2}, scorer_updates=330, scorer_own_updates_here=5, evaluating=lambda: False, scorer_gain=1e-6)
+	reps = []
+	for upd in (330, 340, 350, 360):
+		me.scorer_updates = upd
+		n = int(me.scorer_eval_state.get("rp_n", 0))
+		CampaignLearner._maybe_scorer_eval(me)
+		me.evaluation.join(5)
+		reps.append(n // 2 if ran[-1] == "R" else (n + 1) // 2)
+	assert ran == ["R", "P", "R", "P"] and reps == [0, 1, 1, 2]
+	for arm, score, gold in (("R", 0.3, 900.0), ("P", 0.1, 100.0)):
+		d = tmp_path / f"eval_tilt_{arm}"
+		d.mkdir()
+		rows = [{"setup": s, "replicate": 0, "score": score, "last_day": 30, "eliminated": False, "types": {"RECRUIT": 5, "BUILD": 4}, "turn": 300, "days_played": 30} for s in (1, 2)]
+		if arm == "R":
+			rows = [{**r, "recruit_legal_days": 20, "recruit_days": 10, "end_gold": gold} for r in rows]
+		else:
+			d.joinpath("backfill.jsonl").write_text("\n".join(json.dumps({"setup": s, "replicate": 0, "recruit_legal_days": 20, "recruit_days": 5, "end_gold": gold}) for s in (1, 2)))
+		d.joinpath("eval_games.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+	lines = []
+	monkeypatch.setattr("builtins.print", lambda *a, **k: lines.append(" ".join(map(str, a))))
+	CampaignLearner._tilt_pairs(SimpleNamespace(out=tmp_path), "R", "P")
+	assert "recruit_day_share +0.2500" in lines[-1] and "end_gold +800.0000" in lines[-1] and "score +0.2000" in lines[-1], lines[-1]

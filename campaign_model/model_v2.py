@@ -1200,7 +1200,11 @@ class CampaignModelV2(nn.Module):
 		prior[A_.RECRUIT] = self.features.recruit_prior(known.town_danger).expand_as(learned[A_.RECRUIT]) - recruit_charge
 		_, upgrade_weight, book_weight, pause_weight = self.features.nk2_weights()  # (a skill's: model.CustomFeatures.option_knowledge)
 		home_weight, defend_weight, ferry_weight, hire_weight, _ = self.features.pull_weights()  # (TRADE: trade_cost_weight since 2026-11-04)
-		offers[A_.RECRUIT] = -pause_weight * known.recruit_pause + best_legal(-recruit_charge, x["recruit_mask"])  # (no army bought while saving for a hall: Nullkiller2's habit)
+		if getattr(self.features, "recruit_offer_on", False):  # (config.recruit_offer, e5 for the user 2026-11-23: RECRUIT's offer in BUILD's form, the worth it buys as a logit less its trades' charge; off: as before, bit for bit)
+			worth = ft.value_logit(ft.recruit_worth(x, self.features, known.recruit_short))[..., None].expand_as(learned[A_.RECRUIT])
+			offers[A_.RECRUIT] = -pause_weight * known.recruit_pause + best_legal(worth - recruit_charge, x["recruit_mask"])
+		else:
+			offers[A_.RECRUIT] = -pause_weight * known.recruit_pause + best_legal(-recruit_charge, x["recruit_mask"])  # (no army bought while saving for a hall: Nullkiller2's habit)
 		# HIRE: the town's query against each hero for hire (the same hero space as ours) + what the hire does to Φ
 		worth = torch.cat([scales(known.tavern_worth.clamp(min=0), (1000, 3000, 10000)), torch.tanh(known.hire_gain / 2000).unsqueeze(-1)], dim=-1)
 		learned[A_.HIRE] = torch.einsum("btd,bsd->bts", self.hire_q(own_towns), self.hire_k(state.tavern)) / math.sqrt(d) + self.hire_worth(worth).squeeze(-1).unsqueeze(1)

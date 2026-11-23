@@ -518,6 +518,8 @@ class CampaignConfig:
 	scorer_entropy_scope: str = "types"
 	scorer_tilt: str = "types"  # (e5 for the user, 2026-11-23 01:2x: the sampled policy's tilt: "types" (every type and scored table) or "move_entries" (the prior's type untouched, MOVE's entries + scorer_entry_gain x the scorer's entry score, other tables the policy's own))
 	scorer_entry_gain: float = 500.0  # ("move_entries": MOVE's entry gain, fixed: no bisection)
+	recruit_offer: bool = False  # (e5 for the user, 2026-11-23 04:1x: RECRUIT's type offer in BUILD's form, the worth it buys at Φ's creature values as a logit less its trades' charge; off: the forward bit for bit as before. The learner's own model; an eval arm R sets it in its served state)
+	scorer_eval_rp: bool = False  # (the evals: arm R (the prior alone with recruit_offer) and arm P (the prior alone), R r0 first (P r0 played), then P r1, R r1, P r2, ...; every scorer_eval_every; the pooled paired R - P)
 	scorer_eval_tilt_arms: bool = False  # (the evals alternate arm W (scorer_tilt's policy at scorer_entry_gain) and arm P (the prior alone, a vanishing gain), each every 2 x scorer_eval_every, both on one replicate before the next)
 	scorer_gain_max: float = 0.0  # (e5 for the user, 2026-11-22 23:4x: the sampled policy's gain capped (0: none); 250 about the NK2 rows' level, a merit of 0.004 one logit: at g 1,011 on flat own E rows the sampled day was the argmax of noise)
 	# (restart 2, e5 for the user 2026-11-22 21:5x) a D day (the argmax: the probe of the scorer's worst overestimates) ends
