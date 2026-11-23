@@ -598,7 +598,7 @@ class CustomFeatures(nn.Module):
 		size = self.build_economy if self.economy_override is None else torch.full_like(self.build_economy, float(self.economy_override))
 		return (size > 0).to(self.build_economy.dtype)
 
-	def build_prior(self, x, f):
+	def build_prior(self, x, f, lost=None):
 		"""BUILD's fixed prior [B, TO, N_BUILDINGS] (logits): build_gain x value_logit of the gold its parts (build_features'
 		value) weigh, each part by its gain, + each faction's own building's bias, + the stockpile part as its own term
 		(stock_build_weight x value_logit(features.stock_build_gain): 0 at the discount's floor 1); 0 with the economy off.
@@ -609,6 +609,8 @@ class CustomFeatures(nn.Module):
 		gain = lambda raw: self.gain(raw)  # noqa: E731
 		gold = gain(self.build_income_gain) * f.build_value[..., 0] + gain(self.build_production_gain) * f.build_value[..., 1] + f.build_value[..., 2]
 		gold = gold + ft.unit_rule_build(x, self)  # (the upgrade rule's immediate part of a dwelling upgrade: 0 with it off)
+		if lost is not None:  # (charge_net: the trades' loss in the same gold, before value_logit)
+			gold = gold - lost
 		stock = self.stock_build_weight() * ft.value_logit(ft.stock_build_gain(x, self, f.stock_threshold))  # (the stockpile discount's part, its thresholds before the build: 0 at its floor 1)
 		faction = vocab_index(x["t_faction"][:, :TO], c.FACTION_VOCAB)
 		bias = (self.build_faction_start + self.build_faction_bias)[faction]

@@ -1183,6 +1183,8 @@ class CampaignModelV2(nn.Module):
 		# entry's views, the fixed prior (features.build_prior: its gold by value_logit, each faction's own bias), which
 		# the type's offer takes as MOVE's does
 		build_known = self.features.build_prior(x, known)
+		if getattr(self.features, "charge_net_on", False):  # (batch 1f as e5 set it for the user, 2026-11-23 08:4x: a force buy's entry = value_logit(its worth - trade_cost x the gold of worth its trades lose); the charge is that entry's difference from the entry without the trades)
+			build_charge = build_known - self.features.build_prior(x, known, lost=trade_cost * known.build_trade)
 		learned[A_.BUILD] = self.build_scores(own_towns, x) + self.build_bias + self.build_situational(known.build_entry.to(own_towns.dtype)).squeeze(-1) * self.features.economy_on()  # (x the switch: its biases once trained are not 0 on a zero entry)
 		prior[A_.BUILD] = self.nk2_build(known.build_rewards).squeeze(-1) - build_charge + build_known
 		offers[A_.BUILD] = best_legal(build_known - build_charge, x["build_mask"])
@@ -1205,6 +1207,10 @@ class CampaignModelV2(nn.Module):
 			creature_i = vocab_index(x["t_available_creature"][:, :TO], c.CREATURE_VOCAB)
 			price_one = (self.features.creature_resources[creature_i] * self.features.resource_price).sum(dim=-1).clamp(min=1.0)
 			recruit_charge = (1.5 * trade_cost * known.recruit_trade / price_one)[..., None, None].expand_as(learned[A_.RECRUIT])
+		if getattr(self.features, "charge_net_on", False):  # (batch 1f, charge_net: value_logit(worth) - value_logit(worth - trade_cost x lost); lost is one creature's trades, where not one is affordable alone and the entry buys one)
+			gross = ft.recruit_worth(x, self.features, known.recruit_short)
+			net = gross - (trade_cost * known.recruit_trade).unsqueeze(-1)
+			recruit_charge = (ft.value_logit(gross) - ft.value_logit(net))[..., None].expand_as(learned[A_.RECRUIT])
 		prior[A_.RECRUIT] = self.features.recruit_prior(known.town_danger).expand_as(learned[A_.RECRUIT]) - recruit_charge
 		_, upgrade_weight, book_weight, pause_weight = self.features.nk2_weights()  # (a skill's: model.CustomFeatures.option_knowledge)
 		home_weight, defend_weight, ferry_weight, hire_weight, _ = self.features.pull_weights()  # (TRADE: trade_cost_weight since 2026-11-04)

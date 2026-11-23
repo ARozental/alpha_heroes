@@ -663,7 +663,9 @@ ARM_SWITCHES = {
 	"R": {"recruit_offer": True},
 	"X": {"recruit_offer": True, "move_plain_group": True},
 	"X2": {"recruit_offer": True, "move_plain_group": True, "travel_other_group": True},
-	"Y1": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_ratio": True},
+	"Y1": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_net": True},
+	"F": {"recruit_offer": True, "move_plain_group": True, "charge_net": True},
+	"G": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True},
 }
 X2_ORDER = [("X", 1), ("X2", 0), ("X2", 1)] + [(arm, r) for r in range(2, 200) for arm in ("P", "X", "X2")]  # (restart 9's)
 
