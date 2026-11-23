@@ -2419,14 +2419,20 @@ class CampaignLearner:
 		with self.model_lock:
 			version = self.version
 			allowed = allowed_types(self.scorer_type_counts)
+			folder = self.out / ("eval_prior" if which == "prior" else "eval_scorer")  # (its own eval.csv and eval_games.jsonl: paired only with its own kind's)
+			records = folder / f"records_v{version}"  # (e5 2026-11-22 19:4x: each game's TURN records and the weights it played, for a read of the seat's choices)
+			records.mkdir(parents=True, exist_ok=True)
 			if which == "prior":
 				name = "eval_prior"
-				self.server.set_model(name, version, CampaignLearner._prior_policy(self))
+				prior = CampaignLearner._prior_policy(self)
+				self.server.set_model(name, version, prior)
+				torch.save({k: v.detach().cpu() for k, v in prior.state_dict().items()}, records / "policy_state.pt")
 			else:
 				name = "scorer_eval"
 				with self.scorer_ema.applied():
 					state = served_state(self.model, self.scorer, self.scorer_scales, allowed)
 				self.server.set_model(name, version, state)
+				torch.save(state, records / "served_state.pt")
 			self.battle.pin_eval()
 		turn, end_t = int(c.DecisionKind.TURN), int(c.ActionType.END)
 
@@ -2443,6 +2449,12 @@ class CampaignLearner:
 				run = run + 1 if key == last else 1
 				best, last = max(best, run), key
 			summary = (game.done or {}).get(color) or {}
+			try:  # (the seat's TURN records kept: the read of its choices, END's margin, the loop's first drops)
+				keep = [d for d in game.decisions if d.kind == turn]
+				with (records / f"game_{color}_{len(list(records.glob('game_*.pkl')))}_{os.getpid()}_{id(game) % 100000}.pkl").open("wb") as f:
+					pickle.dump({"color": color, "decisions": keep, "done": summary}, f, protocol=pickle.HIGHEST_PROTOCOL)
+			except Exception as error:  # noqa: BLE001 (a reading)
+				print(f"campaign: FAILURE: an eval game's records not kept ({type(error).__name__}: {str(error)[:160]})", flush=True)
 			return {"turn": len(ds), "fallback": sum(1 for d in ds if not allowed[d.action_type]), "types": dict(Counter(name_of(d) for d in ds)),
 				"types_first32": dict(Counter(name_of(d) for d in ds if d.today < 32)), "types_after32": dict(Counter(name_of(d) for d in ds if d.today >= 32)),
 				"longest_run": best, "last_day": max((d.day for d in ds), default=0), "loops_cut": summary.get("loops_cut"), "loops_cut_types": summary.get("loops_cut_types"),
@@ -2454,8 +2466,6 @@ class CampaignLearner:
 			return None
 		# (the row first, then the lines: a reading's error never loses the games; a split evaluation's score is
 		# score_own, its old score columns "" (evaluate.split_row's SHOWN_ONLY): evaluate.eval_score reads either)
-		folder = self.out / ("eval_prior" if which == "prior" else "eval_scorer")  # (its own eval.csv and eval_games.jsonl: paired only with its own kind's)
-		folder.mkdir(exist_ok=True)
 		evaluate.log({k: v for k, v in row.items()}, folder / "eval.csv", None)
 		games = row.get("per_game", [])
 		score = evaluate.eval_score(row)
