@@ -355,3 +355,31 @@ def test_merit_rule_unchanged_state_reads_zero_overnight_untrained_and_end_serve
 	assert torch.equal(ts0[:, others], ts1[:, others]) and torch.equal(legal0[:, others], legal1[:, others])
 	assert torch.equal(legal1[:, end], torch.isfinite(policy.eval()(xs)["type_logp"][:, end])) and not bool(legal0[:, end].any())
 	tap.close()
+
+
+def test_move_entries_tilt_keeps_the_prior_type_bit_for_bit_and_changes_only_move():
+	"""(restart 6, e5 for the user 2026-11-23) scorer_tilt "move_entries": the served type log-probabilities equal the
+	prior's bit for bit at any gain; between arm W (gain 500) and arm P (a vanishing gain) only MOVE's entry table differs."""
+	from campaign_model import constants as c
+	from campaign_model.scorer import ScorerServed, Scales, served_state
+
+	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
+	src = ScorerServed(copy.deepcopy(policy)).eval()
+	with torch.no_grad():
+		for p in src.scorer.parameters():
+			p.normal_(0, 0.5)
+	allowed = np.ones(len(c.ActionType), dtype=bool)
+	xs = {k: torch.from_numpy(v) for k, v in x.items()}
+	outs = {}
+	for arm, gain in (("W", 500.0), ("P", 1e-6)):
+		m = ScorerServed(copy.deepcopy(policy))
+		m.load_state_dict(served_state(src.policy, src.scorer, Scales(), allowed, gain, end_zero=True, tilt="move_entries"))
+		with torch.no_grad():
+			outs[arm] = m.eval()(xs)
+	with torch.no_grad():
+		plain = policy.eval()(xs)
+	for arm in "WP":
+		assert torch.equal(outs[arm]["type_logp"], plain["type_logp"])
+	differ = [k for k in outs["W"] if torch.is_tensor(outs["W"][k]) and not torch.equal(outs["W"][k], outs["P"][k])]
+	assert differ == ["move_logp"], differ
+	assert torch.allclose(torch.nan_to_num(outs["P"]["move_logp"], neginf=-1e9), torch.nan_to_num(plain["move_logp"], neginf=-1e9), atol=1e-4)

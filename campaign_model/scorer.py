@@ -787,6 +787,46 @@ def served_parts(policy, scorer, tap, x, scale, allowed, end_zero=False):
 	return out, type_score, legal, tables
 
 
+def move_entry_logits(out, tables, gain):
+	"""(scorer_tilt "move_entries", e5 for the user 2026-11-23 01:2x) the sampled policy's tables: the TYPE the prior's,
+	untouched (no scorer term on any type, END included); MOVE's entries the prior's + gain x the scorer's entry mix score
+	(centred under the prior: a constant, no change to the softmax); every other table the policy's own. Returns
+	(type_logp, {"move_logp": its new table} or {})."""
+	new_tables = {}
+	mv = int(c.ActionType.MOVE)
+	if gain > 0 and mv in tables:
+		es, el, key = tables[mv]
+		b = out[key].shape[0]
+		table = out[key].reshape(b, -1)
+		p_e = torch.softmax(torch.where(el, table, torch.full_like(table, float("-inf"))), dim=1).nan_to_num(0.0)
+		e0 = torch.where(el, es, torch.zeros_like(es))
+		centred = e0 - (p_e * e0).sum(1, keepdim=True)
+		new_e = torch.where(el, table + gain * centred, torch.full_like(table, float("-inf")))
+		new_tables[key] = torch.where(el.any(1, keepdim=True), torch.log_softmax(new_e, dim=1), table).reshape(out[key].shape)
+	return out["type_logp"], new_tables
+
+
+def move_entry_entropy(out, tables, gain):
+	"""(the phase line) the MOVE table's mean entropy over the rows with two or more legal entries: (the prior's, at gain)."""
+	mv = int(c.ActionType.MOVE)
+	if mv not in tables:
+		return float("nan"), float("nan")
+	es, el, key = tables[mv]
+	rows = el.sum(1) >= 2
+	if not bool(rows.any()):
+		return float("nan"), float("nan")
+	b = out[key].shape[0]
+
+	def ent(logp):
+		lp = logp.reshape(b, -1)[rows]
+		pr = lp.exp()
+		return float(torch.where(el[rows], -pr * lp, torch.zeros_like(lp)).sum(1).mean())
+
+	prior = torch.log_softmax(torch.where(el, out[key].reshape(b, -1), torch.full_like(es, float("-inf"))), dim=1)
+	_, new = move_entry_logits(out, tables, gain)
+	return ent(prior), ent(new.get(key, prior))
+
+
 def sampled_logits(out, type_score, legal, tables, gain):
 	"""(phase 2.1's restart 2, e5 for the user 2026-11-22 21:06) the served tables from the scorer's scores. gain 0: the
 	argmax (one-hot at the top legal allowed option; within a scored table its best entry, ties broken by the policy's
@@ -905,11 +945,15 @@ class ScorerServed(nn.Module):
 		self.register_buffer("allowed", torch.zeros(len(c.ActionType), dtype=torch.bool))
 		self.register_buffer("gain", torch.zeros(()))
 		self.register_buffer("end_zero", torch.zeros((), dtype=torch.bool))  # (the merit rule: END served at 0)
+		self.register_buffer("tilt", torch.zeros((), dtype=torch.long))  # (0: the tilt on types and every scored table; 1: "move_entries", the prior's type and MOVE's entries tilted only, at gain > 0)
 		self._tap = StateTap(policy)
 
 	def forward(self, x):
 		out, type_score, legal, tables = served_parts(self.policy, self.scorer, self._tap, x, self.scale, self.allowed, bool(self.end_zero))
-		type_logp, new_tables = sampled_logits(out, type_score, legal, tables, float(self.gain))
+		if int(self.tilt) == 1 and float(self.gain) > 0:
+			type_logp, new_tables = move_entry_logits(out, tables, float(self.gain))
+		else:
+			type_logp, new_tables = sampled_logits(out, type_score, legal, tables, float(self.gain))
 		out["type_logp"] = type_logp
 		out.update(new_tables)
 		return out
@@ -922,7 +966,10 @@ def served_build(model_kwargs):
 	return ScorerServed(build_model(model_kwargs))
 
 
-def served_state(model, scorer, scales, allowed, gain=0.0, end_zero=False):
+TILTS = {"types": 0, "move_entries": 1}
+
+
+def served_state(model, scorer, scales, allowed, gain=0.0, end_zero=False, tilt="types"):
 	"""The state the learner serves as "scorer": the policy's, the scorer's, the raw scales, the allowed types, the gain (0:
 	the argmax; > 0 the sampled policy)."""
 	state = {f"policy.{k}": v.detach().cpu() for k, v in model.state_dict().items()}
@@ -931,6 +978,7 @@ def served_state(model, scorer, scales, allowed, gain=0.0, end_zero=False):
 	state["allowed"] = torch.as_tensor(allowed, dtype=torch.bool)
 	state["gain"] = torch.as_tensor(float(gain), dtype=torch.float32)
 	state["end_zero"] = torch.as_tensor(bool(end_zero), dtype=torch.bool)
+	state["tilt"] = torch.as_tensor(TILTS[tilt], dtype=torch.long)
 	return state
 
 

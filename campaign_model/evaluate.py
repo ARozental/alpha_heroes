@@ -302,14 +302,14 @@ class MemoryGuard:
 		return True
 
 
-def evaluate(config, server, battle, version, epoch, stop=None, model="current", per_game=None):
+def evaluate(config, server, battle, version, epoch, stop=None, model="current", per_game=None, replicate=0):
 	"""Play the evaluation games at once; returns the eval row. server: the campaign model's inference server, model:
 	the name it serves the evaluated weights under; battle: the battle learner's actors (actors.ActorPool.eval_settings:
 	our battles, greedy, unrecorded); per_game (game, color) -> dict: more of each game's own columns (the move
 	scorer's evals: its fallbacks and type mix from the game's records)."""
 	started = time.time()
 	arms = plan(config)
-	reps = replicates(arms)
+	reps = [r + int(replicate) for r in replicates(arms)]  # (replicate: the first replicate's index, 0 as before; the scorer's paired arms play replicate k each, e5 2026-11-23)
 	games = setups(max(config.eval_games, max(i for i, _ in arms) + 1))
 	results = [None] * len(arms)
 	memory_out = []  # (games ended over their memory cap: MemoryGuard)

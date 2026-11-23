@@ -516,6 +516,9 @@ class CampaignConfig:
 	# with a table's entries, met the target through MOVE's entries and left the type near-certain: the loop stayed), or
 	# "all" (the type's plus each table's the scorer tells apart)
 	scorer_entropy_scope: str = "types"
+	scorer_tilt: str = "types"  # (e5 for the user, 2026-11-23 01:2x: the sampled policy's tilt: "types" (every type and scored table) or "move_entries" (the prior's type untouched, MOVE's entries + scorer_entry_gain x the scorer's entry score, other tables the policy's own))
+	scorer_entry_gain: float = 500.0  # ("move_entries": MOVE's entry gain, fixed: no bisection)
+	scorer_eval_tilt_arms: bool = False  # (the evals alternate arm W (scorer_tilt's policy at scorer_entry_gain) and arm P (the prior alone, a vanishing gain), each every 2 x scorer_eval_every, both on one replicate before the next)
 	scorer_gain_max: float = 0.0  # (e5 for the user, 2026-11-22 23:4x: the sampled policy's gain capped (0: none); 250 about the NK2 rows' level, a merit of 0.004 one logit: at g 1,011 on flat own E rows the sampled day was the argmax of noise)
 	# (restart 2, e5 for the user 2026-11-22 21:5x) a D day (the argmax: the probe of the scorer's worst overestimates) ends
 	# at its scorer_dcap-th TURN decision (forced, flagged; 0 no cap); the loop gate: the share of D days at the cap (a

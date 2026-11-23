@@ -268,3 +268,30 @@ def test_e_gate_this_starts_days_only(monkeypatch):
 		line = CampaignLearner._e_gate_reading(me, ph, None, None)
 		assert ("HOLDS" in line) == (k == 4), line
 	assert "E days since this start 4, 10.0 TURN steps a day, ARMY 0.20" in line
+
+
+def test_tilt_arms_alternate_on_one_replicate_then_pair(monkeypatch, tmp_path):
+	"""(restart 6) scorer_eval_tilt_arms: W first, then P, each on replicate tilt_n // 2; the next only scorer_eval_every
+	later; a pair's W - P printed from the two folders' games."""
+	import json
+
+	ran = []
+	monkeypatch.setattr(CampaignLearner, "_scorer_eval", lambda self, which: ran.append((which, int(self.scorer_eval_state.get("tilt_n", 0)) // 2)) or {"ok": 1})
+	from battle_model import supply as supply_module
+
+	monkeypatch.setattr(supply_module, "SHARED", SimpleNamespace(hold_campaign=SimpleNamespace(value=0)))
+	cfg = SimpleNamespace(scorer_eval_every=20, scorer_eval_sampled=True, scorer_eval_tilt_arms=True, scorer_eval_first_own=5, scorer_eval_hold_arms=True, scorer_eval_hold_slots=4)
+	me = SimpleNamespace(config=cfg, scorer_eval_state={}, scorer_updates=230, scorer_own_updates_here=5, evaluating=lambda: False, scorer_gain=500.0)
+	for upd in (230, 250, 270, 290):
+		me.scorer_updates = upd
+		CampaignLearner._maybe_scorer_eval(me)
+		me.evaluation.join(5)
+	assert ran == [("W", 0), ("P", 0), ("W", 1), ("P", 1)]
+	for arm, score in (("W", 0.3), ("P", 0.1)):
+		d = tmp_path / f"eval_tilt_{arm}"
+		d.mkdir()
+		d.joinpath("eval_games.jsonl").write_text("\n".join(json.dumps({"setup": s, "replicate": r, "score": score + 0.01 * s, "last_day": 30, "types": {"RECRUIT": 5}, "turn": 300, "days_played": 30}) for s in (1, 2, 3) for r in (0, 1)))
+	lines = []
+	monkeypatch.setattr("builtins.print", lambda *a, **k: lines.append(" ".join(map(str, a))))
+	CampaignLearner._tilt_pairs(SimpleNamespace(out=tmp_path))
+	assert "6 pairs over 3 setups" in lines[-1] and "score +0.2000 +- 0.0000" in lines[-1], lines[-1]

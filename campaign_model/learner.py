@@ -2372,6 +2372,9 @@ class CampaignLearner:
 			self.server.set_model("scorer", self.version, state)
 			if float(getattr(self.config, "scorer_entropy", 0.0) or 0.0) > 0:  # (restart 2: the argmax "scorer" for the S arm and D days, the sampled policy "scorer_sampled" for E days; served from the start, a vanishing gain (the prior) until the first bisection: an E day asking an unserved name aborted, 9 games at 22:01, 2026-11-22)
 				state["gain"] = torch.as_tensor(float(gain) if gain > 0 else 1e-6, dtype=torch.float32)
+				if (str(getattr(self.config, "scorer_tilt", "types") or "types") == "move_entries"):  # (restart 6: the prior's type, MOVE's entries at the fixed entry gain)
+					state["gain"] = torch.as_tensor(float(getattr(self.config, "scorer_entry_gain", 500.0)), dtype=torch.float32)
+					state["tilt"] = torch.as_tensor(1, dtype=torch.long)
 				self.server.set_model("scorer_sampled", self.version, state)
 			self.scorer_allowed = [c.ActionType(t).name for t in np.flatnonzero(allowed)]
 		except Exception as error:  # noqa: BLE001
@@ -2397,6 +2400,8 @@ class CampaignLearner:
 			if st.get("sampled_last") is not None and self.scorer_updates - int(st["sampled_last"]) < every:
 				return
 			which = "sampled"
+			if bool(getattr(self.config, "scorer_eval_tilt_arms", False)):  # (restart 6: arms W and P alternating, both on one replicate before the next)
+				which = "W" if int(st.get("tilt_n", 0) or 0) % 2 == 0 else "P"
 		elif not st.get("scorer_ok"):  # (e5 2026-11-22 19:3x: the served scorer's eval FIRST, the user waits for it; the baseline frames it after)
 			which = "scorer"
 		elif not st.get("prior_ok") and int(st.get("prior_tries", 0) or 0) < 2:  # (the baseline until it has run, two tries at most)
@@ -2409,7 +2414,7 @@ class CampaignLearner:
 		def run():
 			from battle_model import supply as supply_module
 
-			held = getattr(supply_module.SHARED, "hold_campaign", None) if bool(getattr(self.config, "scorer_eval_hold_arms", True)) and which in ("scorer", "sampled") else None  # (the served scorer's eval only: the measurement slots back once its games are done)
+			held = getattr(supply_module.SHARED, "hold_campaign", None) if bool(getattr(self.config, "scorer_eval_hold_arms", True)) and which in ("scorer", "sampled", "W", "P") else None  # (the served scorer's eval only: the measurement slots back once its games are done)
 			if held is not None:  # (the measurement games held for the eval's length: the PC short of cores; e5 2026-11-22; scorer_eval_hold_slots of them, else every one)
 				held.value = int(getattr(self.config, "scorer_eval_hold_slots", 0) or 0) or 1_000_000
 			ok, failed = False, False
@@ -2424,15 +2429,50 @@ class CampaignLearner:
 				if which == "prior":
 					st["prior_tries"] = int(st.get("prior_tries", 0) or 0) + int(failed)  # (two failures at most; a stop's cut costs none)
 					st["prior_ok"] = st.get("prior_ok") or ok
-				elif which == "sampled":
+				elif which in ("sampled", "W", "P"):
 					st["sampled_last"] = int(self.scorer_updates)  # (a failed one waits for the schedule's next too)
+					if which in ("W", "P") and ok:  # (the next arm; a failed or cut one plays again at the schedule's next)
+						st["tilt_n"] = int(st.get("tilt_n", 0) or 0) + 1
 				else:
 					st["scorer_ok"] = st.get("scorer_ok") or ok or failed  # (a failed one is not retried at once: the schedule's next)
 					st["last"] = int(self.scorer_updates)
 
-		print(f"campaign scorer eval: starting the {'prior-only start policy (the path baseline)' if which == 'prior' else 'sampled scorer (gain ' + format(max(float(getattr(self, 'scorer_gain', 0.0) or 0.0), 1e-6), '.4g') + ')' if which == 'sampled' else 'served scorer'} at scorer update {self.scorer_updates}", flush=True)
+		print(f"campaign scorer eval: starting the {'arm W (the prior type, MOVE entries at gain ' + format(float(getattr(self.config, 'scorer_entry_gain', 500.0)), '.4g') + ')' if which == 'W' else 'arm P (the prior alone, a vanishing gain)' if which == 'P' else 'prior-only start policy (the path baseline)' if which == 'prior' else 'sampled scorer (gain ' + format(max(float(getattr(self, 'scorer_gain', 0.0) or 0.0), 1e-6), '.4g') + ')' if which == 'sampled' else 'served scorer'} at scorer update {self.scorer_updates}", flush=True)
 		self.evaluation = threading.Thread(target=run, daemon=True, name="campaign-scorer-eval")
 		self.evaluation.start()
+
+	def _tilt_pairs(self):
+		"""(restart 6, e5 for the user 2026-11-23) the paired arms so far: every (setup, replicate) both W and P played,
+		W - P in score, days reached, recruits and TURN decisions a day, the mean over pairs with the SE by setup (a setup's
+		pairs averaged first); and each arm's pooled mean over all its games, the SE by game."""
+		import json
+
+		def games(arm):
+			path = self.out / f"eval_tilt_{arm}" / "eval_games.jsonl"
+			out = {}
+			if path.exists():
+				for line in path.read_text().splitlines():
+					try:
+						g = json.loads(line)
+					except ValueError:
+						continue
+					out[(int(g.get("setup", -1)), int(g.get("replicate", 0)))] = g
+			return out
+
+		W, P = games("W"), games("P")
+		metric = {"score": lambda g: float(g.get("score", float("nan"))), "days": lambda g: float(g.get("last_day", 0)), "recruits": lambda g: float((g.get("types") or {}).get("RECRUIT", 0)),
+			"a_day": lambda g: float(g.get("turn", 0)) / max(float(g.get("days_played", 0) or 0), 1.0)}
+		keys = sorted(set(W) & set(P))
+		parts = []
+		for name, f in metric.items():
+			by_setup = {}
+			for k in keys:
+				by_setup.setdefault(k[0], []).append(f(W[k]) - f(P[k]))
+			d = np.array([np.mean(v) for v in by_setup.values()], dtype=float)
+			se = float(d.std(ddof=1) / np.sqrt(len(d))) if len(d) > 1 else float("nan")
+			pooled = lambda arm: (lambda xs: f"{np.mean(xs):.3f} +- {np.std(xs, ddof=1) / np.sqrt(len(xs)) if len(xs) > 1 else float('nan'):.3f} ({len(xs)})")([f(g) for g in arm.values()]) if arm else "none"  # noqa: E731
+			parts.append(f"{name} {float(d.mean()) if len(d) else float('nan'):+.4f} +- {se:.4f} (W {pooled(W)}, P {pooled(P)})")
+		print(f"campaign scorer eval pairs W - P ({len(keys)} pairs over {len(set(k[0] for k in keys))} setups, replicates {sorted(set(k[1] for k in keys))}; SE by setup; pooled means SE by game): " + "; ".join(parts), flush=True)
 
 	def _prior_policy(self):
 		"""The prior-only start policy: runtime/saved/joint10_s2_avg.pt's (zero heads) with the critic's body copied in, as
@@ -2469,7 +2509,8 @@ class CampaignLearner:
 		with self.model_lock:
 			version = self.version
 			allowed = allowed_types(self.scorer_type_counts)
-			folder = self.out / ("eval_prior" if which == "prior" else "eval_sampled" if which == "sampled" else "eval_scorer")  # (its own eval.csv and eval_games.jsonl: paired only with its own kind's)
+			folder = self.out / ("eval_prior" if which == "prior" else "eval_sampled" if which == "sampled" else f"eval_tilt_{which}" if which in ("W", "P") else "eval_scorer")
+			replicate = int((getattr(self, "scorer_eval_state", None) or {}).get("tilt_n", 0) or 0) // 2 if which in ("W", "P") else 0  # (both arms on replicate k before k + 1)  # (its own eval.csv and eval_games.jsonl: paired only with its own kind's)
 			records = folder / f"records_v{version}"  # (e5 2026-11-22 19:4x: each game's TURN records and the weights it played, for a read of the seat's choices)
 			records.mkdir(parents=True, exist_ok=True)
 			if which == "prior":
@@ -2480,8 +2521,11 @@ class CampaignLearner:
 			else:
 				name = "scorer_eval"
 				gain = max(float(getattr(self, "scorer_gain", 0.0) or 0.0), 1e-6) if which == "sampled" else 0.0  # (the sampled policy at the update's capped gain, as "scorer_sampled" is served)
+				tilt = str(getattr(self.config, "scorer_tilt", "types") or "types") if which == "sampled" else "types"
+				if which in ("W", "P"):  # (restart 6: one served path for both arms: the prior's type; MOVE's entries at the entry gain (W) or a vanishing one (P))
+					gain, tilt = (float(getattr(self.config, "scorer_entry_gain", 500.0)) if which == "W" else 1e-6), "move_entries"
 				with self.scorer_ema.applied():
-					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, gain, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"))
+					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, gain, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"), tilt=tilt)
 				self.server.set_model(name, version, state)
 				torch.save(state, records / "served_state.pt")
 			self.battle.pin_eval()
@@ -2512,7 +2556,7 @@ class CampaignLearner:
 				"early_end": sum(1 for d in ds if d.action_type == end_t and d.today < 10), "days_played": days}
 
 		began = time.time()
-		row = evaluate.evaluate(self.config, self.server, self.battle, version=version, epoch=self.scorer_updates, stop=self.stop, model=name, per_game=per_game)
+		row = evaluate.evaluate(self.config, self.server, self.battle, version=version, epoch=self.scorer_updates, stop=self.stop, model=name, per_game=per_game, replicate=replicate)
 		if row is None:
 			return None
 		# (the row first, then the lines: a reading's error never loses the games; a split evaluation's score is
@@ -2524,7 +2568,7 @@ class CampaignLearner:
 			se = float(row.get("score_own_se") if row.get("score_own_se", "") != "" else row.get("score_se"))
 		except (TypeError, ValueError):
 			se = float("nan")
-		tag = "prior" if which == "prior" else "sampled" if which == "sampled" else "scorer"
+		tag = "prior" if which == "prior" else "sampled" if which == "sampled" else f"tilt_{which}" if which in ("W", "P") else "scorer"
 		if score == score:
 			self.writer.add_scalar(f"scorer/eval_{tag}_score", float(score), self.version)
 			self.writer.add_scalar(f"scorer/eval_{tag}_score_se", float(se), self.version)
@@ -2540,7 +2584,7 @@ class CampaignLearner:
 			rep0 = [g["score"] for g in games if g.get("replicate", 0) == 0]
 			per_game_fb = mean([g.get("fallback", 0) / max(g.get("turn", 0), 1) for g in games])
 			per_game_early = mean([g.get("early_end", 0) / max(g.get("days_played", 0), 1) for g in games])
-			label = "the prior-only start policy" if which == "prior" else "the sampled scorer" if which == "sampled" else "the served scorer"
+			label = "the prior-only start policy" if which == "prior" else "the sampled scorer" if which == "sampled" else f"arm {which}, replicate {replicate}" if which in ("W", "P") else "the served scorer"
 			mix = " ".join(f"{t} {n / max(turn_n, 1):.3f}" for t, n in types.most_common(8))
 			share = lambda key: (lambda tot: " ".join(f"{t} {n / max(sum(tot.values()), 1):.3f}" for t, n in tot.most_common(6)))(sum((Counter(g.get(key) or {}) for g in games), Counter()))  # noqa: E731
 			loops = [g["loops_cut"] for g in games if g.get("loops_cut") is not None]
@@ -2554,6 +2598,8 @@ class CampaignLearner:
 				f"eliminated {sum(g.get('eliminated', 0) for g in games)}, won {sum(g.get('won', 0) for g in games)}; the seat's TURN decisions {turn_n}, fallbacks (a type it may not choose: the policy's own) {fallback} "
 				f"({fallback / max(turn_n, 1):.4f}; a game's mean {per_game_fb:.4f}); the day ended within its first ten decisions {sum(g.get('early_end', 0) for g in games) / max(days, 1):.3f} of {days} player-days (a game's mean {per_game_early:.3f}); "
 				f"types: {mix}; {time.time() - began:.0f} s", flush=True)
+			if which in ("W", "P"):
+				CampaignLearner._tilt_pairs(self)
 		except Exception as error:  # noqa: BLE001 (a reading: the row is saved above)
 			print(f"campaign: FAILURE: the scorer eval's line ({type(error).__name__}: {str(error)[:200]}); its row saved in {folder.name}/eval.csv, score {score}", flush=True)
 		return row
@@ -2621,13 +2667,21 @@ class CampaignLearner:
 			with torch.no_grad(), self.scorer_ema.applied():
 				parts = served_parts(self.model, self.scorer, self.scorer_tap, s_rows_inputs(rows, self.device), scale, allowed, (str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"))
 				scope = str(getattr(self.config, "scorer_entropy_scope", "types") or "types")
-				self.scorer_gain = float(gain_for_entropy(parts, target, scope=scope))
-				cap = float(getattr(self.config, "scorer_gain_max", 0.0) or 0.0)
-				self.scorer_gain_capped = None
-				if cap > 0 and self.scorer_gain > cap:  # (the cap binds: the bisection's value kept for the line)
-					self.scorer_gain_capped = self.scorer_gain
-					self.scorer_gain = cap
-				self.scorer_gain_entropy = float(served_entropy(*parts, self.scorer_gain, scope=scope).mean())
+				if (str(getattr(self.config, "scorer_tilt", "types") or "types") == "move_entries"):  # (restart 6: no bisection; the MOVE entries' entropy, the prior's and as served, on the same rows)
+					from .scorer import move_entry_entropy
+
+					self.scorer_gain = float(getattr(self.config, "scorer_entry_gain", 500.0))
+					self.scorer_gain_capped = None
+					self.scorer_move_entropy = move_entry_entropy(parts[0], parts[3], self.scorer_gain)
+					self.scorer_gain_entropy = float("nan")
+				else:
+					self.scorer_gain = float(gain_for_entropy(parts, target, scope=scope))
+					cap = float(getattr(self.config, "scorer_gain_max", 0.0) or 0.0)
+					self.scorer_gain_capped = None
+					if cap > 0 and self.scorer_gain > cap:  # (the cap binds: the bisection's value kept for the line)
+						self.scorer_gain_capped = self.scorer_gain
+						self.scorer_gain = cap
+					self.scorer_gain_entropy = float(served_entropy(*parts, self.scorer_gain, scope=scope).mean())
 				d_rows = [g["rows"][0] for g in own if g.get("own_kind") == "D"][:256]
 				if d_rows:  # (restart 2: END's margin under the argmax's top option on the update's D steps)
 					from .scorer import end_margins
@@ -2670,7 +2724,8 @@ class CampaignLearner:
 		sh = lambda x: "none" if x is None else f"BUILD {x['build']:.3f} RECRUIT {x['recruit']:.3f}"  # noqa: E731
 		days = here["days"] if here is not None else 0
 		return (f"the E gate (E days since this start {days}" + (f", {here['steps_a_day']:.1f} TURN steps a day, ARMY {here['army']:.2f}" if here is not None else "")
-			+ f"; 5-update steps {steps5:.1f} (< 48), ARMY {army5:.2f} (< 0.30): {'HOLDS' if ok else 'not yet'}); E {sh(here)} (this start), {sh(eday)} (the window) against M {sh(mday)}; ")
+			+ f"; 5-update steps {steps5:.1f} (< 48), ARMY {army5:.2f} (< 0.30): {'HOLDS' if ok else 'not yet'}); E {sh(here)} (this start), {sh(eday)} (the window) against M {sh(mday)}; "
+			+ f"E's types this start {here['mix'] if here is not None else 'none'} against M's {mday['mix'] if mday is not None else 'none'}; ")
 
 	@staticmethod
 	def _merit_reading(om):
@@ -2760,7 +2815,7 @@ class CampaignLearner:
 				+ (f"D's ARMY moves: the scorer predicts {da[0]:+.5f}, the critic says {da[1]:+.5f} ({da[2]} rows); " if da else "D's ARMY moves: none this update; ")
 				+ f"END's margin under the top, 5-update mean {margin5:.4f}; "
 				+ f"the NK2 buffer {self.nk2_stream.buffer_games() if getattr(self, 'nk2_stream', None) is not None else float('nan'):.0f} games (cap {getattr(self.config, 'nk2_buffer_cap_games', 0)}); ")
-			print(f"campaign scorer phase 2.1: D {fmt(d, 'D')}; END's margin under the top {dm[0]:.4f} (END the top on {dm[1]:.2f} of D steps) | E {fmt(eday, 'E')}; the gain {getattr(self, 'scorer_gain', 0.0):.4g}{(' (CAPPED: the bisection ' + format(self.scorer_gain_capped, '.4g') + ')') if getattr(self, 'scorer_gain_capped', None) else ''}, the type's entropy {getattr(self, 'scorer_gain_entropy', float('nan')):.3f} on the {getattr(self, 'scorer_gain_rows', '?')} rows (target {getattr(self.config, 'scorer_entropy', 0)}) | M {fmt(mday, 'M')}; "
+			print(f"campaign scorer phase 2.1: D {fmt(d, 'D')}; END's margin under the top {dm[0]:.4f} (END the top on {dm[1]:.2f} of D steps) | E {fmt(eday, 'E')}; the gain {getattr(self, 'scorer_gain', 0.0):.4g}{(' (CAPPED: the bisection ' + format(self.scorer_gain_capped, '.4g') + ')') if getattr(self, 'scorer_gain_capped', None) else ''}, {('MOVE entries at a fixed gain: their entropy prior ' + format(getattr(self, 'scorer_move_entropy', (float('nan'), float('nan')))[0], '.3f') + ', served ' + format(getattr(self, 'scorer_move_entropy', (float('nan'), float('nan')))[1], '.3f') + ' (the type the prior own), ') if str(getattr(self.config, 'scorer_tilt', 'types') or 'types') == 'move_entries' else ''}the type's entropy {getattr(self, 'scorer_gain_entropy', float('nan')):.3f} on the {getattr(self, 'scorer_gain_rows', '?')} rows (target {getattr(self.config, 'scorer_entropy', 0)}) | M {fmt(mday, 'M')}; "
 				f"the play share {before:.3f} -> {ph['share']:.3f}{'' if fresh_rows else ' (held: no new D/E rows this update)'}, D's part of it {split:.3f} (the D gate: capped 5-update {capped5:.2f}, steps {steps5:.1f}: {'PASSED' if gate else 'not yet'}); "
 				+ own_part
 				+ f"the own steps this update {getattr(self, 'scorer_own_last', 0)} by kind {getattr(self, 'scorer_own_kinds', {})} (factor {ph['own_factor']:.3f}), the ring {len(ring)} (held out {len(getattr(self, 'scorer_own_held', []) or [])}), distinct army states {st.get('distinct', 0) / max(st.get('steps', 0), 1):.2f}; "
