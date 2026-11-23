@@ -3781,6 +3781,12 @@ class CampaignLearner:
 		if name not in PRESETS:
 			raise SystemExit(f"campaign: campaign.prior_preset {name!r} is not one of {sorted(PRESETS)}")
 		self.model.features.set_switches(PRESETS[name])
+		if getattr(self, "heads_only", None) is not None:  # (the frozen set's hash as loaded: the restart's gate)
+			from . import heads_only
+
+			names = heads_only.frozen_names(self.model, getattr(self, "heads_only_keep", ()))
+			before = [n for n in names if n not in ("features.hall_bonus", "features.save_day_cost", "features.force_loss") and not n.startswith(("build_loss_view.", "recruit_loss_view."))]
+			print(f"campaign: stage policy: the frozen set as loaded: {len(names)} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), names)}; the set before batch 2: {len(before)} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), before)}", flush=True)
 		on = [n for n in SWITCHES if getattr(self.model.features, f"{n}_on", False)]
 		print(f"campaign: the start policy's preset {name}: {', '.join(on)} (the policy's state: served and trained alike)", flush=True)
 
@@ -3793,13 +3799,16 @@ class CampaignLearner:
 				raise SystemExit("campaign.policy_heads_only needs campaign.stage 'policy' and campaign.policy_body_from_critic")
 			from . import heads_only
 
-			keep = tuple(n.strip() for n in str(getattr(config, "policy_train_extra", "") or "").split(",") if n.strip())
-			unknown = [n for n in keep if n not in dict(self.model.named_parameters())]
+			names = [n for n, _ in self.model.named_parameters()]
+			asked = [n.strip() for n in str(getattr(config, "policy_train_extra", "") or "").split(",") if n.strip()]
+			keep = tuple(n for n in names if any(n == a or (a.endswith(".") and n.startswith(a)) for a in asked))  # ("name." : every parameter under it)
+			unknown = [a for a in asked if not any(n == a or (a.endswith(".") and n.startswith(a)) for n in names)]
 			if unknown:
 				raise SystemExit(f"campaign.policy_train_extra names no parameter: {unknown}")
 			self.heads_only = heads_only.freeze(self.model, keep)
+			self.heads_only_keep = keep
 			trained = [n for n, p in self.model.named_parameters() if p.requires_grad]
-			print(f"campaign: stage policy heads-only: trained {len(trained)} tensors ({sum(p.numel() for p in self.model.parameters() if p.requires_grad)} parameters), the extra {list(keep)}; frozen {self.heads_only[0]} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), [n for n in heads_only.frozen_names(self.model, keep)])}", flush=True)
+			print(f"campaign: stage policy heads-only: trained {len(trained)} tensors ({sum(p.numel() for p in self.model.parameters() if p.requires_grad)} parameters), the extra {list(keep)}; frozen {self.heads_only[0]} tensors", flush=True)
 
 	def loss_shares(self):
 		"""Each term's share of the shared layers' gradient: the teacher's by how good we are (teacher_share), the rest
