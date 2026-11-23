@@ -897,6 +897,12 @@ class CampaignLearner:
 			# update's old log-probabilities are the copied policy's own)
 			copied = policy_from_critic(self.model, self.critic)
 			print(f"campaign: stage policy: the policy's shared layers set to the critic's, {copied} tensors; link_map at the identity", flush=True)
+			if getattr(self, "heads_only", None) is not None:  # (the frozen set's hash after the copy: the run's own reference)
+				from . import heads_only
+
+				names = heads_only.frozen_names(self.model, getattr(self, "heads_only_keep", ()))
+				before = [n for n in names if n not in ("features.hall_bonus", "features.save_day_cost", "features.force_loss") and not n.startswith(("build_loss_view.", "recruit_loss_view."))]
+				print(f"campaign: stage policy: the frozen set after the copy: {len(names)} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), names)}; the set before batch 2: {len(before)} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), before)}", flush=True)
 		if self.heads_only:
 			from . import heads_only
 
@@ -3783,12 +3789,6 @@ class CampaignLearner:
 		if name not in PRESETS:
 			raise SystemExit(f"campaign: campaign.prior_preset {name!r} is not one of {sorted(PRESETS)}")
 		self.model.features.set_switches(PRESETS[name])
-		if getattr(self, "heads_only", None) is not None:  # (the frozen set's hash as loaded: the restart's gate)
-			from . import heads_only
-
-			names = heads_only.frozen_names(self.model, getattr(self, "heads_only_keep", ()))
-			before = [n for n in names if n not in ("features.hall_bonus", "features.save_day_cost", "features.force_loss") and not n.startswith(("build_loss_view.", "recruit_loss_view."))]
-			print(f"campaign: stage policy: the frozen set as loaded: {len(names)} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), names)}; the set before batch 2: {len(before)} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), before)}", flush=True)
 		on = [n for n in SWITCHES if getattr(self.model.features, f"{n}_on", False)]
 		print(f"campaign: the start policy's preset {name}: {', '.join(on)} (the policy's state: served and trained alike)", flush=True)
 
