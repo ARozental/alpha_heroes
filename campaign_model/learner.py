@@ -2150,6 +2150,8 @@ class CampaignLearner:
 		self.scorer_scales = Scales(saved.get("scorer_scales") if same_targets else None)  # (targets of another version: the scales measured afresh)
 		if not same_targets:
 			print(f"campaign: stage scorer: the checkpoint's targets are version {int(saved.get('scorer_targets_version', 0) or 0)}, these {TARGETS_VERSION}: the scales and the training mean measured afresh (the readings not comparable across)", flush=True)
+			print(f"campaign: stage scorer: THE SERIES BREAK HERE: the targets' rule {getattr(config, 'scorer_target_rule', 'neutral')}; the held-out, the seen seeds' and the old ruler read on the new targets from this update; the scorer and its averaged copy keep their weights; the arm window recomputed from arm_pairs/ at the first arms' read", flush=True)
+		self.scorer_arm_recompute = not same_targets  # (the targets changed: the arm window recomputed from the stored arm pairs, the old rule's numbers once beside it)
 		self.scorer_updates = int(saved.get("scorer_updates", 0) or 0)
 		self.scorer_tap = StateTap(self.model)
 		self.scorer_heldout = None
@@ -2493,6 +2495,39 @@ class CampaignLearner:
 		except Exception as error:  # noqa: BLE001 (one game: never the run's end)
 			print(f"campaign: FAILURE: a measurement game's arm pairs ({type(error).__name__}: {str(error)[:200]})", flush=True)
 
+	def _recompute_arms(self):
+		"""(the targets changed) the arm window emptied and every stored game's arm pairs (arm_pairs/*.pkl) queued for the
+		new rule's read; the old rule's ("neutral") same-day means for the same rows printed once beside it. Returns the queue."""
+		from .scorer import arm_values
+
+		self.scorer_arm_recompute = False
+		self.scorer_arm = {"S": [], "R": [], "N": []}
+		self.scorer_arm_seen = None
+		self.scorer_arm_duplicates = self.scorer_arm_fallback = 0
+		queue = []
+		for path in sorted((self.out / "arm_pairs").glob("*.pkl")):
+			try:
+				with path.open("rb") as f:
+					d = pickle.load(f)
+				queue.append((d["groups"], d["arms"], path.stem))
+			except Exception as error:  # noqa: BLE001
+				print(f"campaign: FAILURE: the arm pairs {path.name} not read ({type(error).__name__}: {str(error)[:120]})", flush=True)
+		old, new = {"S": [], "R": [], "N": []}, {"S": [], "R": [], "N": []}
+		try:
+			for groups, arms, _ in queue:
+				for rule, into in (("neutral", old), (None, new)):
+					values, _t, nd = arm_values(self.critic, groups, arms, self.device, self.config, rule=rule)
+					for a, v, night in zip(arms, values, nd):
+						if not night:
+							into[a].append(float(v))
+			fmt = lambda xs: f"{np.mean(xs):+.5f}+-{np.std(xs) / np.sqrt(len(xs)):.5f} (n {len(xs)})" if len(xs) > 1 else "none"  # noqa: E731
+			gap = lambda d: (np.mean(d["S"]) - np.mean(d["N"])) if d["S"] and d["N"] else float("nan")  # noqa: E731
+			print(f"campaign scorer arms recomputed from {len(queue)} stored games (the targets' rule {getattr(self.config, 'scorer_target_rule', 'neutral')}; same-day, every stored arm row, no filter): "
+				+ " ".join(f"{a} {fmt(new[a])}" for a in ("S", "R", "N")) + f"; S-N {gap(new):+.5f} | the old rule (neutral) on the same rows: " + " ".join(f"{a} {fmt(old[a])}" for a in ("S", "R", "N")) + f"; S-N {gap(old):+.5f}", flush=True)
+		except Exception as error:  # noqa: BLE001 (a reading)
+			print(f"campaign: FAILURE: the old rule's arms beside the new ({type(error).__name__}: {str(error)[:200]})", flush=True)
+		return queue
+
 	def _read_arms(self):
 		"""The queued arm pairs read by the frozen critic (scorer.arm_values: its mix change from s to s', neutral inputs),
 		into the rolling arms (value, the played type, overnight or not); the reading's lines (e5 for the user, 2026-11-22:
@@ -2504,6 +2539,8 @@ class CampaignLearner:
 
 		with self.lock:
 			queue, self.scorer_arm_queue = self.scorer_arm_queue, []
+		if getattr(self, "scorer_arm_recompute", False):  # (the targets changed: every stored game's arm pairs again, the window from them)
+			queue = CampaignLearner._recompute_arms(self) + queue
 		allowed = {int(c.ActionType[n]) for n in getattr(self, "scorer_allowed", [])}
 		try:
 			for groups, arms, key in queue:

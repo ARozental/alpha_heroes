@@ -93,3 +93,33 @@ def test_failed_baseline_tried_again(monkeypatch):
 		CampaignLearner._maybe_scorer_eval(me)
 		me.evaluation.join() if me.evaluation is not None else None
 	assert calls == ["prior", "prior", "scorer", "scorer"], calls
+
+
+def test_arms_recomputed_after_a_targets_change(tmp_path, monkeypatch, capsys):
+	"""scorer_arm_recompute: the window emptied, every stored game's arm pairs read again under the new rule, the old
+	rule's same-day means printed once for the same rows; the flag cleared."""
+	import pickle
+
+	import campaign_model.learner as L
+
+	(tmp_path / "arm_pairs").mkdir()
+	g1 = [{"rows": [d(3, 1, MOVE, 4, 0), d(3, 2, MOVE, 4, 0)], "map": "m-1"}, {"rows": [d(4, 1, MOVE, 5, 0), d(4, 2, MOVE, 1, 0)], "map": "m-1"}]
+	pickle.dump({"groups": g1, "arms": ["S", "N"]}, open(tmp_path / "arm_pairs" / "w1_c1_1.pkl", "wb"))
+	seen_rules = []
+
+	def values(critic, groups, arms, device, config, rule=None):
+		seen_rules.append(rule)
+		v = np.array([0.01, -0.01]) if rule is None else np.array([0.05, -0.05])
+		return v, np.array([MOVE, MOVE]), np.zeros(2, bool)
+
+	monkeypatch.setattr(S, "arm_values", values)
+	monkeypatch.setattr(S, "fell_back", lambda *a, **k: np.zeros(1, bool))
+	monkeypatch.setattr(L, "decode_fields", lambda rows, names: {"h_present": np.ones((len(rows), 1), bool), "h_owner": np.ones((len(rows), 1)), "h_garrisoned": np.zeros((len(rows), 1), bool), "h_move": np.ones((len(rows), 1))})
+	me = SimpleNamespace(lock=threading.Lock(), scorer_arm_queue=[], scorer_arm={"S": [(9.0, MOVE, False, ("stale",))], "R": [], "N": []}, writer=W(), out=tmp_path,
+		scorer_allowed=["END", "MOVE"], scorer_type_counts={MOVE: 999}, version=1, critic=None, device=None, config=SimpleNamespace(scorer_target_rule="neutral_own_today"), model=None, ARM_KEEP=2000,
+		scorer_arm_recompute=True)
+	CampaignLearner._read_arms(me)
+	out = capsys.readouterr().out
+	assert not me.scorer_arm_recompute and [r[0] for r in me.scorer_arm["S"]] == [0.01] and [r[0] for r in me.scorer_arm["N"]] == [-0.01]  # (the stale row gone)
+	assert "recomputed from 1 stored games" in out and "S-N +0.02000" in out and "the old rule (neutral) on the same rows" in out and "S-N +0.10000" in out
+	assert "neutral" in seen_rules and None in seen_rules

@@ -480,7 +480,10 @@ class CampaignConfig:
 	# then the served scorer at once and every scorer_eval_every scorer updates; 0 = none
 	scorer_eval_every: int = 0
 	# (e5 for the user, 2026-11-22 18:2x) the previous action's inputs at the pairs' critic reads (scorer.critic_targets):
-	# "neutral" (a first decision's values everywhere), "carry" (s as recorded, s' given s's), "recorded"
+	# "neutral" (a first decision's values everywhere, the day count s's on both rows), "neutral_own_today" (the same,
+	# every row its own day count: s' its s's + 1; the day count kept true cannot leak the action, it rises by one whatever
+	# was played; the neutral-input read: the frozen count was the live rule's sag, -0.0016 -> +0.0007), "carry" (s as
+	# recorded, s' given s's), "recorded" (the action shows: the read's calibration reference)
 	scorer_target_rule: str = "neutral"
 	scorer_eval_prior: str = ""
 	scorer_eval_hold_arms: bool = True  # (no new measurement game starts while a scorer eval plays: the PC's cores)

@@ -39,7 +39,7 @@ OUTPUTS = 2 * DAYS + 1  # (share 0..6, growth 0..6, end)
 NAMES = tuple(f"share{k}" for k in range(DAYS)) + tuple(f"growth{k}" for k in range(DAYS)) + ("end",)
 SCALE_ROWS = 200_000  # (the targets' scales: their sd over the first pairs, then frozen)
 CLIP = 5.0
-TARGETS_VERSION = 2  # (0: same-day pairs, the share in the heads' logits; 1: next-day pairs, the share in real units; 2: the scales by pair kind, inverse-variance weights. Measured afresh across)
+TARGETS_VERSION = 3  # (0: same-day pairs, the share in the heads' logits; 1: next-day pairs, the share in real units; 2: the scales by pair kind, inverse-variance weights; 3: the target rule neutral_own_today, the day count true on every row (the neutral-input read, 2026-11-22 18:3x). Measured afresh across)
 
 
 def same_day_next(decisions):
@@ -689,12 +689,13 @@ def arm_pairs(game):
 	return out
 
 
-def arm_values(critic, groups, arms, device, config):
-	"""Each arm pair's critic mix change (raw units, mix_weights at s's day and the map's side): [P] float64."""
+def arm_values(critic, groups, arms, device, config, rule=None):
+	"""Each arm pair's critic mix change (raw units, mix_weights at s's day and the map's side): [P] float64; rule: the
+	targets' rule (critic_targets'; config's by default)."""
 	from .critic_store import assemble
 
 	pool = assemble(groups, rng=np.random.default_rng(0))
-	target, valid, nd = critic_targets(critic, pool, device, config)
+	target, valid, nd = critic_targets(critic, pool, device, config, rule=rule)
 	train = np.asarray(pool["train"])
 	s_rows = [pool["decisions"][i] for i in train[0::2]]
 	from .records import decode_fields
