@@ -75,14 +75,17 @@ def test_phase21_ramp_and_guard(monkeypatch):
 	day_rows = lambda steps: [(0.0, ARMY, False, ("m", "RED", day, i), False, i, 1) for day in range(3) for i in range(steps)]  # noqa: E731
 	me = SimpleNamespace(config=cfg, scorer_arm={"D": day_rows(256), "M": []}, writer=W(), version=1, critic=None, scorer_critic_hash="h", model=SimpleNamespace(state_dict=lambda: {}), scorer_frozen_names=[], scorer_frozen_hash="f")
 	for _ in range(20):
+		me.scorer_arm_new_de = 1
 		CampaignLearner._phase21(me, {"sameday_unexplained": 0.70})
 	assert abs(me.scorer_phase["share"] - 0.25) < 1e-9 and abs(shared.sday_share.value - 0.25) < 1e-9  # (to the free cap, held: 256 steps a day)
 	me.scorer_arm["D"] = day_rows(40)
 	for _ in range(6):
+		me.scorer_arm_new_de = 1
 		CampaignLearner._phase21(me, {"sameday_unexplained": 0.70})
 	assert me.scorer_phase["share"] > 0.25  # (under 64 steps a day: past the cap)
 	held = me.scorer_phase["share"]
 	for _ in range(5):
+		me.scorer_arm_new_de = 1
 		CampaignLearner._phase21(me, {"sameday_unexplained": 0.80})  # (the fit worse by 0.10: the guard)
 	assert me.scorer_phase["guard_on"] and me.scorer_phase["own_factor"] == 0.5
 	assert me.scorer_phase["share"] <= held + 0.04  # (held once the guard is on)
@@ -169,11 +172,16 @@ def test_restart2_split_gate_and_names(monkeypatch):
 	day_rows = lambda kind_steps: [(0.0, ARMY, False, ("m", "RED", day, i), False, i, 1) for day in range(4) for i in range(kind_steps)]  # noqa: E731
 	me = SimpleNamespace(config=cfg, scorer_arm={"D": day_rows(63), "E": day_rows(10), "M": []}, writer=W(), version=1, critic=None, scorer_critic_hash="h", model=SimpleNamespace(state_dict=lambda: {}), scorer_frozen_names=[], scorer_frozen_hash="f")
 	for _ in range(5):
+		me.scorer_arm_new_de = 1
 		CampaignLearner._phase21(me, {"sameday_unexplained": 0.7})
 	assert me.scorer_phase["share"] > 0.25 and abs(shared.dsplit.value - 0.125 / me.scorer_phase["share"]) < 1e-9  # (every D day at the cap: the gate fails, D held at 0.125)
 	me.scorer_arm["D"] = day_rows(30)
 	for _ in range(6):
+		me.scorer_arm_new_de = 1
 		CampaignLearner._phase21(me, {"sameday_unexplained": 0.7})
+	held = me.scorer_phase["share"]
+	CampaignLearner._phase21(me, {"sameday_unexplained": 0.7})  # (no new scorer-day rows: held)
+	assert me.scorer_phase["share"] == held
 	assert shared.dsplit.value == 0.5  # (the gate holds: half and half)
 	served = {}
 	me2 = SimpleNamespace(config=cfg, scorer_type_counts={}, scorer_gain=3.0, scorer_ema=None, model=None, scorer=None, scorer_scales=None, version=7, server=SimpleNamespace(set_model=lambda name, v, state: served.__setitem__(name, float(state["gain"]))))

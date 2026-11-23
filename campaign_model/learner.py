@@ -2686,7 +2686,9 @@ class CampaignLearner:
 			else:
 				gate = steps5 == steps5 and steps5 < loop
 			before = ph["share"]
-			if not ph["guard_on"] and (ph["share"] < free or gate or dcap > 0):  # (past the free share with the D days capped: E days alone are what is added, D held below)
+			fresh_rows = int(getattr(self, "scorer_arm_new_de", 0) or 0)  # (2026-11-22 22:3x: the ramp rose on a window unchanged for 5 updates; it steps only on an update whose read added scorer-day rows)
+			self.scorer_arm_new_de = 0
+			if fresh_rows and not ph["guard_on"] and (ph["share"] < free or gate or dcap > 0):  # (past the free share with the D days capped: E days alone are what is added, D held below)
 				ph["share"] = min(1.0, ph["share"] + float(getattr(self.config, "scorer_sday_step", 0.01)))
 				if dcap <= 0 and before < free <= ph["share"] and not gate:
 					ph["share"] = max(before, free)  # (to the free cap, no further while the loop holds)
@@ -2716,7 +2718,7 @@ class CampaignLearner:
 				+ f"END's margin under the top, 5-update mean {margin5:.4f}; "
 				+ f"the NK2 buffer {self.nk2_stream.buffer_games() if getattr(self, 'nk2_stream', None) is not None else float('nan'):.0f} games (cap {getattr(self.config, 'nk2_buffer_cap_games', 0)}); ")
 			print(f"campaign scorer phase 2.1: D {fmt(d, 'D')}; END's margin under the top {dm[0]:.4f} (END the top on {dm[1]:.2f} of D steps) | E {fmt(eday, 'E')}; the gain {getattr(self, 'scorer_gain', 0.0):.4g}, the type's entropy {getattr(self, 'scorer_gain_entropy', float('nan')):.3f} on the {getattr(self, 'scorer_gain_rows', '?')} rows (target {getattr(self.config, 'scorer_entropy', 0)}) | M {fmt(mday, 'M')}; "
-				f"the play share {before:.3f} -> {ph['share']:.3f}, D's part of it {split:.3f} (the D gate: capped 5-update {capped5:.2f}, steps {steps5:.1f}: {'PASSED' if gate else 'not yet'}); "
+				f"the play share {before:.3f} -> {ph['share']:.3f}{'' if fresh_rows else ' (held: no new D/E rows this update)'}, D's part of it {split:.3f} (the D gate: capped 5-update {capped5:.2f}, steps {steps5:.1f}: {'PASSED' if gate else 'not yet'}); "
 				+ own_part
 				+ f"the own steps this update {getattr(self, 'scorer_own_last', 0)} by kind {getattr(self, 'scorer_own_kinds', {})} (factor {ph['own_factor']:.3f}), the ring {len(ring)} (held out {len(getattr(self, 'scorer_own_held', []) or [])}), distinct army states {st.get('distinct', 0) / max(st.get('steps', 0), 1):.2f}; "
 				f"the own-step ruler unexplained {own_r.get('unexplained', float('nan')):.4f} same-day {own_r.get('sameday_unexplained', float('nan')):.4f} ARMY {own_r.get('unexplained_army', float('nan')):.4f}; "
@@ -2847,6 +2849,8 @@ class CampaignLearner:
 						continue
 					noop = bool(g_of[k]["rows"][0].flags & NO_EFFECT)  # (the arm's own action changed nothing: the record's flag)
 					self.scorer_arm.setdefault(arm, [])
+					if arm in "DE":
+						self.scorer_arm_new_de = getattr(self, "scorer_arm_new_de", 0) + 1  # (this read's new scorer-day rows: the ramp steps only on fresh ones)
 					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t), bool(night), k, noop, int(g_of[k]["rows"][0].today), int(moving_of[k]))])[-(self.ARM_KEEP_DAY if arm in "DM" else self.ARM_KEEP):]
 		except Exception as error:  # noqa: BLE001
 			print(f"campaign: FAILURE: the arms' read ({type(error).__name__}: {str(error)[:200]})", flush=True)
