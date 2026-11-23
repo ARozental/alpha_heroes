@@ -302,10 +302,11 @@ class MemoryGuard:
 		return True
 
 
-def evaluate(config, server, battle, version, epoch, stop=None, model="current"):
+def evaluate(config, server, battle, version, epoch, stop=None, model="current", per_game=None):
 	"""Play the evaluation games at once; returns the eval row. server: the campaign model's inference server, model:
 	the name it serves the evaluated weights under; battle: the battle learner's actors (actors.ActorPool.eval_settings:
-	our battles, greedy, unrecorded)."""
+	our battles, greedy, unrecorded); per_game (game, color) -> dict: more of each game's own columns (the move
+	scorer's evals: its fallbacks and type mix from the game's records)."""
 	started = time.time()
 	arms = plan(config)
 	reps = replicates(arms)
@@ -363,6 +364,11 @@ def evaluate(config, server, battle, version, epoch, stop=None, model="current")
 			if info.status.startswith(STALLED):
 				raise RuntimeError(f"stalled twice ({info.status[:100]})")
 			results[j] = {**score(game, color, players, config.eval_days), "setup": i, "arm": arm, "replicate": replicate, "seed": seed, "map": name, "color": color, "temperature": config.eval_temperature, "empire": EVAL_EMPIRE_VERSION, "seconds_limit": config.eval_seconds, "status": info.status, "seconds": round(info.seconds, 1), "failures": failure_counts(game.decisions)}
+			if per_game is not None:
+				try:
+					results[j].update(per_game(game, color) or {})
+				except Exception as error:  # noqa: BLE001 (a reading: the game is scored all the same)
+					print(f"campaign eval: game {j}'s own columns not read ({type(error).__name__}: {str(error)[:200]})", flush=True)
 			if info.status.startswith("stopped at day") or "exit code 0" in info.status:
 				shutil.rmtree(info.run_dir, ignore_errors=True)  # (a failed game's logs are kept)
 		except Exception as error:  # left out of the score, counted

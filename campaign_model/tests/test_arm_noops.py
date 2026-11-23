@@ -28,6 +28,18 @@ def test_noop_shares_and_gaps(monkeypatch):
 		{"rows": [d(5, 1, MOVE, 2, 0), d(5, 2, MOVE, 2, 0)], "map": "m-1"}, {"rows": [d(6, 1, MOVE, 3, 0), d(6, 2, MOVE, 3, 0)], "map": "m-1"}]
 	monkeypatch.setattr(S, "arm_values", lambda *a, **k: (np.array([0.02, -0.03, 0.01, 0.00]), np.array([MOVE, ARMY, MOVE, MOVE]), np.zeros(4, bool)))
 	monkeypatch.setattr(S, "fell_back", lambda *a, **k: np.zeros(4, bool))
+	import campaign_model.learner as L
+
+	def fields(rows, names):  # (4 hero slots: ours with 2, 0, 1, 3 movers; a garrisoned and a rival's never count)
+		n = len(rows)
+		present = np.ones((n, 4), bool)
+		owner = np.tile([c.OWNER_SELF, c.OWNER_SELF, c.OWNER_SELF, 2], (n, 1))
+		garrisoned = np.zeros((n, 4), bool)
+		garrisoned[:, 2] = True
+		move = np.array([[5, 5, 5, 5], [0, 0, 5, 5], [5, 0, 0, 5], [5, 5, 0, 5]][:n])
+		return {"h_present": present, "h_owner": owner, "h_garrisoned": garrisoned, "h_move": move}
+
+	monkeypatch.setattr(L, "decode_fields", fields)
 	me = SimpleNamespace(lock=threading.Lock(), scorer_arm_queue=[(groups, ["S", "N", "S", "N"], "g")], scorer_arm={"S": [(0.5, MOVE, False, ("old",))], "R": [], "N": []}, writer=W(),
 		scorer_allowed=["END", "MOVE", "ARMY"], scorer_type_counts={MOVE: 999, ARMY: 999}, version=1, critic=None, device=None, config=None, model=None, ARM_KEEP=2000,
 		scorer_follow_failed={"games": 2, "followed": 40, "failed": 6, "failed_army": 4})
@@ -35,7 +47,10 @@ def test_noop_shares_and_gaps(monkeypatch):
 	noops = next(x for x in line.split("\n") if "arms' no-ops" in x)
 	assert "N 0.500 of 2" in noops and "S 0.000 of 2" in noops  # (the S row kept from before the flag: left out of the share)
 	assert "S-N with them +0.03000" in noops and "without +0.01500" in noops  # (with: S .015 - N -.015; without the N no-op: .015 - .000)
-	assert "3.0 a game (0.150 of 40 followed, ARMY 2.0 a game) over 2 games" in noops
+	assert "3.0 a game (0.150 of 40 followed, ARMY 2.0 a game) over 2 games" in line
+	against = next(x for x in line.split("\n") if "types against N" in x)
+	assert "S ARMY same-day +nan" in against  # (no S ARMY row here)
+	assert "N ARMY same-day -0.03000" in against and "MOVE only same-day: S +0.17667" in against
 
 
 def test_followed_advice_failures_counted(monkeypatch):
@@ -45,3 +60,16 @@ def test_followed_advice_failures_counted(monkeypatch):
 	me = SimpleNamespace(config=None, empire=None, out=None, lock=threading.Lock())
 	CampaignLearner._arm_game(me, "k", SimpleNamespace(decisions=ds), SimpleNamespace(status="stopped at day 2"), "m")
 	assert me.scorer_follow_failed == {"games": 1, "followed": 2, "failed": 1, "failed_army": 1}
+
+
+def test_scorer_eval_schedule(monkeypatch):
+	"""config.scorer_eval_every: the prior-only baseline first, then the scorer at once, then every N scorer updates."""
+	calls = []
+	monkeypatch.setattr(CampaignLearner, "_scorer_eval", lambda self, which: calls.append(which))
+	me = SimpleNamespace(config=SimpleNamespace(scorer_eval_every=20), scorer_updates=70, evaluation=None)
+	me.evaluating = lambda: me.evaluation is not None and me.evaluation.is_alive()
+	for u in (70, 70, 71, 89, 90, 91, 110):
+		me.scorer_updates = u
+		CampaignLearner._maybe_scorer_eval(me)
+		me.evaluation.join() if me.evaluation is not None else None
+	assert calls == ["prior", "scorer", "scorer", "scorer"], calls  # (70 prior, 70 scorer (at once), 90, 110)

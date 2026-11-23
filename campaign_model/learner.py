@@ -2166,6 +2166,7 @@ class CampaignLearner:
 		self.scorer_arm = {arm: [tuple(r) for r in (saved.get("scorer_arm") or {}).get(arm, [])] for arm in ("S", "R", "N")}  # (each arm's (critic mix change, the played type, overnight), the newest ARM_KEEP; kept over restarts)
 		self.scorer_arm_games_seen = dict(saved.get("scorer_arm_games_seen") or {"clean": 0, "crashed": 0})
 		self.scorer_arm_fallback = int(saved.get("scorer_arm_fallback", 0) or 0)
+		self.scorer_eval_state = dict(saved.get("scorer_eval_state") or {"prior_done": False, "last": None})  # (config.scorer_eval_every: the evals' schedule, kept over restarts)
 		self.scorer_critic_hash = critic_hash(self.critic)
 		self.scorer_frozen_hash = heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names)
 		del saved
@@ -2253,6 +2254,7 @@ class CampaignLearner:
 			self._save(self.out / "checkpoint_latest.pt")  # (the scorer: no per-step charts)
 			if self.version % CRITIC_KEEP_EVERY == 0:
 				self._save(self.out / f"checkpoint_{self.version:05d}.pt")
+		CampaignLearner._maybe_scorer_eval(self)
 		seconds = time.time() - started
 		fresh, held = metrics["scorer_fresh"], metrics["scorer_heldout"]
 		g = lambda r, k: r.get(k, float("nan"))  # noqa: E731
@@ -2334,6 +2336,109 @@ class CampaignLearner:
 
 	ARM_KEEP = 2000  # (each arm's newest pairs in the rolling reading)
 
+	# ---- the move scorer's evals (e5 for the user, 2026-11-22 18:07: "the real test") ----
+
+	def _maybe_scorer_eval(self):
+		"""(config.scorer_eval_every > 0, stage scorer) the scorer as a player against Nullkiller2 on the run's eval path
+		(evaluate.evaluate: the own-arm setups, eval_own_replicates): first the prior-only start policy (the path's
+		baseline), then the served scorer at once and every scorer_eval_every scorer updates; one at a time, in a thread
+		of its own (training never waits)."""
+		every = int(getattr(self.config, "scorer_eval_every", 0) or 0)
+		if every <= 0 or self.evaluating():
+			return
+		st = self.scorer_eval_state = getattr(self, "scorer_eval_state", None) or {"prior_done": False, "last": None}
+		if not st.get("prior_done"):
+			which = "prior"
+		elif st.get("last") is None or self.scorer_updates - int(st["last"]) >= every:
+			which = "scorer"
+		else:
+			return
+
+		def run():
+			try:
+				CampaignLearner._scorer_eval(self, which)
+			except BaseException as error:  # noqa: BLE001 (a reading: never the run's end)
+				print(f"campaign: FAILURE: the scorer's eval ({which}) ({type(error).__name__}: {str(error)[:300]})", flush=True)
+			finally:
+				if which == "prior":
+					st["prior_done"] = True
+				else:
+					st["last"] = int(self.scorer_updates)
+
+		print(f"campaign scorer eval: starting the {'prior-only start policy (the path baseline)' if which == 'prior' else 'served scorer'} at scorer update {self.scorer_updates}", flush=True)
+		self.evaluation = threading.Thread(target=run, daemon=True, name="campaign-scorer-eval")
+		self.evaluation.start()
+
+	def _prior_policy(self):
+		"""The prior-only start policy: runtime/saved/joint10_s2_avg.pt's (zero heads) with the critic's body copied in, as
+		the stage's start (and joint10's 0.165 eval) had it; its frozen set's hash printed against the stage's."""
+		from . import heads_only
+		from .model import build_model
+
+		path = Path(getattr(self.config, "scorer_eval_prior", "") or "runtime/saved/joint10_s2_avg.pt")
+		s = torch.load(path, map_location="cpu", weights_only=False)
+		m = build_model(s["model_kwargs"])
+		mark_resets_done(m)
+		m.load_state_dict(s["model"], strict=False)
+		policy_from_critic(m, self.critic)  # (copy_ by name: across devices)
+		set_advice_prior(m, self.config, int(s["version"]))
+		m.eval()  # (no mirror_empire: it writes the policy's empire buffers INTO the critic, the live frozen one here)
+		h = heads_only.tensors_hash(m.state_dict(), self.scorer_frozen_names)
+		print(f"campaign scorer eval: the prior-only policy from {path.name}: its frozen set's hash {h} (the stage's {self.scorer_frozen_hash})", flush=True)
+		return m.cpu()
+
+	def _scorer_eval(self, which):
+		"""One eval (which: "prior" or "scorer"): the weights pinned under their own name ("eval_prior", "scorer_eval":
+		scorer.ScorerServed from the averaged weights, as "scorer" is served), the battles' pinned; evaluate.evaluate with
+		a per-game reading of the seat's TURN decisions (the scorer's: those of a type it may not choose are the
+		policy's own, its fallbacks; the type mix; the day's END within its first ten decisions); its row to
+		eval_scorer.csv / eval_prior.csv (never eval.csv), its lines and TB scorer/eval_*."""
+		from . import evaluate
+		from .scorer import allowed_types, served_state
+
+		with self.model_lock:
+			version = self.version
+			allowed = allowed_types(self.scorer_type_counts)
+			if which == "prior":
+				name = "eval_prior"
+				self.server.set_model(name, version, CampaignLearner._prior_policy(self))
+			else:
+				name = "scorer_eval"
+				with self.scorer_ema.applied():
+					state = served_state(self.model, self.scorer, self.scorer_scales, allowed)
+				self.server.set_model(name, version, state)
+			self.battle.pin_eval()
+		turn, end_t = int(c.DecisionKind.TURN), int(c.ActionType.END)
+
+		def per_game(game, color):
+			ds = [d for d in game.decisions if d.kind == turn and d.action_type >= 0]
+			days = len({d.day for d in ds})
+			return {"turn": len(ds), "fallback": sum(1 for d in ds if not allowed[d.action_type]), "types": dict(Counter(c.ActionType(d.action_type).name for d in ds)),
+				"early_end": sum(1 for d in ds if d.action_type == end_t and d.today < 10), "days_played": days}
+
+		began = time.time()
+		row = evaluate.evaluate(self.config, self.server, self.battle, version=version, epoch=self.scorer_updates, stop=self.stop, model=name, per_game=per_game)
+		if row is None:
+			return
+		games = row.get("per_game", [])
+		turn_n = sum(g.get("turn", 0) for g in games)
+		types = Counter()
+		for g in games:
+			types.update(g.get("types", {}))
+		days = sum(g.get("days_played", 0) for g in games)
+		rep0 = [g["score"] for g in games if g.get("replicate", 0) == 0]
+		label = "the prior-only start policy" if which == "prior" else "the served scorer"
+		mix = " ".join(f"{t} {n / max(turn_n, 1):.3f}" for t, n in types.most_common(8))
+		print(f"campaign scorer eval ({label}, {name} v{version}, scorer update {self.scorer_updates}): score {row['score']:.4f} +- {row['score_se']:.4f} over {row['games']} games ({row['failed']} failed; "
+			f"2p {row['score_2p']:.3f} 3p {row['score_3p']:.3f} 4p {row['score_4p']:.3f}; replicate 0 alone {np.mean(rep0) if rep0 else float('nan'):.4f} over {len(rep0)}, beside joint10's start 0.165 at 12); "
+			f"eliminated {row['eliminated']}, won {row['won']}; the seat's TURN decisions {turn_n}, fallbacks (a type it may not choose: the policy's own) {sum(g.get('fallback', 0) for g in games)} "
+			f"({sum(g.get('fallback', 0) for g in games) / max(turn_n, 1):.4f}); the day ended within its first ten decisions {sum(g.get('early_end', 0) for g in games) / max(days, 1):.3f} of {days} player-days; "
+			f"types: {mix}; {time.time() - began:.0f} s", flush=True)
+		evaluate.log({k: v for k, v in row.items()}, self.out / ("eval_prior.csv" if which == "prior" else "eval_scorer.csv"), None)
+		tag = "prior" if which == "prior" else "scorer"
+		self.writer.add_scalar(f"scorer/eval_{tag}_score", float(row["score"]), self.version)
+		self.writer.add_scalar(f"scorer/eval_{tag}_score_se", float(row["score_se"]), self.version)
+
 	def _arm_game(self, key, game, info=None, map_name=""):
 		"""campaign.stage "scorer": a measurement game (AlphaMapAI seats following Nullkiller2, its arm decisions flagged):
 		never trained on; its arm pairs (scorer.arm_pairs) as the scorer's groups, kept apart (run/campaign/arm_pairs,
@@ -2395,6 +2500,9 @@ class CampaignLearner:
 					seen = self.scorer_arm_seen = {tuple(r[3]) for rs in self.scorer_arm.values() for r in rs if len(r) > 3}
 				keys = [(str(g.get("map", key)), str(g["rows"][0].color), int(g["rows"][0].day), int(g["rows"][0].today)) for g in groups]
 				g_of = dict(zip(keys, groups))
+				hf = decode_fields([g["rows"][0] for g in groups], ("h_present", "h_owner", "h_garrisoned", "h_move"))
+				moving = ((hf["h_present"].astype(bool) & (hf["h_owner"] == c.OWNER_SELF) & ~hf["h_garrisoned"].astype(bool) & (hf["h_move"] > 0)).sum(axis=1)).tolist()
+				moving_of = dict(zip(keys, moving))  # (e5 2026-11-22: own heroes with movement left at the arm's state)
 				for arm, v, t, night, k in zip(arms, values, types, nd, keys):
 					if k in seen:  # (a game played again after a restart: its decision counted once; e5 2026-11-22)
 						self.scorer_arm_duplicates = getattr(self, "scorer_arm_duplicates", 0) + 1
@@ -2404,7 +2512,7 @@ class CampaignLearner:
 						self.scorer_arm_fallback = getattr(self, "scorer_arm_fallback", 0) + 1
 						continue
 					noop = bool(g_of[k]["rows"][0].flags & NO_EFFECT)  # (the arm's own action changed nothing: the record's flag)
-					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t), bool(night), k, noop)])[-self.ARM_KEEP:]
+					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t), bool(night), k, noop, int(g_of[k]["rows"][0].today), int(moving_of[k]))])[-self.ARM_KEEP:]
 		except Exception as error:  # noqa: BLE001
 			print(f"campaign: FAILURE: the arms' read ({type(error).__name__}: {str(error)[:200]})", flush=True)
 		# (value, type, overnight, no-op: the record's NO_EFFECT, None on rows kept from before it was carried)
@@ -2454,12 +2562,35 @@ class CampaignLearner:
 		inn = {a: stat([r[0] for r in known[a]]) for a in ("S", "R", "N")}
 		gap = lambda m, x: (m[x][0] - m["N"][0], float(np.hypot(m[x][1], m["N"][1])))  # noqa: E731
 		gaps = "; ".join(f"{x}-N with them {gap(inn, x)[0]:+.5f}+-{gap(inn, x)[1]:.5f}, without {gap(out, x)[0]:+.5f}+-{gap(out, x)[1]:.5f}" for x in ("S", "R") if known[x] and known["N"])
+		# (e5 2026-11-22 18:07: is S's ARMY the critic's old blind spot or a real gain; are S's ENDs early) S's ARMY
+		# rows same-day and S's END rows overnight, each against N's all rows and N's same type of the same kind; S's
+		# END rows' own heroes with movement left and their index in the day (rows kept since both were carried); MOVE
+		# only, same-day, the gap with its SE and d
+		full = {a: [r for r in self.scorer_arm[a] if len(r) >= 7] for a in ("S", "R", "N")}
+		army_t, end_t, move_t = int(c.ActionType.ARMY), int(c.ActionType.END), int(c.ActionType.MOVE)
+		fmt = lambda st: f"{st[0]:+.5f}+-{st[1]:.5f} (n {st[2]})"  # noqa: E731
+		vs = lambda a, b: f"{a[0] - b[0]:+.5f}+-{float(np.hypot(a[1], b[1])):.5f}"  # noqa: E731
+		blind = []
+		for t, t_name, night in ((army_t, "ARMY", False), (end_t, "END", True)):
+			kind = "same-day" if not night else "overnight"
+			s_t = stat([r[0] for r in rows["S"] if r[1] == t and r[2] == night])
+			n_all = stat([r[0] for r in rows["N"] if r[2] == night])
+			n_t = stat([r[0] for r in rows["N"] if r[1] == t and r[2] == night])
+			blind.append(f"S {t_name} {kind} {fmt(s_t)} | N all {kind} {fmt(n_all)}: gap {vs(s_t, n_all)} | N {t_name} {kind} {fmt(n_t)}: gap {vs(s_t, n_t)}")
+		ends = {a: [r for r in full[a] if r[1] == end_t] for a in ("S", "N")}
+		end_part = "; ".join(f"{a}'s END rows {len(rs)}: heroes with movement left {np.mean([r[6] for r in rs]):.2f}, the decision's index in the day {np.mean([r[5] for r in rs]):.1f} (within the first ten {np.mean([r[5] < 10 for r in rs]):.2f})" for a, rs in ends.items() if rs)
+		mv = {a: [r[0] for r in rows[a] if r[1] == move_t and not r[2]] for a in ("S", "N")}
+		mv_s, mv_n = stat(mv["S"]), stat(mv["N"])
+		mv_sd = float(np.std(mv["S"] + mv["N"])) if len(mv["S"]) + len(mv["N"]) > 1 else float("nan")
+		mv_gap = mv_s[0] - mv_n[0]
+		move_part = f"MOVE only same-day: S {fmt(mv_s)} N {fmt(mv_n)}; S-N {vs(mv_s, mv_n)} (d {mv_gap / mv_sd if mv_sd == mv_sd and mv_sd > 0 else float('nan'):+.3f})"
 		ff = getattr(self, "scorer_follow_failed", None) or {}
 		games = getattr(self, "scorer_arm_games_seen", {})
 		return ("campaign scorer arms (the critic's mix change s -> s', rolling) " + " | ".join(lines)
 			+ f"\ncampaign scorer arms' types (count, mean): " + " || ".join(mix)
 			+ f"\ncampaign scorer arms' bookkeeping: the argmax's types {','.join(getattr(self, 'scorer_allowed', []))}; S arms left out as the policy's own {getattr(self, 'scorer_arm_fallback', 0)}; duplicates left out (a game played again) {getattr(self, 'scorer_arm_duplicates', 0)}; measurement games since the start: clean {games.get('clean', 0)}, crashed {games.get('crashed', 0)} (a crash loses its last turn's records)"
 			+ f"\ncampaign scorer arms' no-ops (same-day rows whose own action changed nothing, the record's flag; rows with it): " + (", ".join(noop_part) or "none yet") + (f"; {gaps}" if gaps else "")
+			+ "\ncampaign scorer arms' types against N: " + " || ".join(blind) + f"; {move_part}" + (f"; {end_part}" if end_part else "")
 			+ (f"; the followed advice that changed nothing: {ff['failed'] / max(ff['games'], 1):.1f} a game ({ff['failed'] / max(ff['followed'], 1):.3f} of {ff['followed']} followed, ARMY {ff['failed_army'] / max(ff['games'], 1):.1f} a game) over {ff['games']} games since the start" if ff.get("games") else ""))
 
 	def _scorer_csv(self, metrics, seconds):
@@ -2755,7 +2886,7 @@ class CampaignLearner:
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
 		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "policy_updates": int(getattr(self, "policy_updates", 0)), "optimizers_reset": str(getattr(self, "optimizers_reset", "")), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "belly_pool": getattr(self, "belly_pool", None), "belly_ev": getattr(self, "belly_ev", None), "belly_trust_ema": getattr(self, "belly_trust_ema", None), "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {})),
 			"belly_rule": self.belly_rule.state() if getattr(self, "belly_rule", None) is not None else None} if getattr(self, "critic", None) is not None else {}),
-			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates), "scorer_type_counts": dict(getattr(self, "scorer_type_counts", {})), "scorer_ema": self.scorer_ema.state() if getattr(self, "scorer_ema", None) is not None else getattr(self, "scorer_ema_state", None), "scorer_arm": getattr(self, "scorer_arm", None), "scorer_arm_games_seen": getattr(self, "scorer_arm_games_seen", None), "scorer_arm_fallback": getattr(self, "scorer_arm_fallback", 0), "scorer_targets_version": __import__("campaign_model.scorer", fromlist=["TARGETS_VERSION"]).TARGETS_VERSION} if getattr(self, "scorer", None) is not None else {})}, path)
+			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates), "scorer_type_counts": dict(getattr(self, "scorer_type_counts", {})), "scorer_ema": self.scorer_ema.state() if getattr(self, "scorer_ema", None) is not None else getattr(self, "scorer_ema_state", None), "scorer_arm": getattr(self, "scorer_arm", None), "scorer_arm_games_seen": getattr(self, "scorer_arm_games_seen", None), "scorer_arm_fallback": getattr(self, "scorer_arm_fallback", 0), "scorer_eval_state": getattr(self, "scorer_eval_state", None), "scorer_targets_version": __import__("campaign_model.scorer", fromlist=["TARGETS_VERSION"]).TARGETS_VERSION} if getattr(self, "scorer", None) is not None else {})}, path)
 
 	# ---- the loss shares (config.loss_shares) ----
 
