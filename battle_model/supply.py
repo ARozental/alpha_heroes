@@ -1193,6 +1193,9 @@ class Supply:
 
 	def start(self):
 		for kind, dataset in self.datasets.items():
+			if self.workers(kind) <= 0:  # (a kind with no workers here or remote, e.g. the scorer's eval-only line's nk2 at 0: no loader, nothing pulled; e5's eval-only line 2026-11-23)
+				print(f"supply: no {kind} loader (0 workers)", flush=True)
+				continue
 			loader = DataLoader(
 				dataset, batch_size=None, num_workers=self.workers(kind), prefetch_factor=1 if kind in ("battle", "nk2") else 8, in_order=False, persistent_workers=True,
 				multiprocessing_context=self.ctx, timeout=60, collate_fn=_identity, worker_init_fn=_worker_init,
