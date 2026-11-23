@@ -572,6 +572,8 @@ class CampaignConfig:
 	# critic's trunk uses (heads_only.frozen_names: the critic body's modules but the policy's own heads, and link_map)
 	# take no gradient and are not in the optimizer, so they stay the critic's; every other policy parameter trains
 	policy_heads_only: bool = False
+	policy_preset_check: str = ""  # (stage policy: an eval folder whose stored records GATE P6 reads: the training forward = the served preset, != the bare prior)
+	policy_train_extra: str = ""  # (stage policy with policy_heads_only: frozen-set parameters trained anyway, comma-separated: the user's learnable prior scalars, e.g. "features.force_loss,features.hall_bonus", e5 2026-11-23 12:4x)
 	# Stage D (the user, 2026-11-19: "kill the optimizer and train both togather"): a mark; at a start whose checkpoint has
 	# another (or none), both networks' Adam moments fresh and the KL control's lr_scale back to 1, the mark saved so a
 	# restart does not reset again. "" never

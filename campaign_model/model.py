@@ -250,6 +250,15 @@ class Features(dict):
 	__setattr__ = dict.__setitem__
 
 
+# The start-policy switches (each a features.<name>_on the priors read) and their presets (config.prior_preset). Their
+# values live in CustomFeatures.switches, a bool buffer the weights carry (e5 for the user, 2026-11-23 12:5x: every served
+# name and the training forward read the same preset), synced to the _on attributes at every load
+PRESETS = {
+	"h5": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True},  # (the user via e5, 2026-11-23 12:1x: the plain charge, scale starting at 15; the stored H5 games were at 10)
+}
+SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only")
+
+
 class CustomFeatures(nn.Module):
 	"""Every hand-made feature of a decision (make_custom_features: features.py's functions in order), with the game's
 	tables and the learnable parameters of the fixed priors. Each prior parameter starts at Nullkiller2's value (or the
@@ -467,6 +476,7 @@ class CustomFeatures(nn.Module):
 		self.register_buffer("empire_unit_own", torch.tensor(1.0 if empire.unit_own_form else 0.0))
 		# The stockpile discount's floor (empire.py stock_floor) the same way: 1, as before; the learner's ramp fills it
 		self.register_buffer("phi_stock_floor", torch.tensor(float(empire.stock_floor)))
+		self.register_buffer("switches", torch.zeros(len(SWITCHES), dtype=torch.bool))  # (the start-policy switches: set_switches; a checkpoint from before: all off)
 		# config.empty_as_visited (B1b's bit read as visited at the model's input: features.empty_as_visited) as a buffer the
 		# weights carry, the learner's fill; 1 to begin with and in a checkpoint from before (ADDED_HEADS: the loading model's)
 		self.register_buffer("empty_as_visited", torch.ones(()))
@@ -495,6 +505,29 @@ class CustomFeatures(nn.Module):
 		"""The power of Nullkiller2's movement discount on a MOVE tile's gain (tile_features): exactly 0 at the start (the
 		score as before), within -1.5..1.5, moving about as fast as a prior correction (CORRECTION_STEP)."""
 		return 1.5 * torch.tanh(CORRECTION_STEP * self.move_discount)
+
+	def set_switches(self, on):
+		"""The start-policy switches: on, a collection of SWITCHES names, set in the buffer and the _on attributes (the rest off)."""
+		unknown = set(on) - set(SWITCHES)
+		assert not unknown, f"unknown switches {sorted(unknown)}"
+		buf = self._buffers.get("switches")
+		if buf is not None:
+			with torch.no_grad():
+				buf.copy_(torch.tensor([name in on for name in SWITCHES], dtype=torch.bool, device=buf.device))
+		self.sync_switches()
+
+	def sync_switches(self):
+		"""The _on attributes from the switches buffer (nothing without it: the critic's body)."""
+		buf = self._buffers.get("switches")
+		if buf is None:
+			return
+		values = buf.detach().cpu().tolist()
+		for name, value in zip(SWITCHES, values):
+			setattr(self, f"{name}_on", bool(value))
+
+	def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+		super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+		self.sync_switches()  # (every load path: the learner's model, the inference server's, ScorerServed's policy)
 
 	def corrections(self):
 		return [
@@ -2021,6 +2054,7 @@ ADDED_HEADS = (  # (+ trade_option: TRADE's options' cost and unlock; option_fla
 	# model_v2.migrate_option_head)
 	"features.empire_alpha",  # (ALPHA: a checkpoint from before keeps the loading model's, its process's EmpireConfig, never 0)
 	"build_loss_view.",  # (2026-11-23: the force-buy views' tiny layers, the loading model's own zero-output init)
+	"features.switches",  # (2026-11-23 12:5x: the start-policy switches, all off in a checkpoint from before)
 	"recruit_loss_view.",
 	"features.empire_no_town",  # (B2's no-town factor, as ALPHA: the loading model's, its process's EmpireConfig)
 	"features.phi_hero_base",  # (Φ's hero base, its armyless share and the lead weight, 2026-11-15: as ALPHA, the loading model's)

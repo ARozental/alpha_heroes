@@ -23,18 +23,20 @@ POLICY_HEADS = frozenset((
 ))
 
 
-def frozen_names(model):
-	"""The names of model's parameters this step freezes, in the model's order."""
+def frozen_names(model, keep=()):
+	"""The names of model's parameters this step freezes, in the model's order; keep: names trained anyway (the policy
+	stage's prior scalars the user wants learnable: config.policy_train_extra)."""
 	from .critic import POLICY_ONLY
 
-	return [name for name, _ in model.named_parameters() if name.startswith("link_map.") or (name.split(".")[0] not in POLICY_ONLY and name.split(".")[0] not in POLICY_HEADS)]
+	keep = set(keep)
+	return [name for name, _ in model.named_parameters() if name not in keep and (name.startswith("link_map.") or (name.split(".")[0] not in POLICY_ONLY and name.split(".")[0] not in POLICY_HEADS))]
 
 
-def freeze(model):
+def freeze(model, keep=()):
 	"""requires_grad off on the frozen set, its names kept on the model (model.heads_only_frozen: train.parameter_groups
 	leaves them out, so the optimizer is made after this).
 	Returns (frozen tensors, their parameters, trained tensors, their parameters)."""
-	names = set(frozen_names(model))
+	names = set(frozen_names(model, keep))
 	model.heads_only_frozen = frozenset(names)  # (train.parameter_groups leaves these out by name)
 	sizes = [0, 0, 0, 0]
 	for name, p in model.named_parameters():

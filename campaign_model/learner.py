@@ -795,6 +795,8 @@ class CampaignLearner:
 			self.loss_scale, self.head_weights_frozen = controls_of(torch.load(config.controls_from, map_location="cpu", weights_only=False))
 			print(f"campaign: the training controls of {config.controls_from}: the loss weights {self.loss_scale and self.loss_scale['weight']}, the value heads' held weights {'taken' if self.head_weights_frozen is not None else 'none'}", flush=True)
 		set_advice_prior(self.model, config, self.version)
+		CampaignLearner._apply_preset(self, config)
+		CampaignLearner._preset_gate(self, config)
 		# The separate critic (config.critic_net, critic.py): its own network and optimizer, saved beside the policy's in
 		# the checkpoint ("critic", "critic_optimizer"), never served; the policy's link_map trains toward its states
 		self.critic = self.critic_optimizer = None
@@ -1295,6 +1297,7 @@ class CampaignLearner:
 			if self.held_updates % 20 == 1:
 				print(f"campaign: FAILURE: the updates are HELD at version {self.version} ({self.held}); {self.held_updates} updates' games dropped since. A restart lifts the hold", flush=True)
 			return False
+		CampaignLearner._progress_tab(self, games)  # (the user's live numbers on the training games themselves: progress/*)
 		started, memory = time.time(), [("waited", rss_gb())]
 		marks = [("waited", time.perf_counter())]  # (each stage's moment: the seconds between them on the memory line)
 		unread = [game for game, _ in games if not restore_inputs(game)]  # (strip_inputs: only their spool files had them)
@@ -3640,6 +3643,147 @@ class CampaignLearner:
 
 	# ---- the loss shares (config.loss_shares) ----
 
+	def _progress_tab(self, games):
+		"""(e5 for the user, 2026-11-23 13:0x: "what number should I look at in the TB that changes every step") the update's
+		finished games, every seat: progress/empire_day28 and empire_day14, the mean of Φ at that day (the run's Φ, its
+		stockpile floor; a seat lost before it 0; a game that ended before the day left out, progress/games_short_day28);
+		progress/city_hall_by_day29 (the share of seats with a City Hall in a town of theirs at day 29); recruits_per_seat
+		(TURN RECRUITs); force_buys_per_seat and worth_lost_in_trades (the chosen BUILD on a build_short entry, RECRUIT on a
+		level with no creature affordable alone: Φ's loss in their trades, features.trade_loss, a seat's mean). A reading:
+		never the update's end."""
+		try:
+			from .empire import STATUS_LOST, empire_value
+			from . import features as ft
+			from battle_model.layers import vocab_index
+			from .scorer import s_rows_inputs
+
+			phi = {14: [], 28: []}
+			short, halls, recruits, seats_n, force_n, lost = 0, [], 0, 0, 0, 0.0
+			chosen = []
+			for game, _ in games:
+				led = getattr(game, "ledgers", None) or {}
+				first = led[min(led)] if led else {"players": []}
+				colors = [p["color"] for p in first.get("players", [])]
+				seats_n += len(colors)
+				for day in (14, 28):
+					snap = led.get(day)
+					if snap is None:
+						if day == 28:
+							short += 1
+						continue
+					by = {p["color"]: p for p in snap["players"]}
+					for col in colors:
+						p = by.get(col)
+						phi[day].append(0.0 if p is None or p.get("status") == STATUS_LOST else float(empire_value(p, self.empire)["total"]))
+				snap = led.get(29)
+				if snap is not None:
+					by = {p["color"]: p for p in snap["players"]}
+					for col in colors:
+						p = by.get(col)
+						halls.append(float(bool(p) and any(12 in t.get("built", []) for t in p.get("towns", []))))
+				for d in game.decisions:
+					if d.kind == int(c.DecisionKind.TURN) and d.action_type in (int(c.ActionType.BUILD), int(c.ActionType.RECRUIT)):
+						recruits += d.action_type == int(c.ActionType.RECRUIT)
+						chosen.append(d)
+			t = self.features_cpu
+			TO, NB, LV = c.OWN_TOWNS, c.N_BUILDINGS, c.N_LEVELS
+			for i in range(0, len(chosen), 64):
+				part = chosen[i : i + 64]
+				x = s_rows_inputs(part, torch.device("cpu"))
+				with torch.no_grad():
+					faction = vocab_index(x["t_faction"][:, :TO], c.FACTION_VOCAB)
+					bcost = t.building_resources[faction]
+					rcost = t.creature_resources[vocab_index(x["t_available_creature"][:, :TO], c.CREATURE_VOCAB)]
+					have = x["g_resources"].clamp(min=0).float()
+					cannot = ((rcost > 0) & (have[:, None, None, :] < rcost)).any(-1)
+					bl, rl = ft.trade_loss(x, t, bcost), ft.trade_loss(x, t, rcost)
+				for r, d in enumerate(part):
+					k = int(d.index)
+					if d.action_type == int(c.ActionType.BUILD):
+						tt, bb = k // NB, k % NB
+						if bool(x["build_short"][r, tt, bb]) and not ("build_save" in x and bool(x["build_save"][r, tt, bb])):
+							force_n += 1
+							lost += float(bl[r, tt, bb])
+					else:
+						rest = k // c.N_RECRUIT_TARGETS
+						lv, tt = (rest // c.N_RECRUIT_AMOUNTS) % LV, rest // (c.N_RECRUIT_AMOUNTS * LV)
+						if bool(cannot[r, tt, lv]):
+							force_n += 1
+							lost += float(rl[r, tt, lv])
+			seats = max(seats_n, 1)
+			values = {"empire_day28": float(np.mean(phi[28])) if phi[28] else float("nan"), "empire_day14": float(np.mean(phi[14])) if phi[14] else float("nan"),
+				"empire_day28_se": float(np.std(phi[28], ddof=1) / np.sqrt(len(phi[28]))) if len(phi[28]) > 1 else float("nan"), "games_short_day28": float(short),
+				"city_hall_by_day29": float(np.mean(halls)) if halls else float("nan"), "recruits_per_seat": recruits / seats, "force_buys_per_seat": force_n / seats, "worth_lost_in_trades": lost / seats}
+			for name, value in values.items():
+				if value == value:
+					self.writer.add_scalar(f"progress/{name}", value, self.version)
+			print(f"campaign progress (the update's {len(games)} games, {seats_n} seats): empire at day 28 {values['empire_day28']:.0f} (se {values['empire_day28_se']:.0f}, {len(phi[28])} seats; {short} games short of day 28), at day 14 {values['empire_day14']:.0f}; "
+				f"City Hall by day 29 {values['city_hall_by_day29']:.3f}; recruits a seat {values['recruits_per_seat']:.1f}; force buys a seat {values['force_buys_per_seat']:.2f}, Φ lost in their trades a seat {values['worth_lost_in_trades']:.0f}", flush=True)
+		except Exception as error:  # noqa: BLE001 (a reading)
+			print(f"campaign: FAILURE: the progress tab's reading ({type(error).__name__}: {str(error)[:200]})", flush=True)
+
+	def _preset_gate(self, config):
+		"""GATE P6 (config.policy_preset_check: an eval folder's records): on its stored TURN decisions, the training model's
+		forward (its preset from the state) against a fresh model loaded from its state as an inference server loads it
+		(must equal: total variation 0) and against the same weights with every switch off, the bare prior (must differ);
+		the type probabilities and the MOVE, BUILD, RECRUIT tables. A failure stops the start."""
+		path = str(getattr(config, "policy_preset_check", "") or "")
+		if not path:
+			return
+		import copy
+		import glob
+		import pickle
+
+		from .model import SWITCHES, build_model
+		from .scorer import s_rows_inputs
+
+		rows = []
+		for f in sorted(glob.glob(str(Path(path) / "records_v*" / "game_*.pkl")))[:6]:
+			rows += [d for d in pickle.load(open(f, "rb"))["decisions"] if d.kind == int(c.DecisionKind.TURN)][::8]
+		rows = rows[:256]
+		if not rows:
+			raise SystemExit(f"GATE P6: no stored decisions under {path}")
+		model = copy.deepcopy(self.model).cpu().eval()
+		fresh = build_model(self.kwargs)
+		mark_resets_done(fresh)
+		fresh.load_state_dict({k: v.detach().cpu() for k, v in self.model.state_dict().items()})
+		fresh.eval()
+		bare = copy.deepcopy(model)
+		for name in SWITCHES:
+			setattr(bare.features, f"{name}_on", False)
+		keys = ("type_logp", "move_logp", "build_logp", "recruit_logp")
+		tv = {"served": {k: 0.0 for k in keys}, "bare": {k: 0.0 for k in keys}}
+		with torch.no_grad():
+			for i in range(0, len(rows), 32):
+				x = s_rows_inputs(rows[i : i + 32], torch.device("cpu"))
+				a, b, z = model(x), fresh(x), bare(x)
+				for k in keys:
+					pa = a[k].reshape(a[k].shape[0], -1).exp().nan_to_num(0)
+					for tag, o in (("served", b), ("bare", z)):
+						po = o[k].reshape(o[k].shape[0], -1).exp().nan_to_num(0)
+						tv[tag][k] = max(tv[tag][k], float((0.5 * (pa - po).abs().sum(1)).max()))
+		ok = all(v == 0.0 for v in tv["served"].values()) and tv["bare"]["type_logp"] > 0
+		print(f"GATE P6 ({len(rows)} stored decisions of {path}): the training forward against the served policy (a fresh model from its state): max total variation " + ", ".join(f"{k} {v:.2e}" for k, v in tv["served"].items()) + "; against the bare prior (every switch off): " + ", ".join(f"{k} {v:.3f}" for k, v in tv["bare"].items()) + f" -> {'PASS' if ok else 'FAIL'}", flush=True)
+		if not ok:
+			raise SystemExit("GATE P6 failed: the training forward and the served preset differ, or the preset does nothing")
+
+	def _apply_preset(self, config):
+		"""config.prior_preset (model.PRESETS): the start-policy switches set in the policy's state (CustomFeatures.switches:
+		every served name and the training forward read them; e5 for the user, 2026-11-23 12:5x). Stage policy refuses to
+		start without one: the bare prior is never trained or served by that line."""
+		from .model import PRESETS, SWITCHES
+
+		name = str(getattr(config, "prior_preset", "") or "")
+		if not name:
+			if getattr(config, "stage", "joint") == "policy":
+				raise SystemExit("campaign: stage policy needs campaign.prior_preset (the bare prior is never trained or served by this line)")
+			return
+		if name not in PRESETS:
+			raise SystemExit(f"campaign: campaign.prior_preset {name!r} is not one of {sorted(PRESETS)}")
+		self.model.features.set_switches(PRESETS[name])
+		on = [n for n in SWITCHES if getattr(self.model.features, f"{n}_on", False)]
+		print(f"campaign: the start policy's preset {name}: {', '.join(on)} (the policy's state: served and trained alike)", flush=True)
+
 	def _freeze_heads_only(self, config):
 		"""config.policy_heads_only in stage "policy": the frozen set's requires_grad off on the model just built, before its
 		optimizer is made (heads_only.freeze); self.heads_only its sizes, or None."""
@@ -3649,7 +3793,13 @@ class CampaignLearner:
 				raise SystemExit("campaign.policy_heads_only needs campaign.stage 'policy' and campaign.policy_body_from_critic")
 			from . import heads_only
 
-			self.heads_only = heads_only.freeze(self.model)
+			keep = tuple(n.strip() for n in str(getattr(config, "policy_train_extra", "") or "").split(",") if n.strip())
+			unknown = [n for n in keep if n not in dict(self.model.named_parameters())]
+			if unknown:
+				raise SystemExit(f"campaign.policy_train_extra names no parameter: {unknown}")
+			self.heads_only = heads_only.freeze(self.model, keep)
+			trained = [n for n, p in self.model.named_parameters() if p.requires_grad]
+			print(f"campaign: stage policy heads-only: trained {len(trained)} tensors ({sum(p.numel() for p in self.model.parameters() if p.requires_grad)} parameters), the extra {list(keep)}; frozen {self.heads_only[0]} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), [n for n in heads_only.frozen_names(self.model, keep)])}", flush=True)
 
 	def loss_shares(self):
 		"""Each term's share of the shared layers' gradient: the teacher's by how good we are (teacher_share), the rest

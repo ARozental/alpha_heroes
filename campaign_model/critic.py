@@ -142,6 +142,7 @@ class Critic(nn.Module):
 		for name in ("build_loss_view", "recruit_loss_view"):  # (the policy's learned force-buy views: the critic's body never scores entries)
 			if hasattr(self.body, name):
 				delattr(self.body, name)
+		self.body.features._buffers.pop("switches", None)  # (the policy's start-policy switches: the critic never reads them)
 		for name in POLICY_ONLY_SCALARS:  # (batch 2's policy scalars: the critic never reads them; plain tensors here, so its state, optimizer and hash stay as they were)
 			features = self.body.features
 			if name in features._parameters:
