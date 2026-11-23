@@ -28,7 +28,8 @@ CLASSES = ("mine", "dwelling", "pickup", "fight", "rival_hero", "rival_town", "n
 DAYS = (15, 29)
 LEDGER_DAYS = (8, 15, 22, 29)
 KNOWN_DAYS = (8, 15, 22, 29)
-COLS_VERSION = 2  # (the records' columns' version: an older game's computed again from its records; 2: restart 9's map and TRAVEL columns)
+COLS_VERSION = 3  # (the records' columns' version: an older game's computed again from its records; 2: restart 9's map and TRAVEL columns; 3: the garrison columns, e5 2026-11-23 11:2x)
+GARRISON_DAYS = (15, 22, 29)
 TRAVEL_CLASSES = ("town", "mine", "pickup", "fight", "own_town", "own_hero", "dwelling", "unrevealed", "other", "other_object")
 
 
@@ -115,6 +116,27 @@ def record_columns(records, worth_t, price):
 		out[f"towns_d{day}"] = int(own_t.sum())
 		out[f"income_d{day}"] = float((f["g_object_income"][i].clip(min=0) * price).sum())
 		out[f"main_share_d{day}"] = float(hero_w.max() / total) if total > 0 else float("nan")
+	for day in GARRISON_DAYS:  # (the strongest town of ours' garrison worth at the day's first decision: H3's eliminations, 2026-11-23)
+		i = firsts.get(day)
+		if i is None:
+			continue
+		own_t = f["t_owner"][i] == c.OWNER_SELF
+		gw = worth(f["t_garrison_creature"][i], f["t_garrison_count"][i]) * own_t
+		out[f"garrison_d{day}"] = float(gw.max()) if own_t.any() else 0.0
+	h2t = {"h2t_whole": 0, "h2t_part": 0, "t2h_whole": 0, "recruit_garrison": 0, "recruit_hero": 0}
+	for d in turn:
+		k = int(d.index)
+		if d.action_type == int(c.ActionType.ARMY):
+			src = k // (c.ARMY_SLOTS * c.N_HOLDERS * c.N_ARMY_AMOUNTS)
+			dst = (k // c.N_ARMY_AMOUNTS) % c.N_HOLDERS
+			whole = k % c.N_ARMY_AMOUNTS == int(c.ArmyAmount.ALL)
+			if src < HO and HO <= dst < HO + c.OWN_TOWNS:
+				h2t["h2t_whole" if whole else "h2t_part"] += 1
+			elif HO <= src < HO + c.OWN_TOWNS and dst < HO and whole:
+				h2t["t2h_whole"] += 1
+		elif d.action_type == int(c.ActionType.RECRUIT):
+			h2t["recruit_hero" if k % c.N_RECRUIT_TARGETS == 1 else "recruit_garrison"] += 1
+	out.update(h2t)
 	order = sorted(firsts)
 	out["heroes_lost"] = int(sum(max(0, int(ours_h[firsts[a]].sum()) - int(ours_h[firsts[b]].sum())) for a, b in zip(order, order[1:])))
 	moves = [i for i, d in enumerate(turn) if d.action_type == int(c.ActionType.MOVE)]

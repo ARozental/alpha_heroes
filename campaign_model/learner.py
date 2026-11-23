@@ -668,6 +668,8 @@ ARM_SWITCHES = {
 	"H": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_net": True, "hall_bonus": True},
 	"H2": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True},
 	"H3": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True, "force_loss_high": True},
+	"H5": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True, "force_loss_high": True},
+	"Y5": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True, "force_loss_high": True, "hall_save": True},
 	"Y3": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True, "force_loss_high": True, "hall_save": True},
 	"Y4": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True, "force_loss_high": True, "hall_save": True, "save_blocks_recruit": True, "save_recruit_price": True},
 	"Y2": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_net": True, "hall_bonus": True, "hall_save": True},
@@ -2667,7 +2669,7 @@ class CampaignLearner:
 
 		from .eval_columns import KNOWN_DAYS, TRAVEL_CLASSES
 
-		for name in ("towns_d15", "towns_d29", "income_d15", "income_d29", "heroes_lost", "main_share_d15", "main_share_d29", "moves_a_day", "move_returns", "meetings_a_day", "meetings_moved_a_day", "meetings_idle_a_day", "neutral_taken_ours", "neutral_taken_rivals") + tuple(f"dest_{k}" for k in CLASSES) + tuple(f"{v}_d{d}" for v in ("revealed", "towns_known") for d in KNOWN_DAYS) + tuple(f"tdest_{k}" for k in TRAVEL_CLASSES):
+		for name in ("garrison_d15", "garrison_d22", "garrison_d29", "h2t_whole", "h2t_part", "t2h_whole", "recruit_garrison", "recruit_hero", "towns_d15", "towns_d29", "income_d15", "income_d29", "heroes_lost", "main_share_d15", "main_share_d29", "moves_a_day", "move_returns", "meetings_a_day", "meetings_moved_a_day", "meetings_idle_a_day", "neutral_taken_ours", "neutral_taken_rivals") + tuple(f"dest_{k}" for k in CLASSES) + tuple(f"{v}_d{d}" for v in ("revealed", "towns_known") for d in KNOWN_DAYS) + tuple(f"tdest_{k}" for k in TRAVEL_CLASSES):
 			metric[name] = (lambda key: lambda g: num(g.get(key)))(name)
 		keys = sorted(set(A) & set(B))
 		parts = []
