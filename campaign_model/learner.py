@@ -903,6 +903,8 @@ class CampaignLearner:
 				names = heads_only.frozen_names(self.model, getattr(self, "heads_only_keep", ()))
 				before = [n for n in names if n not in ("features.hall_bonus", "features.save_day_cost", "features.force_loss") and not n.startswith(("build_loss_view.", "recruit_loss_view."))]
 				print(f"campaign: stage policy: the frozen set after the copy: {len(names)} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), names)}; the set before batch 2: {len(before)} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), before)}", flush=True)
+		if getattr(config, "stage", "joint") == "policy":
+			CampaignLearner._policy_probe(self, start=True)  # (the start policy's outputs on the fixed probe: the reference)
 		if self.heads_only:
 			from . import heads_only
 
@@ -1478,6 +1480,7 @@ class CampaignLearner:
 				self.server.set_model("current", self.version, self.model)
 				self.games_used += len(games)
 				self._refresh_features()
+				CampaignLearner._policy_probe(self)
 		else:
 			out_of_memory = None
 			with self.model_lock:
@@ -1504,6 +1507,7 @@ class CampaignLearner:
 				self.server.set_model("current", self.version, self.model)
 				self.games_used += len(games)
 				self._refresh_features()
+				CampaignLearner._policy_probe(self)
 				self._note_value_ev(metrics)
 				self.teacher_weight = adapted_teacher_weight(self.teacher_weight, metrics.get("teacher_kl"), self.config.teacher_kl_target)
 				self._note_gradients(metrics)
@@ -3729,6 +3733,65 @@ class CampaignLearner:
 			import traceback
 
 			print(f"campaign: FAILURE: the progress tab's reading ({type(error).__name__}: {str(error)[:200]}; at {traceback.format_exc().strip().splitlines()[-3].strip()[:160]})", flush=True)
+
+	def _policy_probe(self, start=False):
+		"""(e5 for the user, 2026-11-23 13:0x: "is the policy moving at all, and how fast", where the update's KL rounds to 0)
+		the policy on a fixed probe, config.policy_preset_check's stored TURN decisions (P6's): start=True keeps the start
+		policy's type and MOVE distributions; after each update progress/policy_shift_type and policy_shift_move (the mean
+		total variation against the start's) and policy_shift_max_type_logp (the largest change of one type's
+		log-probability where both are legal and its probability above 0.01 at the start or now). A reading: never the update's end."""
+		try:
+			if start:
+				import glob
+				import pickle
+
+				from .scorer import s_rows_inputs
+
+				path = str(getattr(self.config, "policy_preset_check", "") or "")
+				if not path:
+					return
+				rows = []
+				for f in sorted(glob.glob(str(Path(path) / "records_v*" / "game_*.pkl")))[:6]:
+					rows += [d for d in pickle.load(open(f, "rb"))["decisions"] if d.kind == int(c.DecisionKind.TURN)][::8]
+				self.probe_x = [s_rows_inputs(rows[i : i + 32], torch.device("cpu")) for i in range(0, min(len(rows), 256), 32)]
+			if not getattr(self, "probe_x", None):
+				return
+			import copy
+
+			model = copy.deepcopy(self.model).cpu().eval()
+			outs = []
+			with torch.no_grad():
+				for x in self.probe_x:
+					o = model(x)
+					outs.append((o["type_logp"].detach(), o["move_logp"].reshape(o["move_logp"].shape[0], -1).detach()))
+			del model
+			if start:
+				ref = self.out / "policy_probe_start.pt"  # (the run's TRUE start: kept over restarts)
+				if ref.exists():
+					self.probe_start = torch.load(ref, map_location="cpu", weights_only=False)
+					print(f"campaign: the policy probe: {sum(o[0].shape[0] for o in outs)} stored decisions, the run's start outputs read from {ref.name}", flush=True)
+				else:
+					self.probe_start = outs
+					torch.save(outs, ref)
+					print(f"campaign: the policy probe: {sum(o[0].shape[0] for o in outs)} stored decisions, the start policy's outputs kept ({ref.name})", flush=True)
+				return
+			tv_t, tv_m, big = [], [], 0.0
+			for (t0, m0), (t1, m1) in zip(self.probe_start, outs):
+				p0, p1 = t0.exp().nan_to_num(0), t1.exp().nan_to_num(0)
+				tv_t.append(0.5 * (p0 - p1).abs().sum(1))
+				q0, q1 = m0.exp().nan_to_num(0), m1.exp().nan_to_num(0)
+				has = q0.sum(1) > 0
+				tv_m.append((0.5 * (q0 - q1).abs().sum(1))[has])
+				both = torch.isfinite(t0) & torch.isfinite(t1) & ((p0 > 0.01) | (p1 > 0.01))  # (types a choice could take: a near-impossible type's log swings mean nothing)
+				if both.any():
+					big = max(big, float((t1 - t0)[both].abs().max()))
+			vals = {"policy_shift_type": float(torch.cat(tv_t).mean()), "policy_shift_move": float(torch.cat(tv_m).mean()) if tv_m else float("nan"), "policy_shift_max_type_logp": big}
+			for name, value in vals.items():
+				if value == value:
+					self.writer.add_scalar(f"progress/{name}", value, self.version)
+			print(f"campaign policy probe (version {self.version}): the type distribution's mean TV from the start {vals['policy_shift_type']:.2e}, MOVE's {vals['policy_shift_move']:.2e}, the largest type log-probability change {vals['policy_shift_max_type_logp']:.2e}", flush=True)
+		except Exception as error:  # noqa: BLE001 (a reading)
+			print(f"campaign: FAILURE: the policy probe ({type(error).__name__}: {str(error)[:200]})", flush=True)
 
 	def _preset_gate(self, config):
 		"""GATE P6 (config.policy_preset_check: an eval folder's records): on its stored TURN decisions, the training model's

@@ -4,7 +4,7 @@ TB and only the things we actually track"): the campaign writer passes only WHIT
 run writer)."""
 
 WHITELIST = {
-	**{f"progress/{name}": f"progress/{name}" for name in ("empire_day28", "empire_day14", "empire_day28_se", "games_short_day28", "city_hall_by_day29", "recruits_per_seat", "force_buys_per_seat", "worth_lost_in_trades")},  # (the policy stage's live numbers on its training games, e5 for the user 2026-11-23)
+	**{f"progress/{name}": f"progress/{name}" for name in ("empire_day28", "empire_day14", "empire_day28_se", "games_short_day28", "city_hall_by_day29", "recruits_per_seat", "force_buys_per_seat", "worth_lost_in_trades", "policy_shift_type", "policy_shift_move", "policy_shift_max_type_logp")},  # (the policy stage's live numbers on its training games, e5 for the user 2026-11-23)
 	# eval/ (evaluate.py's campaign_eval/*, our own policy's)
 	"campaign_eval/score_own": "eval/score", "campaign_eval/score_own_se": "eval/score_se", "campaign_eval/score_own_d28": "eval/score_d28",
 	"campaign_eval/eliminated_own": "eval/eliminated", "campaign_eval/won_own": "eval/won", "campaign_eval/short": "eval/short",
