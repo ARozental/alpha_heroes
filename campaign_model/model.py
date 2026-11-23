@@ -1492,6 +1492,19 @@ class CustomFeatures(nn.Module):
 		entered = (on_tile(x["t_pos"][:, :TO], own).float() * garrison[:, None, None, :]).amax(dim=-1)
 		return (met + entered) * self.gain(self.meeting_gain)
 
+	def plain_grouped(self, x, logits, obj, fights, on_tile, ours_here, legal):
+		"""(config.move_plain_group, e5 for the user 2026-11-23 05:1x) the MOVE prior's logits with a hero window's plain
+		tiles (no object, no fight, no hero or town of ours on it) counted together as one option: each of them less
+		log(the number of legal plain tiles in that window), so "walk to open ground" weighs what its average tile weighs
+		and the tiles' own values still order them within it. Off (the attribute unset or False): the logits as they are.
+		Only the prior the tables take (tile_prior): the network's readings (tile_prior_view, tile_shift) unchanged."""
+		if not getattr(self, "move_plain_group_on", False):
+			return logits
+		own_heroes = on_tile(x["h_pos"][:, :HO], x["h_present"][:, :HO] & (x["h_owner"][:, :HO] == c.OWNER_SELF)).any(dim=-1)
+		plain = (obj < 0) & ~fights & ~own_heroes & ~ours_here.any(dim=-1)
+		n = (plain & legal.bool()).flatten(1).sum(dim=1).clamp(min=1).to(logits.dtype)  # [K]
+		return logits - plain.to(logits.dtype) * torch.log(n)[:, None, None]
+
 	def tile_features(self, x, windows, f):
 		"""Each window tile's features [K, W, W, ...] (K windows): its value in gold (the object we may take there + the
 		expected return of the fight stepping there starts + the land it reveals) and that value as the MOVE prior's
@@ -1776,7 +1789,7 @@ class CustomFeatures(nn.Module):
 			dim=-1,
 		)  # CELL_FEATURES
 		return {
-			"tile_value": value, "tile_prior": logits, "tile_prior_view": view, "tile_night": night, "tile_shift": logits - prior, "move_features": move, "cell_features": cells, "tile_object_gold": object_gold, "tile_fight_gold": fight, "tile_fight_ratio": fight_ratio, "tile_fights": fights.float(),
+			"tile_value": value, "tile_prior": self.plain_grouped(x, logits, obj, fights, on_tile, ours_here, pick("move_mask")), "tile_prior_view": view, "tile_night": night, "tile_shift": logits - prior, "move_features": move, "cell_features": cells, "tile_object_gold": object_gold, "tile_fight_gold": fight, "tile_fight_ratio": fight_ratio, "tile_fights": fights.float(),
 			"tile_stacks": (monster | guarded).float(),  # (a wandering monster or its zone: model_v2's battle head)
 			"move_strength": ft.strength_view(torch.cat([this_hero, main_army], dim=-1)), "move_relative": relative,  # (model_v2: MOVE_STRENGTH, MOVE_RELATIVE)
 			"move_rate": rate,  # (model_v2: the MOVE pair's gain-per-movement and IRR views, MOVE_RATE)

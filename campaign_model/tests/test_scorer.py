@@ -451,3 +451,36 @@ def test_arm_r_served_differs_from_p_only_in_the_type():
 			outs[arm] = m.eval()(xs)
 	differ = [k for k in outs["R"] if torch.is_tensor(outs["R"][k]) and not torch.equal(outs["R"][k], outs["P"][k])]
 	assert differ == ["type_logp"], differ
+
+
+def test_move_plain_group_off_is_identical_and_on_moves_only_move_and_type():
+	"""(config.move_plain_group, e5 for the user 2026-11-23) off (unset or False): every output bit for bit; on: only the
+	MOVE table and the type log-probabilities move; arm X's served state against P's the same."""
+	from campaign_model import constants as c
+	from campaign_model.scorer import ScorerServed, Scales, served_state
+
+	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
+	xs = {k: torch.from_numpy(v) for k, v in x.items()}
+	t = policy.features
+	policy.eval()
+	with torch.no_grad():
+		base = policy(xs)
+		t.move_plain_group_on = False
+		off = policy(xs)
+		t.move_plain_group_on = True
+		on = policy(xs)
+	t.move_plain_group_on = False
+	for k in base:
+		if torch.is_tensor(base[k]):
+			assert torch.equal(base[k], off[k]), k
+	moved = sorted(k for k in base if torch.is_tensor(base[k]) and not torch.equal(base[k], on[k]))
+	assert set(moved) <= {"move_logp", "type_logp"} and "move_logp" in moved, moved
+	allowed = np.ones(len(c.ActionType), dtype=bool)
+	outs = {}
+	for arm in "XP":
+		m = ScorerServed(copy.deepcopy(policy))
+		m.load_state_dict(served_state(policy, m.scorer, Scales(), allowed, 1e-6, end_zero=True, tilt="move_entries", recruit_offer=(arm == "X"), move_plain_group=(arm == "X")))
+		with torch.no_grad():
+			outs[arm] = m.eval()(xs)
+	differ = sorted(k for k in outs["X"] if torch.is_tensor(outs["X"][k]) and not torch.equal(outs["X"][k], outs["P"][k]))
+	assert set(differ) <= {"move_logp", "type_logp"}, differ

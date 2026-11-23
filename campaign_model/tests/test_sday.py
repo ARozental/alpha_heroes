@@ -330,3 +330,32 @@ def test_rp_schedule_and_pairs_with_backfill(monkeypatch, tmp_path):
 	monkeypatch.setattr("builtins.print", lambda *a, **k: lines.append(" ".join(map(str, a))))
 	CampaignLearner._tilt_pairs(SimpleNamespace(out=tmp_path), "R", "P")
 	assert "recruit_day_share +0.2500" in lines[-1] and "end_gold +800.0000" in lines[-1] and "score +0.2000" in lines[-1], lines[-1]
+
+
+def test_xpr_order_skips_played_and_ledger_columns(monkeypatch, tmp_path):
+	"""(restart 8) the X/P/R order: X r0, P r1 (skipped when played), X r1, R r1, P r2 ...; ledger_columns: our army and
+	towns against the mean rival seat's at days 8, 15, 22, 29."""
+	import json
+
+	from campaign_model import eval_columns
+	from campaign_model.records import Game
+
+	ran = []
+	monkeypatch.setattr(CampaignLearner, "_scorer_eval", lambda self, which: ran.append((which, L.XPR_ORDER[int(self.scorer_eval_state.get("xpr_n", 0))][1])) or {"ok": 1})
+	from battle_model import supply as supply_module
+
+	monkeypatch.setattr(supply_module, "SHARED", SimpleNamespace(hold_campaign=SimpleNamespace(value=0)))
+	(tmp_path / "eval_tilt_P").mkdir()
+	(tmp_path / "eval_tilt_P" / "eval_games.jsonl").write_text(json.dumps({"setup": 1, "replicate": 1}) + "\n")
+	cfg = SimpleNamespace(scorer_eval_every=5, scorer_eval_sampled=True, scorer_eval_xpr=True, scorer_eval_rp=False, scorer_eval_tilt_arms=False, scorer_eval_first_own=5, scorer_eval_hold_arms=True, scorer_eval_hold_slots=4)
+	me = SimpleNamespace(config=cfg, scorer_eval_state={}, scorer_updates=400, scorer_own_updates_here=5, evaluating=lambda: False, scorer_gain=1e-6, out=tmp_path)
+	for upd in (400, 405, 410, 415):
+		me.scorer_updates = upd
+		CampaignLearner._maybe_scorer_eval(me)
+		me.evaluation.join(5)
+	assert ran == [("X", 0), ("X", 1), ("R", 1), ("P", 2)], ran
+	snap = lambda day, ours_n, theirs_n: {"day": day, "players": [{"color": 0, "status": 0, "heroes": [{"army": [[1, ours_n]]}], "towns": [{}]}, {"color": 1, "status": 0, "heroes": [{"army": [[1, theirs_n]]}], "towns": [{}, {}]}]}  # noqa: E731
+	g = Game(ledgers={8: snap(8, 10, 30), 15: snap(15, 20, 20)})
+	cols = eval_columns.ledger_columns(g, "RED")
+	assert cols["towns_ours_d8"] == 1 and cols["towns_rivals_d8"] == 2.0 and abs(cols["army_rivals_d8"] / cols["army_ours_d8"] - 3.0) < 1e-6 and "army_ours_d22" not in cols
+	assert eval_columns.classify(np.array([53, -1, 98, 34]), np.array([0, 0, 1, 1]), np.array([-1, -1, -1, -1]), np.array([0, 0, 0, 0])).tolist() == [0, 10, 7, 8]

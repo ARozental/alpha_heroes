@@ -945,7 +945,8 @@ class ScorerServed(nn.Module):
 		self.register_buffer("allowed", torch.zeros(len(c.ActionType), dtype=torch.bool))
 		self.register_buffer("gain", torch.zeros(()))
 		self.register_buffer("end_zero", torch.zeros((), dtype=torch.bool))  # (the merit rule: END served at 0)
-		self.register_buffer("recruit_offer", torch.zeros((), dtype=torch.bool))  # (config.recruit_offer for this served name: the policy's RECRUIT offer in BUILD's form)
+		self.register_buffer("recruit_offer", torch.zeros((), dtype=torch.bool))
+		self.register_buffer("move_plain_group", torch.zeros((), dtype=torch.bool))  # (config.move_plain_group for this served name)  # (config.recruit_offer for this served name: the policy's RECRUIT offer in BUILD's form)
 		self.register_buffer("tilt", torch.zeros((), dtype=torch.long))  # (0: the tilt on types and every scored table; 1: "move_entries", the prior's type and MOVE's entries tilted only, at gain > 0)
 		self._tap = StateTap(policy)
 
@@ -953,6 +954,7 @@ class ScorerServed(nn.Module):
 		features = getattr(self.policy, "features", None)
 		if features is not None:
 			features.recruit_offer_on = bool(self.recruit_offer)
+			features.move_plain_group_on = bool(self.move_plain_group)
 		out, type_score, legal, tables = served_parts(self.policy, self.scorer, self._tap, x, self.scale, self.allowed, bool(self.end_zero))
 		if int(self.tilt) == 1 and float(self.gain) > 0:
 			type_logp, new_tables = move_entry_logits(out, tables, float(self.gain))
@@ -973,7 +975,7 @@ def served_build(model_kwargs):
 TILTS = {"types": 0, "move_entries": 1}
 
 
-def served_state(model, scorer, scales, allowed, gain=0.0, end_zero=False, tilt="types", recruit_offer=False):
+def served_state(model, scorer, scales, allowed, gain=0.0, end_zero=False, tilt="types", recruit_offer=False, move_plain_group=False):
 	"""The state the learner serves as "scorer": the policy's, the scorer's, the raw scales, the allowed types, the gain (0:
 	the argmax; > 0 the sampled policy)."""
 	state = {f"policy.{k}": v.detach().cpu() for k, v in model.state_dict().items()}
@@ -984,6 +986,7 @@ def served_state(model, scorer, scales, allowed, gain=0.0, end_zero=False, tilt=
 	state["end_zero"] = torch.as_tensor(bool(end_zero), dtype=torch.bool)
 	state["tilt"] = torch.as_tensor(TILTS[tilt], dtype=torch.long)
 	state["recruit_offer"] = torch.as_tensor(bool(recruit_offer), dtype=torch.bool)
+	state["move_plain_group"] = torch.as_tensor(bool(move_plain_group), dtype=torch.bool)
 	return state
 
 
