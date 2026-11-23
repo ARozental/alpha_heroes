@@ -305,3 +305,53 @@ def test_own_rows_weighted_to_their_loss_share():
 	m0 = train_scorer(policy, scorer, tap, opt, _pool(groups, x), None, Scales(), critic, cfg, dev, decode=model_decode)
 	assert "scorer_own_loss_share" not in m0 and m0["scorer_own_weight"] == 1.0
 	tap.close()
+
+
+def test_merit_rule_unchanged_state_reads_zero_overnight_untrained_and_end_served_at_zero():
+	"""(TARGETS_VERSION 4, rule "merit", e5 for the user 2026-11-22 23:2x) the day count held at s's on both rows and the
+	previous action hidden: a pair whose s' is s exactly reads 0 on every output; train_scorer trains no overnight pair
+	(the scales never see one; read for the record); the served END score exactly 0 and END scored even when not allowed,
+	every other type's score as before."""
+	import dataclasses
+
+	from campaign_model import constants as c
+	from campaign_model.scorer import Scales, StateTap, critic_targets, s_rows_inputs, scorer_for, served_parts, train_scorer
+
+	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
+	cfg = dataclasses.replace(cfg, scorer_target_rule="merit")
+	dev = torch.device("cpu")
+	same = copy.deepcopy(groups[0])
+	same["rows"] = [same["rows"][0], copy.copy(same["rows"][0])]
+	gs = [same] + copy.deepcopy(groups[1:])
+	for g in gs[1:4]:  # (three overnight pairs: s' the next day's)
+		g["rows"][1] = copy.copy(g["rows"][1])
+		g["rows"][1].day = g["rows"][0].day + 1
+	pool = _pool(gs, x)
+	target, valid, nd = critic_targets(critic, pool, dev, cfg)
+	first = np.asarray(pool["train"])[0::2]
+	k = [j for j, i in enumerate(first) if pool["decisions"][i] is same["rows"][0]][0]
+	assert np.allclose(target[k], 0.0, atol=1e-12), target[k]
+	assert nd.sum() == 3
+	scorer = scorer_for(policy)
+	tap = StateTap(policy)
+	scales = Scales()
+	opt = torch.optim.SGD([p for p in scorer.parameters()], lr=0.0)
+	m = train_scorer(policy, scorer, tap, opt, _pool(gs, x), None, scales, critic, cfg, dev, decode=model_decode)
+	assert float(np.asarray(scales.kn)[1].sum()) == 0.0 and float(np.asarray(scales.kn)[0].sum()) > 0  # (no overnight pair trained or scaled)
+	assert m["scorer_merit_overnight"][1] == 3 and "nk2" in m["scorer_merit_by_type"]
+	with torch.no_grad():
+		for p in scorer.parameters():
+			p.normal_(0, 0.5)
+	allowed = torch.zeros(len(c.ActionType), dtype=torch.bool)
+	allowed[[int(c.ActionType.MOVE), int(c.ActionType.BUILD)]] = True
+	xs = {k_: torch.from_numpy(v) for k_, v in x.items()}
+	scale = torch.ones(15)
+	with torch.no_grad():
+		_, ts0, legal0, _ = served_parts(policy.eval(), scorer, tap, xs, scale, allowed)
+		_, ts1, legal1, _ = served_parts(policy.eval(), scorer, tap, xs, scale, allowed, end_zero=True)
+	end = int(c.ActionType.END)
+	assert float(ts0[:, end].abs().max()) > 0 and torch.equal(ts1[:, end], torch.zeros_like(ts1[:, end]))
+	others = [t for t in range(len(c.ActionType)) if t != end]
+	assert torch.equal(ts0[:, others], ts1[:, others]) and torch.equal(legal0[:, others], legal1[:, others])
+	assert torch.equal(legal1[:, end], torch.isfinite(policy.eval()(xs)["type_logp"][:, end])) and not bool(legal0[:, end].any())
+	tap.close()

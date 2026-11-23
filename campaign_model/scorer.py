@@ -39,7 +39,7 @@ OUTPUTS = 2 * DAYS + 1  # (share 0..6, growth 0..6, end)
 NAMES = tuple(f"share{k}" for k in range(DAYS)) + tuple(f"growth{k}" for k in range(DAYS)) + ("end",)
 SCALE_ROWS = 200_000  # (the targets' scales: their sd over the first pairs, then frozen)
 CLIP = 5.0
-TARGETS_VERSION = 3  # (0: same-day pairs, the share in the heads' logits; 1: next-day pairs, the share in real units; 2: the scales by pair kind, inverse-variance weights; 3: the target rule neutral_own_today, the day count true on every row (the neutral-input read, 2026-11-22 18:3x). Measured afresh across)
+TARGETS_VERSION = 4  # (4: the rule "merit" (e5 for the user, 2026-11-22 23:2x): the day count held at s's on both rows and the previous action hidden, only same-day pairs trained, END served at exactly 0; 0: same-day pairs, the share in the heads' logits; 1: next-day pairs, the share in real units; 2: the scales by pair kind, inverse-variance weights; 3: the target rule neutral_own_today, the day count true on every row (the neutral-input read, 2026-11-22 18:3x). Measured afresh across)
 
 
 def same_day_next(decisions):
@@ -185,7 +185,7 @@ def critic_targets(critic, pool, device, config, rule=None):
 
 	pool = dict(pool)
 	rule = rule or str(getattr(config, "scorer_target_rule", "neutral") or "neutral")
-	if rule == "neutral":
+	if rule in ("neutral", "merit"):  # ("merit": the neutral read (the day count held at s's, the previous action hidden), a there-and-back shuffle summing to 0 and an unchanged state reading 0; train_scorer trains its same-day pairs only)
 		pool["adjust"] = neutral_adjust(pool_today(pool))
 	elif rule == "neutral_own_today":  # (the previous action's inputs at a first decision's values, every row its own day count: s' its s's + 1)
 		pool["adjust"] = neutral_adjust(np.array([d.today for d in pool["decisions"]], dtype=np.int64))
@@ -196,7 +196,7 @@ def critic_targets(critic, pool, device, config, rule=None):
 	elif rule == "carry_today":  # (only the day's count carried: s' keeps its own previous action)
 		pool["adjust"] = carry_adjust(pool, LAST_INPUTS[3:])
 	elif rule != "recorded":
-		raise ValueError(f"scorer_target_rule {rule!r}: neutral, carry or recorded")
+		raise ValueError(f"scorer_target_rule {rule!r}: neutral, merit, carry or recorded")
 	with torch.no_grad():
 		t, hidden, phi, _, m, _ = pool_states(critic, pool, device, config, players=True, chunk=int(getattr(config, "critic_take_chunk", 256) or 256))
 		out = critic_outputs(critic, hidden, phi, t["rivals"], t["mask"], t["share_logit"].float())
@@ -572,6 +572,8 @@ def train_scorer(model, scorer, tap, optimizer, pool, heldout, scales, critic, c
 
 	started = time.time()
 	target, valid, next_day = critic_targets(critic, pool, device, config)
+	if merit_rule(config):  # (the overnight pairs read for the record (scorer_merit_overnight), never trained or scaled)
+		valid = valid & ~next_day[:, None]
 	kind = next_day.astype(np.int64)
 	scales.observe(target, valid, kind)
 	scaled, weight = scales.scaled(target, valid, kind)
@@ -613,6 +615,17 @@ def train_scorer(model, scorer, tap, optimizer, pool, heldout, scales, critic, c
 	if own_n:
 		rw[torch.as_tensor(np.flatnonzero(own_mask), device=device)] = float(own_weight)
 	metrics["scorer_own_weight"] = float(own_weight)
+	if len(decisions):  # (the readings for the merit rule: the mean same-day mix target by type, NK2's rows and the own D rows apart, raw units)
+		mw_all = mix_weights(torch.as_tensor(np.array([d.day for d in decisions])), torch.full((len(decisions),), 36)).double().numpy()
+		mix_all = (np.where(np.isfinite(target), target, 0.0) * mw_all).sum(1)
+		own_d = np.zeros(P, dtype=bool)
+		if own_n:
+			own_d[np.flatnonzero(own_mask)[np.array(list(own_kinds)) == "D"]] = True
+		by = {}
+		for lab, sel in (("nk2", ~own_mask & ~next_day), ("own_D", own_d & ~next_day)):
+			by[lab] = {c.ActionType(int(t)).name: (float(mix_all[sel & (types == t)].mean()), int((sel & (types == t)).sum())) for t in np.unique(types[sel]) if t >= 0 and (sel & (types == t)).sum() >= 20}
+		metrics["scorer_merit_by_type"] = by
+		metrics["scorer_merit_overnight"] = (float(mix_all[next_day].mean()) if next_day.any() else float("nan"), int(next_day.sum()))
 	if own_n:  # (the scorer's predicted score for the ARMY moves it plays on D days against the critic's verdict on them, raw mix units)
 		kinds = np.array(list(own_kinds))
 		army_d = np.flatnonzero(own_mask)[(kinds == "D") & (types[own_mask] == int(c.ActionType.ARMY))]
@@ -731,7 +744,12 @@ ENTRY_TABLES = ((int(c.ActionType.MOVE), "move_logp"), (int(c.ActionType.ARMY), 
 TIE_BREAK = 1e-6  # (an argmax among entries the scorer cannot tell apart, its heads still 0: the policy's own prior decides)
 
 
-def served_parts(policy, scorer, tap, x, scale, allowed):
+def merit_rule(config):
+	"""The targets' rule is "merit": overnight pairs untrained, END served at 0."""
+	return str(getattr(config, "scorer_target_rule", "") or "") == "merit"
+
+
+def served_parts(policy, scorer, tap, x, scale, allowed, end_zero=False):
 	"""The scorer's scores at these inputs, as served: (the policy's outputs, each type's score [B, T] by the critic's mix
 	(raw units: scale), legal-and-allowed [B, T], {type: (its entries' own scores [B, E] (without the type's), its legal
 	entries [B, E], the policy's output key)} for MOVE and ARMY when allowed). The policy's forward runs once; the tap gives
@@ -746,6 +764,12 @@ def served_parts(policy, scorer, tap, x, scale, allowed):
 	mixw = mix_weights(x["g_day"], x["g_map"][:, 0]).to(glob.dtype) * scale.to(glob.dtype)  # (the outputs' common unit back to raw)
 	types = Scorer.build(scorer.types(glob).reshape(b, T, OUTPUTS))
 	type_score = (types * mixw.unsqueeze(1)).sum(-1)  # [B, T]
+	if end_zero:  # (the merit rule: END the reference "do nothing more today", its score exactly 0 and always scored; the argmax ends the day when no legal option's predicted mix is positive)
+		end = int(c.ActionType.END)
+		type_score = type_score.clone()
+		type_score[:, end] = 0.0
+		allowed = allowed.clone()
+		allowed[end] = True
 	legal = torch.isfinite(out["type_logp"]) & allowed.unsqueeze(0)
 	tables = {}
 	mv_t = int(c.ActionType.MOVE)
@@ -880,10 +904,11 @@ class ScorerServed(nn.Module):
 		self.register_buffer("scale", torch.ones(OUTPUTS))
 		self.register_buffer("allowed", torch.zeros(len(c.ActionType), dtype=torch.bool))
 		self.register_buffer("gain", torch.zeros(()))
+		self.register_buffer("end_zero", torch.zeros((), dtype=torch.bool))  # (the merit rule: END served at 0)
 		self._tap = StateTap(policy)
 
 	def forward(self, x):
-		out, type_score, legal, tables = served_parts(self.policy, self.scorer, self._tap, x, self.scale, self.allowed)
+		out, type_score, legal, tables = served_parts(self.policy, self.scorer, self._tap, x, self.scale, self.allowed, bool(self.end_zero))
 		type_logp, new_tables = sampled_logits(out, type_score, legal, tables, float(self.gain))
 		out["type_logp"] = type_logp
 		out.update(new_tables)
@@ -897,7 +922,7 @@ def served_build(model_kwargs):
 	return ScorerServed(build_model(model_kwargs))
 
 
-def served_state(model, scorer, scales, allowed, gain=0.0):
+def served_state(model, scorer, scales, allowed, gain=0.0, end_zero=False):
 	"""The state the learner serves as "scorer": the policy's, the scorer's, the raw scales, the allowed types, the gain (0:
 	the argmax; > 0 the sampled policy)."""
 	state = {f"policy.{k}": v.detach().cpu() for k, v in model.state_dict().items()}
@@ -905,6 +930,7 @@ def served_state(model, scorer, scales, allowed, gain=0.0):
 	state["scale"] = torch.as_tensor(scales.scale(), dtype=torch.float32)
 	state["allowed"] = torch.as_tensor(allowed, dtype=torch.bool)
 	state["gain"] = torch.as_tensor(float(gain), dtype=torch.float32)
+	state["end_zero"] = torch.as_tensor(bool(end_zero), dtype=torch.bool)
 	return state
 
 

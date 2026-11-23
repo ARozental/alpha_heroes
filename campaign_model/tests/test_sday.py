@@ -100,7 +100,7 @@ def test_sampled_gain_set_on_own_rows(monkeypatch):
 
 	seen = {}
 
-	def parts(model, scorer, tap, x, scale, allowed):
+	def parts(model, scorer, tap, x, scale, allowed, end_zero=False):
 		seen["n"] = x
 		return ("parts",)
 
@@ -186,7 +186,7 @@ def test_restart2_split_gate_and_names(monkeypatch):
 	served = {}
 	me2 = SimpleNamespace(config=cfg, scorer_type_counts={}, scorer_gain=3.0, scorer_ema=None, model=None, scorer=None, scorer_scales=None, version=7, server=SimpleNamespace(set_model=lambda name, v, state: served.__setitem__(name, float(state["gain"]))))
 	monkeypatch.setattr(S, "allowed_types", lambda counts: np.ones(14, bool))
-	monkeypatch.setattr(S, "served_state", lambda model, scorer, scales, allowed, gain=0.0: {"gain": __import__("torch").as_tensor(float(gain))})
+	monkeypatch.setattr(S, "served_state", lambda model, scorer, scales, allowed, gain=0.0, end_zero=False: {"gain": __import__("torch").as_tensor(float(gain))})
 	CampaignLearner._serve_scorer(me2)
 	assert served == {"scorer": 0.0, "scorer_sampled": 3.0}
 	me2.scorer_gain = 0.0  # (before the first bisection: served all the same, at a vanishing gain)

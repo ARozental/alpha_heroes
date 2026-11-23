@@ -2264,7 +2264,7 @@ class CampaignLearner:
 
 		metrics = train_scorer(self.model, self.scorer, self.scorer_tap, Optimizers(self.scorer_optimizer, getattr(self, "scorer_entry_optimizer", None)), pool, self.scorer_heldout, self.scorer_scales, self.critic, self.config, self.device, ema=self.scorer_ema,
 			own_kinds=[g.get("own_kind", "D") for g in own] if own else None)
-		self.scorer_own_metrics = {k: metrics.get(k) for k in ("scorer_own_rows", "scorer_own_target_share", "scorer_own_weight", "scorer_own_loss_share", "scorer_d_army")}
+		self.scorer_own_metrics = {k: metrics.get(k) for k in ("scorer_own_rows", "scorer_own_target_share", "scorer_own_weight", "scorer_own_loss_share", "scorer_d_army", "scorer_merit_by_type", "scorer_merit_overnight")}
 		with self.scorer_ema.applied():  # (the averaged weights' readings: the held-out and the old ruler; e5 for the user, 2026-11-22 15:53)
 			avg = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout, self.scorer_scales, self.device, self.config, boot=int(getattr(self.config, "scorer_boot", 100) or 0))
 			avg_old = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout2, self.scorer_scales, self.device, self.config) if getattr(self, "scorer_heldout2", None) else {}
@@ -2365,9 +2365,9 @@ class CampaignLearner:
 			ema = getattr(self, "scorer_ema", None)
 			if ema is not None:  # (served from the averaged weights)
 				with ema.applied():
-					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, 0.0)
+					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, 0.0, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"))
 			else:
-				state = served_state(self.model, self.scorer, self.scorer_scales, allowed, 0.0)
+				state = served_state(self.model, self.scorer, self.scorer_scales, allowed, 0.0, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"))
 			self.server.set_model("scorer", self.version, state)
 			if float(getattr(self.config, "scorer_entropy", 0.0) or 0.0) > 0:  # (restart 2: the argmax "scorer" for the S arm and D days, the sampled policy "scorer_sampled" for E days; served from the start, a vanishing gain (the prior) until the first bisection: an E day asking an unserved name aborted, 9 games at 22:01, 2026-11-22)
 				state["gain"] = torch.as_tensor(float(gain) if gain > 0 else 1e-6, dtype=torch.float32)
@@ -2471,7 +2471,7 @@ class CampaignLearner:
 			else:
 				name = "scorer_eval"
 				with self.scorer_ema.applied():
-					state = served_state(self.model, self.scorer, self.scorer_scales, allowed)
+					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"))
 				self.server.set_model(name, version, state)
 				torch.save(state, records / "served_state.pt")
 			self.battle.pin_eval()
@@ -2609,7 +2609,7 @@ class CampaignLearner:
 			scale = torch.as_tensor(self.scorer_scales.scale(), dtype=torch.float32, device=self.device)
 			self.model.train(False)
 			with torch.no_grad(), self.scorer_ema.applied():
-				parts = served_parts(self.model, self.scorer, self.scorer_tap, s_rows_inputs(rows, self.device), scale, allowed)
+				parts = served_parts(self.model, self.scorer, self.scorer_tap, s_rows_inputs(rows, self.device), scale, allowed, (str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"))
 				scope = str(getattr(self.config, "scorer_entropy_scope", "types") or "types")
 				self.scorer_gain = float(gain_for_entropy(parts, target, scope=scope))
 				self.scorer_gain_entropy = float(served_entropy(*parts, self.scorer_gain, scope=scope).mean())
@@ -2617,7 +2617,7 @@ class CampaignLearner:
 				if d_rows:  # (restart 2: END's margin under the argmax's top option on the update's D steps)
 					from .scorer import end_margins
 
-					margin, ok = end_margins(*served_parts(self.model, self.scorer, self.scorer_tap, s_rows_inputs(d_rows, self.device), scale, allowed))
+					margin, ok = end_margins(*served_parts(self.model, self.scorer, self.scorer_tap, s_rows_inputs(d_rows, self.device), scale, allowed, (str(getattr(self.config, "scorer_target_rule", "") or "") == "merit")))
 					m = margin[ok].float().cpu().numpy()
 					self.scorer_d_margin = (float(np.median(m)) if len(m) else float("nan"), float(1 - ok.float().mean()))
 			self.scorer_own_kinds = dict(Counter(g.get("own_kind", "?") for g in own))
@@ -2639,6 +2639,17 @@ class CampaignLearner:
 		return {"days": len(days), "steps_a_day": float(np.mean(steps)), "total": float(np.mean([sum(r[0] for r in v) for v in days.values()])),
 			"army": sum(1 for r in rs if r[1] == int(c.ActionType.ARMY)) / len(rs), "capped": float(np.mean([n >= cap - 1 for n in steps])) if cap > 0 else float("nan"),
 			"mix": " ".join(f"{t} {n / len(rs):.2f}" for t, n in mix.most_common(4))}
+
+	@staticmethod
+	def _merit_reading(om):
+		"""The merit rule's part of the phase line: the mean same-day mix target by type (raw units), NK2's rows and the own D
+		rows apart, and the overnight pairs' (read, never trained); '' without them."""
+		by = (om or {}).get("scorer_merit_by_type")
+		if not by:
+			return ""
+		show = lambda d: ", ".join(f"{t} {m:+.5f} ({n})" for t, (m, n) in sorted(d.items(), key=lambda kv: -kv[1][1])[:6]) or "none"  # noqa: E731
+		on = (om or {}).get("scorer_merit_overnight") or (float("nan"), 0)
+		return f"the merit targets by type: NK2 {show(by.get('nk2', {}))}; own D {show(by.get('own_D', {}))}; overnight (read, not trained) {on[0]:+.5f} ({on[1]}); "
 
 	def _phase21(self, avg):
 		"""(phase 2.1, the user 2026-11-22 21:06) each update: the play share's ramp (config.scorer_sday_share, +step an update;
@@ -2722,6 +2733,7 @@ class CampaignLearner:
 				+ own_part
 				+ f"the own steps this update {getattr(self, 'scorer_own_last', 0)} by kind {getattr(self, 'scorer_own_kinds', {})} (factor {ph['own_factor']:.3f}), the ring {len(ring)} (held out {len(getattr(self, 'scorer_own_held', []) or [])}), distinct army states {st.get('distinct', 0) / max(st.get('steps', 0), 1):.2f}; "
 				f"the own-step ruler unexplained {own_r.get('unexplained', float('nan')):.4f} same-day {own_r.get('sameday_unexplained', float('nan')):.4f} ARMY {own_r.get('unexplained_army', float('nan')):.4f}; "
+				f"{CampaignLearner._merit_reading(om)}"
 				f"the guard: same-day fit (averaged) {fit:.4f}, 5-update mean {mean5:.4f}, level {ph['level'] if ph['level'] is not None else float('nan'):.4f}{' GUARD ON' if ph['guard_on'] else ''}; the critic's hash {critic_hash(self.critic) == self.scorer_critic_hash}, the frozen set unchanged {heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names) == self.scorer_frozen_hash}", flush=True)
 			w = self.writer
 			w.add_scalar("scorer/phase_play_share", float(ph["share"]), self.version)
