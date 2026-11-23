@@ -2210,10 +2210,9 @@ class CampaignLearner:
 		own = CampaignLearner._own_take(self, int(self.config.nk2_rows) // 2)  # (the S-day arm's steps, config.scorer_own_share: 0 = NK2's alone)
 		groups = self.nk2_stream.take(int(self.config.nk2_rows) - 2 * len(own), keep_floor=True)
 		if own and groups:
-			groups = list(groups) + own
+			groups = list(groups) + own  # (the own pairs last: train_scorer weights the pool's last len(own) pairs)
 			self.scorer_own_taken = getattr(self, "scorer_own_taken", 0) + len(own)
-		elif own:  # (no NK2 take this time: the own steps back in the ring, untaken)
-			self.scorer_own = (getattr(self, "scorer_own", None) or []) + own
+		elif own:  # (no NK2 take this time: no update; the ring kept as it is)
 			own = []
 		pool = assemble(groups) if groups else None
 		if pool is None:
@@ -2263,7 +2262,9 @@ class CampaignLearner:
 
 		from .scorer import Optimizers
 
-		metrics = train_scorer(self.model, self.scorer, self.scorer_tap, Optimizers(self.scorer_optimizer, getattr(self, "scorer_entry_optimizer", None)), pool, self.scorer_heldout, self.scorer_scales, self.critic, self.config, self.device, ema=self.scorer_ema)
+		metrics = train_scorer(self.model, self.scorer, self.scorer_tap, Optimizers(self.scorer_optimizer, getattr(self, "scorer_entry_optimizer", None)), pool, self.scorer_heldout, self.scorer_scales, self.critic, self.config, self.device, ema=self.scorer_ema,
+			own_kinds=[g.get("own_kind", "D") for g in own] if own else None)
+		self.scorer_own_metrics = {k: metrics.get(k) for k in ("scorer_own_rows", "scorer_own_target_share", "scorer_own_weight", "scorer_own_loss_share", "scorer_d_army")}
 		with self.scorer_ema.applied():  # (the averaged weights' readings: the held-out and the old ruler; e5 for the user, 2026-11-22 15:53)
 			avg = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout, self.scorer_scales, self.device, self.config, boot=int(getattr(self.config, "scorer_boot", 100) or 0))
 			avg_old = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout2, self.scorer_scales, self.device, self.config) if getattr(self, "scorer_heldout2", None) else {}
@@ -2703,9 +2704,21 @@ class CampaignLearner:
 			own_r = getattr(self, "scorer_own_last_read", {}) or {}
 			fmt = lambda x, k: "none yet" if x is None else f"{x['days']} days, {x['steps_a_day']:.1f} TURN steps a day" + (f" (at the cap {x['capped']:.2f})" if k == "D" and x["capped"] == x["capped"] else "") + f", types {x['mix']}, the day's total {x['total']:+.4f}"  # noqa: E731
 			dm = getattr(self, "scorer_d_margin", (float("nan"), float("nan")))
+			if dm[0] == dm[0]:
+				ph["margins"] = (ph.get("margins", []) + [dm[0]])[-50:]
+			margin5 = float(np.mean(ph.get("margins", [])[-5:])) if ph.get("margins") else float("nan")
+			om = getattr(self, "scorer_own_metrics", {}) or {}
+			added = max(int(st.get("steps", 0) if (st := getattr(self, "scorer_own_stats", None) or {}) else 0) - len(getattr(self, "scorer_own_held", []) or []), 1)
+			reuse = getattr(self, "scorer_own_drawn", 0) / added
+			da = om.get("scorer_d_army")
+			own_part = (f"the own rows {om.get('scorer_own_rows') or 0} (weight {om.get('scorer_own_weight', 1.0) or 1.0:.3f}, the loss share {om.get('scorer_own_loss_share') if om.get('scorer_own_loss_share') is not None else float('nan'):.3f} against the target {om.get('scorer_own_target_share') if om.get('scorer_own_target_share') is not None else float('nan'):.3f}), the reuse factor {reuse:.2f}; "
+				+ (f"D's ARMY moves: the scorer predicts {da[0]:+.5f}, the critic says {da[1]:+.5f} ({da[2]} rows); " if da else "D's ARMY moves: none this update; ")
+				+ f"END's margin under the top, 5-update mean {margin5:.4f}; "
+				+ f"the NK2 buffer {self.nk2_stream.buffer_games() if getattr(self, 'nk2_stream', None) is not None else float('nan'):.0f} games (cap {getattr(self.config, 'nk2_buffer_cap_games', 0)}); ")
 			print(f"campaign scorer phase 2.1: D {fmt(d, 'D')}; END's margin under the top {dm[0]:.4f} (END the top on {dm[1]:.2f} of D steps) | E {fmt(eday, 'E')}; the gain {getattr(self, 'scorer_gain', 0.0):.4g}, the type's entropy {getattr(self, 'scorer_gain_entropy', float('nan')):.3f} on the {getattr(self, 'scorer_gain_rows', '?')} rows (target {getattr(self.config, 'scorer_entropy', 0)}) | M {fmt(mday, 'M')}; "
 				f"the play share {before:.3f} -> {ph['share']:.3f}, D's part of it {split:.3f} (the D gate: capped 5-update {capped5:.2f}, steps {steps5:.1f}: {'PASSED' if gate else 'not yet'}); "
-				f"the own steps this update {getattr(self, 'scorer_own_last', 0)} by kind {getattr(self, 'scorer_own_kinds', {})} (factor {ph['own_factor']:.3f}), the ring {len(ring)} (held out {len(getattr(self, 'scorer_own_held', []) or [])}), distinct army states {st.get('distinct', 0) / max(st.get('steps', 0), 1):.2f}; "
+				+ own_part
+				+ f"the own steps this update {getattr(self, 'scorer_own_last', 0)} by kind {getattr(self, 'scorer_own_kinds', {})} (factor {ph['own_factor']:.3f}), the ring {len(ring)} (held out {len(getattr(self, 'scorer_own_held', []) or [])}), distinct army states {st.get('distinct', 0) / max(st.get('steps', 0), 1):.2f}; "
 				f"the own-step ruler unexplained {own_r.get('unexplained', float('nan')):.4f} same-day {own_r.get('sameday_unexplained', float('nan')):.4f} ARMY {own_r.get('unexplained_army', float('nan')):.4f}; "
 				f"the guard: same-day fit (averaged) {fit:.4f}, 5-update mean {mean5:.4f}, level {ph['level'] if ph['level'] is not None else float('nan'):.4f}{' GUARD ON' if ph['guard_on'] else ''}; the critic's hash {critic_hash(self.critic) == self.scorer_critic_hash}, the frozen set unchanged {heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names) == self.scorer_frozen_hash}", flush=True)
 			w = self.writer
@@ -2752,14 +2765,17 @@ class CampaignLearner:
 			del ring[: len(ring) - keep]
 
 	def _own_take(self, pairs):
-		"""(config.scorer_own_share) the update's own steps: min(share x pairs, the ring's), the newest first, each taken once."""
+		"""(config.scorer_own_share) the update's own steps: min(share x pairs, the ring's), drawn from the ring of the newest
+		own steps without taking them out (e5 for the user, 2026-11-22 22:1x: an update never runs without own rows while the
+		ring has any; rows reused while supply is thin, the reuse factor in the phase line: drawn over added)."""
 		share = float(getattr(self.config, "scorer_own_share", 0.0) or 0.0) * float((getattr(self, "scorer_phase", None) or {}).get("own_factor", 1.0))  # (the guard's factor)
 		ring = getattr(self, "scorer_own", None) or []
 		n = min(int(share * pairs), len(ring)) if share > 0 else 0
 		if n <= 0:
 			return []
-		taken, self.scorer_own = ring[-n:], ring[:-n]
-		return taken
+		pick = np.random.default_rng().choice(len(ring), size=n, replace=False)
+		self.scorer_own_drawn = getattr(self, "scorer_own_drawn", 0) + n
+		return [ring[i] for i in sorted(pick)]
 
 	def _recompute_arms(self):
 		"""(the targets changed) the arm window emptied and every stored game's arm pairs (arm_pairs/*.pkl) queued for the

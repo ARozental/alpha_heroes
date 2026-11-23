@@ -563,7 +563,7 @@ def pair_decisions(pool):
 	return [pool["decisions"][i] for i in train[0::2]]
 
 
-def train_scorer(model, scorer, tap, optimizer, pool, heldout, scales, critic, config, device, decode=None, ema=None):
+def train_scorer(model, scorer, tap, optimizer, pool, heldout, scales, critic, config, device, decode=None, ema=None, own_kinds=None):
 	"""One update: the pool's pairs' targets from the frozen critic, the fresh reading before the steps, the scales
 	(until frozen) and the training mean, the steps (MSE over the 15 scaled outputs on the played option, a minibatch of
 	config.critic_batch pairs, config.scorer_passes passes), the held-out reading after. heldout: {"decisions",
@@ -592,6 +592,37 @@ def train_scorer(model, scorer, tap, optimizer, pool, heldout, scales, critic, c
 	fresh_s = time.time()
 	y = torch.as_tensor(scaled, device=device, dtype=torch.float32)
 	w = torch.as_tensor(weight, device=device, dtype=torch.float32)  # (0 where invalid; else (pooled sd / the kind's sd)^2)
+	# (e5 for the user, 2026-11-22 22:1x) the own steps (the pool's last len(own_kinds) pairs) weighted so they carry
+	# L = min(0.25, 5 x their share of the rows) of the loss (from this update's pre-step per-row losses), a per-row weight
+	# capped at 5; the realized share measured over the steps
+	P = len(decisions)
+	own_n = len(own_kinds) if own_kinds is not None else 0
+	own_mask = np.zeros(P, dtype=bool)
+	if own_n:
+		own_mask[P - own_n :] = True
+	row_loss = (np.where(valid, (pred - scaled) ** 2, 0.0) * weight).sum(1) if P else np.zeros(0)
+	own_weight = 1.0
+	if own_n and own_n < P:
+		share = own_n / P
+		L = min(0.25, 5 * share)
+		o, n_ = float(row_loss[own_mask].sum()), float(row_loss[~own_mask].sum())
+		if o > 0:
+			own_weight = min(5.0, (L / (1 - L)) * n_ / o)
+		metrics["scorer_own_rows"], metrics["scorer_own_target_share"] = own_n, L
+	rw = torch.ones(P, device=device, dtype=torch.float32)
+	if own_n:
+		rw[torch.as_tensor(np.flatnonzero(own_mask), device=device)] = float(own_weight)
+	metrics["scorer_own_weight"] = float(own_weight)
+	if own_n:  # (the scorer's predicted score for the ARMY moves it plays on D days against the critic's verdict on them, raw mix units)
+		kinds = np.array(list(own_kinds))
+		army_d = np.flatnonzero(own_mask)[(kinds == "D") & (types[own_mask] == int(c.ActionType.ARMY))]
+		if len(army_d):
+			cs = scales.scale()
+			day = torch.as_tensor(np.array([decisions[i].day for i in army_d]))
+			side = torch.full((len(army_d),), 36)
+			mw = mix_weights(day, side).double().numpy()
+			metrics["scorer_d_army"] = (float((pred[army_d] * cs * mw).sum(1).mean()), float((np.where(valid[army_d], target[army_d], 0.0) * mw).sum(1).mean()), int(len(army_d)))
+	own_loss_sum, all_loss_sum = 0.0, 0.0
 	batch = int(getattr(config, "critic_batch", 256) or 256)
 	micro = int(getattr(config, "scorer_micro", 64) or 64)
 	losses, steps = [], 0
@@ -605,9 +636,14 @@ def train_scorer(model, scorer, tap, optimizer, pool, heldout, scales, critic, c
 				part = rows[m0 : m0 + micro]
 				out = predict(model, scorer, tap, [decisions[i] for i in part], device, micro, grad=True, decode=decode)
 				idx = torch.as_tensor(part, device=device)
-				loss = (((out.float() - y[idx]) ** 2) * w[idx]).sum(1).sum() / len(rows)
+				per = (((out.float() - y[idx]) ** 2) * w[idx]).sum(1) * rw[idx]
+				loss = per.sum() / len(rows)
 				loss.backward()
 				total += float(loss.detach())
+				if own_n:
+					pm = torch.as_tensor(own_mask[part], device=device)
+					own_loss_sum += float(per.detach()[pm].sum())
+					all_loss_sum += float(per.detach().sum())
 			optimizer.step()
 			if ema is not None:
 				ema.update()
@@ -619,6 +655,8 @@ def train_scorer(model, scorer, tap, optimizer, pool, heldout, scales, critic, c
 		hp = predict(model, scorer, tap, heldout["decisions"], device, chunk, decode=decode).double().cpu().numpy()
 		hkind = heldout["next_day"].astype(np.int64)
 		held = ratios(hp, scales.scaled(heldout["target"], heldout["valid"], hkind)[0], heldout["valid"], scales.mean(), hkind, np.array([d.action_type for d in heldout["decisions"]]), games=heldout.get("games"), boot=int(getattr(config, "scorer_boot", 100) or 0))
+	if own_n:
+		metrics["scorer_own_loss_share"] = own_loss_sum / all_loss_sum if all_loss_sum > 0 else float("nan")
 	metrics.update(scorer_loss=float(np.mean(losses)) if losses else float("nan"), scorer_steps=steps, scorer_fresh=fresh, scorer_heldout=held,
 		scorer_scales_frozen=scales.frozen is not None, scorer_scale=dict(zip(NAMES, scales.scale().tolist())),
 		scorer_seconds={"targets": targets_s - started, "fresh": fresh_s - targets_s, "steps": steps_s - fresh_s, "heldout": time.time() - steps_s})

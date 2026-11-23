@@ -35,7 +35,8 @@ def test_own_ring_held_and_take(monkeypatch):
 	assert st["days"] == 40 and st["steps"] == 120 and st["distinct"] == 120  # (3 steps a day, 3 distinct states each)
 	assert len(me.scorer_own_held) == 3 * st["held_days"] and len(me.scorer_own) == 50  # (the ring capped at the newest 50)
 	taken = CampaignLearner._own_take(me, 100)
-	assert len(taken) == 25 and len(me.scorer_own) == 25  # (0.25 x 100, the newest, each once)
+	assert len(taken) == 25 and len(me.scorer_own) == 50 and me.scorer_own_drawn == 25  # (0.25 x 100 drawn, the ring kept: rows reused while supply is thin)
+	assert len({id(g) for g in taken}) == 25
 	assert CampaignLearner._own_take(SimpleNamespace(config=SimpleNamespace(scorer_own_share=0.0), scorer_own=list(range(9))), 100) == []
 
 

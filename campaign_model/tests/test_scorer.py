@@ -278,3 +278,30 @@ def test_the_averaged_weights_follow_at_their_decay_and_are_put_back_after_a_rea
 	assert torch.allclose(w, torch.ones(3))  # (the live weights back)
 	r = Ema({"w": w}, decay=0.9, state=e.state())
 	assert torch.allclose(r.shadow["w"], e.shadow["w"])  # (restored from the checkpoint's)
+
+
+def test_own_rows_weighted_to_their_loss_share():
+	"""(e5 for the user, 2026-11-22 22:1x) the pool's last pairs as own steps: their per-row weight set from the pre-step
+	losses so they carry min(0.25, 5 x their row share) of the loss, capped at 5; the realized share measured, near the
+	target on the first pass."""
+	from campaign_model.scorer import Scales, StateTap, scorer_for, train_scorer
+
+	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
+	dev = torch.device("cpu")
+	torch.manual_seed(0)
+	scorer = scorer_for(policy)
+	for p in scorer.parameters():
+		p.data.normal_(0, 0.02)  # (predictions off 0: every row's loss above 0)
+	tap = StateTap(policy)
+	opt = torch.optim.SGD([p for p in scorer.parameters()], lr=0.0)  # (no step moves: the realized share is the pre-step one)
+	pool = _pool(groups, x)
+	n = len(np.asarray(pool["train"])[0::2])
+	own = max(1, n // 10)
+	m = train_scorer(policy, scorer, tap, opt, pool, None, Scales(), critic, cfg, dev, decode=model_decode, own_kinds=["D"] * own)
+	L = min(0.25, 5 * own / n)
+	assert abs(m["scorer_own_target_share"] - L) < 1e-9 and 0 < m["scorer_own_weight"] <= 5.0
+	if m["scorer_own_weight"] < 5.0:
+		assert abs(m["scorer_own_loss_share"] - L) < 0.02, m
+	m0 = train_scorer(policy, scorer, tap, opt, _pool(groups, x), None, Scales(), critic, cfg, dev, decode=model_decode)
+	assert "scorer_own_loss_share" not in m0 and m0["scorer_own_weight"] == 1.0
+	tap.close()
