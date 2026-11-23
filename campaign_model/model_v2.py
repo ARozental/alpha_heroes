@@ -619,6 +619,11 @@ class CampaignModelV2(nn.Module):
 		# The economy and BUILD (e5 for the user, 2026-11-12): BUILD's situational part on each entry's bounded views
 		# (features.build_features), its output 0 at the start; made last: the others' initialisation as before
 		self.build_situational = SwiGLU(len(ft.BUILD_ENTRY), 32, 1)
+		# (the user via e5, 2026-11-23 11:0x: a force buy's cost visible to the learned side: each BUILD entry's and each RECRUIT
+		# level's bounded views (charge_linear's Φ ratio r as r / (1 + r), and short of resources), a tiny layer to its logit,
+		# zero at the start: the outputs as before, bit for bit, until it learns. Policy-only: the critic's body drops them)
+		self.build_loss_view = nn.Sequential(nn.Linear(2, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
+		self.recruit_loss_view = nn.Sequential(nn.Linear(2, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
 		zero_output(self.build_situational.down)
 
 		# (config.critic_net, the user 2026-11-18) the link loss's map of the policy's state onto the separate critic's,
@@ -1205,6 +1210,8 @@ class CampaignModelV2(nn.Module):
 				build_known = torch.where(save, build_known - day_cost * ft.days_to_afford(x, self.features), build_known)
 				build_charge = torch.where(save, torch.zeros_like(build_charge), build_charge)
 		learned[A_.BUILD] = self.build_scores(own_towns, x) + self.build_bias + self.build_situational(known.build_entry.to(own_towns.dtype)).squeeze(-1) * self.features.economy_on()  # (x the switch: its biases once trained are not 0 on a zero entry)
+		if hasattr(self, "build_loss_view"):  # (the force buy's cost as an input of the learned side: 0 at the start)
+			learned[A_.BUILD] = learned[A_.BUILD] + self.build_loss_view(force_views(x, self.features, "build").to(own_towns.dtype)).squeeze(-1)
 		prior[A_.BUILD] = self.nk2_build(known.build_rewards).squeeze(-1) - build_charge + build_known
 		offers[A_.BUILD] = best_legal(build_known - build_charge, x["build_mask"])
 		# RECRUIT: the town and each creature level's token, the amounts; Nullkiller2's prior
@@ -1221,6 +1228,8 @@ class CampaignModelV2(nn.Module):
 			dim=-1,
 		)
 		learned[A_.RECRUIT] = self.recruit_head(recruit_in).reshape(b, TO, c.N_LEVELS, c.N_RECRUIT_AMOUNTS, c.N_RECRUIT_TARGETS)
+		if hasattr(self, "recruit_loss_view"):  # (the force buy's cost as an input of the learned side: 0 at the start)
+			learned[A_.RECRUIT] = learned[A_.RECRUIT] + self.recruit_loss_view(force_views(x, self.features, "recruit").to(own_towns.dtype))[..., None]
 		recruit_charge = (trade_cost * ft.value_logit(known.recruit_trade))[..., None, None].expand_as(learned[A_.RECRUIT])
 		if getattr(self.features, "charge_ratio_on", False):  # (batch 1f: one creature's trades over its price)
 			creature_i = vocab_index(x["t_available_creature"][:, :TO], c.CREATURE_VOCAB)
@@ -1495,6 +1504,25 @@ def log_sum(a, b):
 	"""log(exp(a) + exp(b)), b finite (torch.logaddexp in operators the ONNX export has; a may be -inf: then b)."""
 	top = torch.maximum(a, b)
 	return top + torch.log(torch.exp(a - top) + torch.exp(b - top))
+
+
+def force_views(x, t, kind):
+	"""(the user via e5, 2026-11-23 11:0x) a purchase's force-buy views [B, TO, N, 2]: charge_linear's ratio r (Φ's loss in
+	the trades it makes, features.trade_loss, over its price at resource prices) as r / (1 + r), and whether it is short
+	(BUILD: build_short; RECRUIT: no creature of the level affordable alone); 0 where nothing is short. The ratio carries
+	the marketplaces we own through VCMI's own rates."""
+	TO = c.OWN_TOWNS
+	if kind == "build":
+		faction = vocab_index(x["t_faction"][:, :TO], c.FACTION_VOCAB)
+		cost = t.building_resources[faction]
+		short = x["build_short"][:, :TO].float()
+	else:
+		cost = t.creature_resources[vocab_index(x["t_available_creature"][:, :TO], c.CREATURE_VOCAB)]
+		have = x["g_resources"].clamp(min=0).float()
+		short = ((cost > 0) & (have[:, None, None, :] < cost)).any(dim=-1).float()
+	price = (cost * t.resource_price).sum(dim=-1).clamp(min=1.0)
+	ratio = ft.trade_loss(x, t, cost) / price * short
+	return torch.stack([ratio / (1.0 + ratio), short], dim=-1)
 
 
 def best_legal(logits, mask):

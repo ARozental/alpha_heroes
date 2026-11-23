@@ -2213,7 +2213,7 @@ class CampaignLearner:
 		self.scorer_critic_hash = critic_hash(self.critic)
 		self.scorer_frozen_hash = heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names)
 		del saved
-		before_batch2 = [n for n in self.scorer_frozen_names if n not in ("features.hall_bonus", "features.save_day_cost", "features.force_loss")]  # (batch 2's two scalars, frozen too: the set as it was, for the restarts' gate)
+		before_batch2 = [n for n in self.scorer_frozen_names if n not in ("features.hall_bonus", "features.save_day_cost", "features.force_loss") and not n.startswith(("build_loss_view.", "recruit_loss_view."))]  # (batch 2's two scalars, frozen too: the set as it was, for the restarts' gate)
 		print(f"campaign: stage scorer: frozen {f} tensors ({fp} parameters), hash {self.scorer_frozen_hash}; the set before batch 2: {len(before_batch2)} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), before_batch2)}; trainable {t} tensors ({tp} parameters) besides the scorer's {sum(p_.numel() for p_ in self.scorer.parameters())}; "
 			f"the critic's hash {self.scorer_critic_hash}; {'resumed at scorer update ' + str(self.scorer_updates) if self.scorer_updates else 'the step begins'}; scales {'frozen' if self.scorer_scales.frozen is not None else 'measuring'}; lr {float(getattr(config, 'scorer_lr', 1e-3)):g}", flush=True)
 

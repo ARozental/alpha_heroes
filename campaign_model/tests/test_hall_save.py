@@ -167,3 +167,23 @@ def test_y4_blocks_a_saving_towns_recruits_and_prices_the_save_by_them():
 	assert torch.isinf(blocked["recruit_logp"][:, 0]).all()
 	assert torch.equal(torch.nan_to_num(plain["recruit_logp"][:, 1:]).isinf(), torch.nan_to_num(blocked["recruit_logp"][:, 1:]).isinf())
 	assert torch.isfinite(priced["type_logp"]).any()
+
+
+def test_the_force_buy_views_start_at_zero_and_the_critic_has_none():
+	from campaign_model.critic import Critic
+	from campaign_model.tests.test_scorer import _setup
+
+	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
+	xs = {k: torch.from_numpy(v) for k, v in x.items()}
+	policy.eval()
+	with torch.no_grad():
+		with_views = policy(xs)
+		build_view, recruit_view = policy.build_loss_view, policy.recruit_loss_view
+		del policy.build_loss_view, policy.recruit_loss_view
+		without = policy(xs)
+		policy.build_loss_view, policy.recruit_loss_view = build_view, recruit_view
+	for k in with_views:
+		if torch.is_tensor(with_views[k]):
+			assert torch.equal(torch.nan_to_num(with_views[k]), torch.nan_to_num(without[k])), k
+	body = Critic(dim=32, cell_dim=8, heads=2, layers=1).body
+	assert not hasattr(body, "build_loss_view") and not hasattr(body, "recruit_loss_view")
