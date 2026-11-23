@@ -187,6 +187,8 @@ def critic_targets(critic, pool, device, config, rule=None):
 	rule = rule or str(getattr(config, "scorer_target_rule", "neutral") or "neutral")
 	if rule == "neutral":
 		pool["adjust"] = neutral_adjust(pool_today(pool))
+	elif rule == "neutral_own_today":  # (the previous action's inputs at a first decision's values, every row its own day count: s' its s's + 1)
+		pool["adjust"] = neutral_adjust(np.array([d.today for d in pool["decisions"]], dtype=np.int64))
 	elif rule == "carry":
 		pool["adjust"] = carry_adjust(pool)
 	elif rule == "carry_last":  # (the reading's split: only the previous action's three inputs carried, s' keeps its own day's count)
