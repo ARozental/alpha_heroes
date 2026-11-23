@@ -692,6 +692,8 @@ class CustomFeatures(nn.Module):
 	def force_loss_scale(self):
 		"""(charge_linear) the logits a force buy pays a unit of (what its trades lose of Φ / the purchase's price): LINEAR in
 		that ratio (the user, 2026-11-23: no log scale on a loss), 3 at the start, 0..10."""
+		if getattr(self, "force_loss_15_on", False):  # (the user via e5, 2026-11-23 11:5x: "the initial aversion to trades should be a bit stronger": start 15, 0..30)
+			return ft.bounded(self.force_loss, 0.0, 30.0, 15.0, CORRECTION_STEP)
 		if getattr(self, "force_loss_high_on", False):  # (H3, e5 for the user 2026-11-23 10:0x: start 10, 0..30: a choice must sit ~6 logits under the alternatives to happen less than once a game)
 			return ft.bounded(self.force_loss, 0.0, 30.0, 10.0, CORRECTION_STEP)
 		return ft.bounded(self.force_loss, 0.0, 10.0, 3.0, CORRECTION_STEP)

@@ -976,7 +976,12 @@ TILTS = {"types": 0, "move_entries": 1}
 # The start-policy switches a served name carries (each the policy's features.<name>_on; off: the forward as before, bit for
 # bit): recruit_offer, move_plain_group, travel_other_group (restarts 7-9); batch 1 (e5 for the user, 2026-11-23): army_group,
 # fight_group, recruit_same, army_return, cast_bias, charge_ratio
-SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate")
+# The start-policy presets (config.prior_preset): every served name the stage serves carries one, so no line plays the bare
+# prior by accident. "h5" (e5 for the user, 2026-11-23 11:5x): the eval-only line's adopted base (H3 with ARMY as in X)
+PRESETS = {
+	"h5": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True},  # (the user via e5, 2026-11-23 12:1x: the plain charge, scale starting at 15; the stored H5 games were at 10)
+}
+SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15")
 
 
 def served_state(model, scorer, scales, allowed, gain=0.0, end_zero=False, tilt="types", **switches):

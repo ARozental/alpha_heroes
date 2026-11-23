@@ -669,6 +669,8 @@ ARM_SWITCHES = {
 	"H2": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True},
 	"H3": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True, "force_loss_high": True},
 	"H5": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True, "force_loss_high": True},
+	"H5f": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True},  # (preset h5 as of 12:1x: scale 15; with the stock floor 0.10 its baseline)
+	"W5": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True, "force_loss_15": True},  # (h5 + the MOVE-entry tilt at scorer_entry_gain: the scorer's judgement on the sane start policy)
 	"Y5": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True, "force_loss_high": True, "hall_save": True},
 	"H6": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "army_return_gate": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True, "force_loss_high": True},
 	"Y3": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True, "force_loss_high": True, "hall_save": True},
@@ -2226,6 +2228,7 @@ class CampaignLearner:
 		frozen set's hashes asserted (a change stops the run); the trained set measured at the first update (the tensors
 		the loss reaches) and printed; checkpoint_latest after each update. Nothing plays: no policy update, no evals."""
 		if bool(getattr(self.config, "scorer_eval_only", False)):  # (e5 for the user, 2026-11-23: no training, the arms' evals only)
+			CampaignLearner._ramp_phi(self)  # (Φ's config at this version in the served weights: the stockpile floor, 2026-11-23 12:1x)
 			return CampaignLearner._eval_only_tick(self)
 		if not CampaignLearner.critic_ready(self):
 			return False
@@ -2396,17 +2399,21 @@ class CampaignLearner:
 			allowed = allowed_types(self.scorer_type_counts)
 			gain = float(getattr(self, "scorer_gain", 0.0) or 0.0) if float(getattr(self.config, "scorer_entropy", 0.0) or 0.0) > 0 else 0.0  # (restart 2: the sampled policy's gain, served as "scorer_sampled")
 			ema = getattr(self, "scorer_ema", None)
+			from .scorer import PRESETS
+
+			preset = PRESETS[str(self.config.prior_preset)] if str(getattr(self.config, "prior_preset", "") or "") else {}  # (every served name the preset's start policy)
 			if ema is not None:  # (served from the averaged weights)
 				with ema.applied():
-					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, 0.0, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"))
+					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, 0.0, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"), **preset)
 			else:
-				state = served_state(self.model, self.scorer, self.scorer_scales, allowed, 0.0, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"))
+				state = served_state(self.model, self.scorer, self.scorer_scales, allowed, 0.0, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"), **preset)
 			self.server.set_model("scorer", self.version, state)
 			if float(getattr(self.config, "scorer_entropy", 0.0) or 0.0) > 0:  # (restart 2: the argmax "scorer" for the S arm and D days, the sampled policy "scorer_sampled" for E days; served from the start, a vanishing gain (the prior) until the first bisection: an E day asking an unserved name aborted, 9 games at 22:01, 2026-11-22)
 				state["gain"] = torch.as_tensor(float(gain) if gain > 0 else 1e-6, dtype=torch.float32)
 				switches = {s_.strip() for s_ in str(getattr(self.config, "scorer_e_switches", "") or "").split(",") if s_.strip()}
-				for name in ("recruit_offer", "move_plain_group", "travel_other_group"):  # (the E days' player with the start-policy fixes the evals proved: config.scorer_e_switches)
-					state[name] = torch.as_tensor(name in switches, dtype=torch.bool)
+				if not preset:  # (with a preset the E days' player is the preset's, as the argmax name's)
+					for name in ("recruit_offer", "move_plain_group", "travel_other_group"):  # (the E days' player with the start-policy fixes the evals proved: config.scorer_e_switches)
+						state[name] = torch.as_tensor(name in switches, dtype=torch.bool)
 				if (str(getattr(self.config, "scorer_tilt", "types") or "types") == "move_entries"):  # (restart 6: the prior's type, MOVE's entries at the fixed entry gain)
 					state["gain"] = torch.as_tensor(float(getattr(self.config, "scorer_entry_gain", 500.0)), dtype=torch.float32)
 					state["tilt"] = torch.as_tensor(1, dtype=torch.long)
@@ -2429,6 +2436,23 @@ class CampaignLearner:
 		if every <= 0 or self.evaluating():
 			return
 		st = self.scorer_eval_state = getattr(self, "scorer_eval_state", None) or {"prior_ok": False, "last": None}
+		pool = str(getattr(self.config, "scorer_eval_pool_arm", "") or "")
+		if pool:  # (e5 for the user, 2026-11-23 11:5x: one arm every scorer_eval_every updates, replicates 0..n-1, pooled against the stored base)
+			if st.get("pool_last") is not None and self.scorer_updates - int(st["pool_last"]) < every:
+				return
+			st["pool_last"] = self.scorer_updates
+			self.eval_only_rep = (0, int(getattr(self.config, "eval_own_replicates", 1) or 1))
+
+			def run_pool():
+				try:
+					CampaignLearner._scorer_eval(self, pool)
+				except BaseException as error:  # noqa: BLE001 (a reading)
+					print(f"campaign: FAILURE: the pooled arm {pool}'s eval ({type(error).__name__}: {str(error)[:300]})", flush=True)
+
+			print(f"campaign scorer eval: starting the arm {pool} at scorer update {self.scorer_updates} (replicates 0..{self.eval_only_rep[1] - 1}; pooled against {getattr(self.config, 'scorer_eval_pool_base', '')})", flush=True)
+			self.evaluation = threading.Thread(target=run_pool, daemon=True, name="campaign-scorer-eval")
+			self.evaluation.start()
+			return
 		if bool(getattr(self.config, "scorer_eval_sampled", False)):  # (e5 for the user, 2026-11-22 23:5x: the sampled policy is the player; its own schedule)
 			if int(getattr(self, "scorer_own_updates_here", 0) or 0) < int(getattr(self.config, "scorer_eval_first_own", 0) or 0):
 				return
@@ -2621,7 +2645,7 @@ class CampaignLearner:
 			print(f"campaign: FAILURE: an eval game's recruit columns ({type(error).__name__}: {str(error)[:120]})", flush=True)
 			return {}
 
-	def _tilt_pairs(self, a="W", b="P"):
+	def _tilt_pairs(self, a="W", b="P", pooled=False):
 		"""(restarts 6, 7; e5 for the user 2026-11-23) the paired arms so far: every (setup, replicate) both arm a and arm b
 		played, a - b in each reading, the mean over pairs with the SE by setup (a setup's pairs averaged first); and each
 		arm's pooled mean over all its games, the SE by game. A folder's backfill.jsonl adds columns its older games lack."""
@@ -2653,6 +2677,8 @@ class CampaignLearner:
 							out[key] = {**own, **g} if int(g.get("cols_v", 0) or 0) > int(own.get("cols_v", 0) or 0) else {**g, **own}  # (the newer columns' version first, else the game's own)
 					else:
 						out[key] = g
+						if pooled and arm == a:  # (the pooled arm: every eval's games kept, each paired with b's game of its setup and replicate)
+							out[key + (int(g.get("version", 0) or 0),)] = out.pop(key)
 			return out
 
 		def num(v):
@@ -2663,6 +2689,8 @@ class CampaignLearner:
 			return v
 
 		A, B = games(a), games(b)
+		if pooled:  # (A's keys carry their eval's version: B looked up by setup and replicate)
+			B = {k: B[k[:2]] for k in A if k[:2] in B}
 		metric = {"score": lambda g: num(g.get("score")), "days": lambda g: num(g.get("last_day", 0)), "eliminated": lambda g: num(bool(g.get("eliminated"))),
 			"recruits": lambda g: num((g.get("types") or {}).get("RECRUIT", 0)), "recruit_day_share": lambda g: num(g.get("recruit_days")) / num(g.get("recruit_legal_days")) if num(g.get("recruit_legal_days")) > 0 else float("nan"),
 			"end_gold": lambda g: num(g.get("end_gold")), "builds": lambda g: num((g.get("types") or {}).get("BUILD", 0)), "a_day": lambda g: num(g.get("turn", 0)) / max(num(g.get("days_played", 0)) or 0, 1.0)}
@@ -2734,7 +2762,7 @@ class CampaignLearner:
 			elif bool(getattr(self.config, "scorer_eval_rp", False)) and which in ("R", "P"):  # (R r0, P r1, R r1, P r2, ...)
 				n = int((getattr(self, "scorer_eval_state", None) or {}).get("rp_n", 0) or 0)
 				replicate = n // 2 if which == "R" else (n + 1) // 2  # (its own eval.csv and eval_games.jsonl: paired only with its own kind's)
-			if bool(getattr(self.config, "scorer_eval_only", False)) and getattr(self, "eval_only_rep", None):  # (the eval-only line's arm@start)
+			if getattr(self, "eval_only_rep", None):  # (the eval-only line's arm@start; the pooled arm's evals)
 				replicate = int(self.eval_only_rep[0])
 			records = folder / f"records_v{version}"  # (e5 2026-11-22 19:4x: each game's TURN records and the weights it played, for a read of the seat's choices)
 			records.mkdir(parents=True, exist_ok=True)
@@ -2748,7 +2776,7 @@ class CampaignLearner:
 				gain = max(float(getattr(self, "scorer_gain", 0.0) or 0.0), 1e-6) if which == "sampled" else 0.0  # (the sampled policy at the update's capped gain, as "scorer_sampled" is served)
 				tilt = str(getattr(self.config, "scorer_tilt", "types") or "types") if which == "sampled" else "types"
 				if which in ("W",) + tuple(ARM_SWITCHES):  # (restart 6: one served path for both arms: the prior's type; MOVE's entries at the entry gain (W) or a vanishing one (P, R, X))
-					gain, tilt = (float(getattr(self.config, "scorer_entry_gain", 500.0)) if which == "W" else 1e-6), "move_entries"
+					gain, tilt = (float(getattr(self.config, "scorer_entry_gain", 500.0)) if which in ("W", "W5") else 1e-6), "move_entries"
 				with self.scorer_ema.applied():
 					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, gain, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"), tilt=tilt, **ARM_SWITCHES.get(which, {}))
 				self.server.set_model(name, version, state)
@@ -2782,7 +2810,7 @@ class CampaignLearner:
 
 		began = time.time()
 		cfg = self.config
-		if bool(getattr(cfg, "scorer_eval_only", False)) and getattr(self, "eval_only_rep", None):  # (the arm's own replicate count)
+		if getattr(self, "eval_only_rep", None):  # (the arm's own replicate count)
 			from dataclasses import replace as _replace
 
 			cfg = _replace(cfg, eval_own_replicates=int(self.eval_only_rep[1]))
@@ -2829,7 +2857,11 @@ class CampaignLearner:
 				f"({fallback / max(turn_n, 1):.4f}; a game's mean {per_game_fb:.4f}); the day ended within its first ten decisions {sum(g.get('early_end', 0) for g in games) / max(days, 1):.3f} of {days} player-days (a game's mean {per_game_early:.3f}); "
 				f"types: {mix}; {time.time() - began:.0f} s", flush=True)
 			if which in ("W",) + tuple(ARM_SWITCHES):
-				if bool(getattr(self.config, "scorer_eval_only", False)):  # (each arm against X and P, the stored arms)
+				pool = str(getattr(self.config, "scorer_eval_pool_arm", "") or "")
+				if pool and which == pool:  # (the pooled arm against its stored base, every eval so far)
+					CampaignLearner._tilt_pairs(self, which, str(getattr(self.config, "scorer_eval_pool_base", "") or "X"), pooled=True)
+					CampaignLearner._ledger_line(self, which, games)
+				elif bool(getattr(self.config, "scorer_eval_only", False)):  # (each arm against X and P, the stored arms)
 					for base in ("X", "P"):
 						if base != which:
 							CampaignLearner._tilt_pairs(self, which, base)
