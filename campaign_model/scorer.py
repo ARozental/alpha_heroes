@@ -779,32 +779,35 @@ def sampled_logits(out, type_score, legal, tables, gain):
 	return type_logp, new_tables
 
 
-def served_entropy(out, type_score, legal, tables, gain):
+def served_entropy(out, type_score, legal, tables, gain, scope="all"):
 	"""[B] the served policy's entropy at gain: the type's, plus each scored table's type share times its entries' (the
 	other tables are the policy's own at every gain)."""
 	type_logp, new_tables = sampled_logits(out, type_score, legal, tables, gain)
 	p = torch.exp(type_logp).nan_to_num(0.0)
 	ent = lambda lp: -(torch.exp(lp).nan_to_num(0.0) * torch.where(torch.isfinite(lp), lp, torch.zeros_like(lp))).sum(1)  # noqa: E731
 	h = ent(type_logp)
-	for t, (_, _, key) in tables.items():
+	if scope == "types":  # (the type's choice alone: the gain's hold on which kind of move, the loop's)
+		return h
+	for t, (es, el, key) in tables.items():  # (a table's entries counted where the scorer tells them apart: the gain acts there; a table still all ties is the policy's, out of the gain's reach)
 		lm = new_tables[key].reshape(new_tables[key].shape[0], -1)
-		h = h + p[:, t] * ent(lm)
+		spread = torch.where(el, es, torch.full_like(es, float("-inf"))).amax(1) - torch.where(el, es, torch.full_like(es, float("inf"))).amin(1)
+		h = h + p[:, t] * ent(lm) * (spread > 1e-12)
 	return h
 
 
-def gain_for_entropy(parts, target=2.0, low=0.0, high=1e5, steps=40):
+def gain_for_entropy(parts, target=2.0, low=0.0, high=1e5, steps=40, scope="all"):
 	"""(phase 2.1's restart 2) the gain g at which the served policy's mean entropy over these rows is target (bisection on
 	log g; the entropy falls as g grows); low when even g ~ 0 is under target, high when even high is over it."""
 	with torch.no_grad():
-		h0 = float(served_entropy(*parts, 1e-6).mean())
+		h0 = float(served_entropy(*parts, 1e-6, scope=scope).mean())
 		if h0 <= target:
-			return low
-		if float(served_entropy(*parts, high).mean()) >= target:
+			return max(low, 1e-6)  # (the prior already as sharp: the sampled prior, never the argmax (gain 0))
+		if float(served_entropy(*parts, high, scope=scope).mean()) >= target:
 			return high
 		lo, hi = 1e-6, high
 		for _ in range(steps):
 			mid = (lo * hi) ** 0.5
-			if float(served_entropy(*parts, mid).mean()) > target:
+			if float(served_entropy(*parts, mid, scope=scope).mean()) > target:
 				lo = mid
 			else:
 				hi = mid

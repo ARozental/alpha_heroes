@@ -2602,8 +2602,9 @@ class CampaignLearner:
 			self.model.train(False)
 			with torch.no_grad(), self.scorer_ema.applied():
 				parts = served_parts(self.model, self.scorer, self.scorer_tap, s_rows_inputs(rows, self.device), scale, allowed)
-				self.scorer_gain = float(gain_for_entropy(parts, target))
-				self.scorer_gain_entropy = float(served_entropy(*parts, self.scorer_gain).mean())
+				scope = str(getattr(self.config, "scorer_entropy_scope", "types") or "types")
+				self.scorer_gain = float(gain_for_entropy(parts, target, scope=scope))
+				self.scorer_gain_entropy = float(served_entropy(*parts, self.scorer_gain, scope=scope).mean())
 		except Exception as error:  # noqa: BLE001 (the gain kept as it was)
 			print(f"campaign: FAILURE: the sampled policy's gain ({type(error).__name__}: {str(error)[:200]})", flush=True)
 
