@@ -62,6 +62,7 @@ SHOWN_ONLY = ("score", "score_se", "vs_previous", "vs_previous_se", "vs_first", 
 # (c // 3 + c % 3 + 3) mod 4) the one nearest the 48's mean on both 48-setup evals: v1 0.141 against 0.144, v11 0.171
 # against 0.141 (every fourth, 0 mod 4: 0.000 and 0.066, its 2-player games all at seat 0 and its 4-player at seat 2)
 EVAL_SETS = {"rep12": (1, 3, 11, 14, 16, 18, 29, 31, 33, 36, 44, 46)}
+EVAL_SETS["other36"] = tuple(i for i in range(48) if i not in EVAL_SETS["rep12"])  # (e5 for the user, 2026-11-23 12:3x: the adopted preset confirmed on the setups it was not chosen on)
 # (the charts a named set writes: tb_filter.SET_CHARTS, served as eval_<set>/<name>; one basis a line, the old eval/
 # line kept on its own)
 

@@ -139,7 +139,7 @@ class Critic(nn.Module):
 	def __init__(self, dim=64, cell_dim=16, heads=4, layers=2, share_target="share", free_head=True, days=0):
 		super().__init__()
 		self.body = CampaignModelV2(dim=dim, cell_dim=cell_dim, heads=heads, layers=layers, share_target=share_target)
-		for name in ("build_loss_view", "recruit_loss_view"):  # (the policy's learned force-buy views: the critic's body never scores entries)
+		for name in ("build_loss_view", "recruit_loss_view", "force_relief"):  # (the policy's learned force-buy views: the critic's body never scores entries)
 			if hasattr(self.body, name):
 				delattr(self.body, name)
 		for name in POLICY_ONLY_SCALARS:  # (batch 2's policy scalars: the critic never reads them; plain tensors here, so its state, optimizer and hash stay as they were)

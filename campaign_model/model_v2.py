@@ -624,6 +624,10 @@ class CampaignModelV2(nn.Module):
 		# zero at the start: the outputs as before, bit for bit, until it learns. Policy-only: the critic's body drops them)
 		self.build_loss_view = nn.Sequential(nn.Linear(2, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
 		self.recruit_loss_view = nn.Sequential(nn.Linear(2, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
+		# (the user via e5, 2026-11-23 12:2x: "we should still be able to learn to dump real value if someone is going to take our
+		# near empty town": the force-buy charge x (1 - relief), relief in [0, 1] a zero-start readout of the buying town's
+		# danger (town_danger, left_danger, town_stakes / 1e4) and the purchase's kind (BUILD, RECRUIT); policy-only)
+		self.force_relief = zero_output(nn.Linear(5, 1))
 		zero_output(self.build_situational.down)
 
 		# (config.critic_net, the user 2026-11-18) the link loss's map of the policy's state onto the separate critic's,
@@ -1165,7 +1169,11 @@ class CampaignModelV2(nn.Module):
 		guard = self.features.town_guard_cost(x, known)  # [B, HO]
 		move_prior = move_prior - guard.gather(1, ft.slot_heroes(x)).reshape(b, HO, 1, 1)
 		learned[A_.MOVE], prior[A_.MOVE] = move + self.act_move(own_heroes).reshape(b, HO).gather(1, ft.slot_heroes(x)).reshape(b, HO, 1, 1), move_prior
-		offers[A_.MOVE] = ft.signed_offer(move_prior, x["move_mask"])  # (below 0 when every move is worse than staying)
+		if getattr(self.features, "group_table_only_on", False) and known.n > 0:  # (e5's review 2026-11-23 12:2x: the groups are one option IN the table; the type's offer reads the best tile ungrouped)
+			raw = dense(real_only(known.tile_prior_raw, known), known.windows, known.n, b) + advised("move").reshape(b, HO, W, W) - guard.gather(1, ft.slot_heroes(x)).reshape(b, HO, 1, 1)
+			offers[A_.MOVE] = ft.signed_offer(raw, x["move_mask"])
+		else:
+			offers[A_.MOVE] = ft.signed_offer(move_prior, x["move_mask"])  # (below 0 when every move is worse than staying)
 		# Nullkiller2's own choice now (schema 19: views.label), as a prior of nk_label_weight logits on its entry inside the
 		# entry's table and on its type's score, END's included (0 until turned on: config.nk2_label_prior); a targeted
 		# spell's tile in its hero's cell table too
@@ -1198,7 +1206,7 @@ class CampaignModelV2(nn.Module):
 			cost = self.features.building_resources[faction]  # [B, TO, NB, R]
 			price = (cost * self.features.resource_price).sum(dim=-1).clamp(min=1.0)
 			lost = ft.trade_loss(x, self.features, cost) * x["build_short"][:, :TO].to(cost.dtype)
-			build_charge = ft.force_charge(self.features, lost / price)
+			build_charge = ft.force_charge(self.features, lost / price) * (1.0 - force_relief(self, known, 0)).unsqueeze(-1)
 		elif getattr(self.features, "charge_net_on", False):  # (batch 1f as e5 set it for the user, 2026-11-23 08:4x: a force buy's entry = value_logit(its worth - trade_cost x the gold of worth its trades lose); the charge is that entry's difference from the entry without the trades)
 			build_charge = build_known - self.features.build_prior(x, known, lost=trade_cost * known.build_trade)
 		hall_on, save_on = getattr(self.features, "hall_bonus_on", False), getattr(self.features, "hall_save_on", False)
@@ -1240,7 +1248,7 @@ class CampaignModelV2(nn.Module):
 			cost = self.features.creature_resources[creature_i]  # [B, TO, LV, R]
 			price_one = (cost * self.features.resource_price).sum(dim=-1).clamp(min=1.0)
 			lost = ft.trade_loss(x, self.features, cost) * known.recruit_short.to(cost.dtype)
-			recruit_charge = ft.force_charge(self.features, lost / price_one)[..., None, None].expand_as(learned[A_.RECRUIT])
+			recruit_charge = (ft.force_charge(self.features, lost / price_one) * (1.0 - force_relief(self, known, 1)).unsqueeze(-1))[..., None, None].expand_as(learned[A_.RECRUIT])
 		elif getattr(self.features, "charge_net_on", False):  # (batch 1f, charge_net: value_logit(worth) - value_logit(worth - trade_cost x lost); lost is one creature's trades, where not one is affordable alone and the entry buys one)
 			gross = ft.recruit_worth(x, self.features, known.recruit_short)
 			net = gross - (trade_cost * known.recruit_trade).unsqueeze(-1)
@@ -1507,6 +1515,19 @@ def log_sum(a, b):
 	"""log(exp(a) + exp(b)), b finite (torch.logaddexp in operators the ONNX export has; a may be -inf: then b)."""
 	top = torch.maximum(a, b)
 	return top + torch.log(torch.exp(a - top) + torch.exp(b - top))
+
+
+def force_relief(model, known, kind):
+	"""(the force-buy charge's relief) [B, TO] in [0, 1]: model.force_relief over each town's danger views and the
+	purchase's kind (0 BUILD, 1 RECRUIT); 0 without the layer (the critic's body) or at its zero start."""
+	TO = c.OWN_TOWNS
+	danger = known.town_danger[:, :TO]
+	if not hasattr(model, "force_relief"):
+		return torch.zeros_like(danger)
+	kinds = torch.zeros(danger.shape + (2,), dtype=danger.dtype, device=danger.device)
+	kinds[..., kind] = 1.0
+	views = torch.cat([torch.stack([danger, known.left_danger[:, :TO], known.town_stakes[:, :TO] / 1e4], dim=-1).to(danger.dtype), kinds], dim=-1)
+	return model.force_relief(views).squeeze(-1).clamp(0.0, 1.0)
 
 
 def force_views(x, t, kind):

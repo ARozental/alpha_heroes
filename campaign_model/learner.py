@@ -2218,7 +2218,7 @@ class CampaignLearner:
 		self.scorer_critic_hash = critic_hash(self.critic)
 		self.scorer_frozen_hash = heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names)
 		del saved
-		before_batch2 = [n for n in self.scorer_frozen_names if n not in ("features.hall_bonus", "features.save_day_cost", "features.force_loss") and not n.startswith(("build_loss_view.", "recruit_loss_view."))]  # (batch 2's two scalars, frozen too: the set as it was, for the restarts' gate)
+		before_batch2 = [n for n in self.scorer_frozen_names if n not in ("features.hall_bonus", "features.save_day_cost", "features.force_loss") and not n.startswith(("build_loss_view.", "recruit_loss_view.", "force_relief."))]  # (batch 2's two scalars, frozen too: the set as it was, for the restarts' gate)
 		print(f"campaign: stage scorer: frozen {f} tensors ({fp} parameters), hash {self.scorer_frozen_hash}; the set before batch 2: {len(before_batch2)} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), before_batch2)}; trainable {t} tensors ({tp} parameters) besides the scorer's {sum(p_.numel() for p_ in self.scorer.parameters())}; "
 			f"the critic's hash {self.scorer_critic_hash}; {'resumed at scorer update ' + str(self.scorer_updates) if self.scorer_updates else 'the step begins'}; scales {'frozen' if self.scorer_scales.frozen is not None else 'measuring'}; lr {float(getattr(config, 'scorer_lr', 1e-3)):g}", flush=True)
 
@@ -2532,7 +2532,7 @@ class CampaignLearner:
 		except Exception as error:  # noqa: BLE001
 			print(f"campaign: FAILURE: an eval game's record columns ({type(error).__name__}: {str(error)[:160]})", flush=True)
 		try:
-			out.update(eval_columns.ledger_columns(game, color))
+			out.update(eval_columns.ledger_columns(game, color, getattr(self, "empire", None), int(getattr(self.config, "eval_days", 56) or 56)))
 		except Exception as error:  # noqa: BLE001
 			print(f"campaign: FAILURE: an eval game's ledger columns ({type(error).__name__}: {str(error)[:160]})", flush=True)
 		return out
@@ -2658,7 +2658,7 @@ class CampaignLearner:
 				from . import eval_columns
 
 				if (folder / "eval_games.jsonl").exists() and getattr(self, "model", None) is not None:
-					eval_columns.columns_from_records(folder, *eval_columns.tables(self.model.features))
+					eval_columns.columns_from_records(folder, *eval_columns.tables(self.model.features), getattr(self, "empire", None), int(getattr(self.config, "eval_days", 56) or 56))
 			except Exception as error:  # noqa: BLE001
 				print(f"campaign: FAILURE: the backfill of {folder.name} ({type(error).__name__}: {str(error)[:160]})", flush=True)
 			for name in ("eval_games.jsonl", "backfill.jsonl"):
@@ -2698,7 +2698,7 @@ class CampaignLearner:
 
 		from .eval_columns import KNOWN_DAYS, TRAVEL_CLASSES
 
-		for name in ("garrison_d15", "garrison_d22", "garrison_d29", "h2t_whole", "h2t_part", "t2h_whole", "recruit_garrison", "recruit_hero", "towns_d15", "towns_d29", "income_d15", "income_d29", "heroes_lost", "main_share_d15", "main_share_d29", "moves_a_day", "move_returns", "meetings_a_day", "meetings_moved_a_day", "meetings_idle_a_day", "neutral_taken_ours", "neutral_taken_rivals") + tuple(f"dest_{k}" for k in CLASSES) + tuple(f"{v}_d{d}" for v in ("revealed", "towns_known") for d in KNOWN_DAYS) + tuple(f"tdest_{k}" for k in TRAVEL_CLASSES):
+		for name in ("score_train", "garrison_d15", "garrison_d22", "garrison_d29", "h2t_whole", "h2t_part", "t2h_whole", "recruit_garrison", "recruit_hero", "towns_d15", "towns_d29", "income_d15", "income_d29", "heroes_lost", "main_share_d15", "main_share_d29", "moves_a_day", "move_returns", "meetings_a_day", "meetings_moved_a_day", "meetings_idle_a_day", "neutral_taken_ours", "neutral_taken_rivals") + tuple(f"dest_{k}" for k in CLASSES) + tuple(f"{v}_d{d}" for v in ("revealed", "towns_known") for d in KNOWN_DAYS) + tuple(f"tdest_{k}" for k in TRAVEL_CLASSES):
 			metric[name] = (lambda key: lambda g: num(g.get(key)))(name)
 		keys = sorted(set(A) & set(B))
 		parts = []

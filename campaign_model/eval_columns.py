@@ -28,7 +28,7 @@ CLASSES = ("mine", "dwelling", "pickup", "fight", "rival_hero", "rival_town", "n
 DAYS = (15, 29)
 LEDGER_DAYS = (8, 15, 22, 29)
 KNOWN_DAYS = (8, 15, 22, 29)
-COLS_VERSION = 3  # (the records' columns' version: an older game's computed again from its records; 2: restart 9's map and TRAVEL columns; 3: the garrison columns, e5 2026-11-23 11:2x)
+COLS_VERSION = 4  # (4: score_train, the share under the run's Φ, e5 2026-11-23 12:3x) (the records' columns' version: an older game's computed again from its records; 2: restart 9's map and TRAVEL columns; 3: the garrison columns, e5 2026-11-23 11:2x)
 GARRISON_DAYS = (15, 22, 29)
 TRAVEL_CLASSES = ("town", "mine", "pickup", "fight", "own_town", "own_hero", "dwelling", "unrevealed", "other", "other_object")
 
@@ -215,12 +215,21 @@ def record_columns(records, worth_t, price):
 	return out
 
 
-def ledger_columns(game, color):
-	"""The ledgers' columns: our army's worth and towns, and the mean rival seat's, at LEDGER_DAYS (a lost seat 0)."""
+def ledger_columns(game, color, empire=None, days=56):
+	"""The ledgers' columns: our army's worth and towns, and the mean rival seat's, at LEDGER_DAYS (a lost seat 0); with
+	empire (the run's EmpireConfig: its stockpile floor) score_train, the eval's score (our share x players at the eval's
+	day, evaluate.score's rule) under the TRAINING Φ instead of EVAL_EMPIRE's."""
 	from .empire import EVAL_EMPIRE, STATUS_LOST, army_worth
 	from .labels import COLORS
 
 	out = {}
+	if empire is not None and game.ledgers:
+		from .labels import share_at, share_table
+
+		first = game.ledgers[min(game.ledgers)]
+		players = len(first.get("players", []))
+		table, last = share_table(SimpleNamespace(ledgers=game.ledgers, final=getattr(game, "final", None) or []), empire)
+		out["score_train"] = float(share_at(table, color, days, last) * players)
 	for day in LEDGER_DAYS:
 		snap = (game.ledgers or {}).get(day)
 		if not snap:
@@ -261,7 +270,7 @@ def ledger_columns(game, color):
 	return out
 
 
-def columns_from_records(folder, worth_t, price):
+def columns_from_records(folder, worth_t, price, empire=None, days=56):
 	"""{(setup, replicate): the records' columns} for an eval folder's games (eval_games.jsonl's rows matched to their
 	records by color, last day and TURN actions), cached in backfill.jsonl; rows already carrying the columns skipped."""
 	folder = Path(folder)
@@ -285,13 +294,13 @@ def columns_from_records(folder, worth_t, price):
 				continue
 			turn = [d for d in g["decisions"] if d.kind == c.DecisionKind.TURN]
 			if turn:
-				recs.append((g["color"], max(d.day for d in turn), sum(1 for d in turn if d.action_type >= 0), g["decisions"], g.get("ledgers")))
+				recs.append((g["color"], max(d.day for d in turn), sum(1 for d in turn if d.action_type >= 0), g["decisions"], (g.get("ledgers"), g.get("final"))))
 		for r in need:
 			match = [(ds, led) for col, last, n, ds, led in recs if col == r["color"] and last == r["last_day"] and n == r["turn"]]
 			if len(match) == 1:
 				key = (int(r["setup"]), int(r.get("replicate", 0)))
-				ds, led = match[0]
-				extra = ledger_columns(SimpleNamespace(ledgers=led), r["color"]) if led else {}
+				ds, (led, final) = match[0]
+				extra = ledger_columns(SimpleNamespace(ledgers=led, final=final or []), r["color"], empire, days) if led else {}
 				have[key] = {**have.get(key, {}), "setup": key[0], "replicate": key[1], **record_columns(ds, worth_t, price), **extra}
 		cache.write_text("".join(json.dumps(v) + "\n" for v in have.values()))
 	return have
