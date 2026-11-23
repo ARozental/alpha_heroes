@@ -2851,7 +2851,7 @@ class CampaignLearner:
 					self.scorer_arm.setdefault(arm, [])
 					if arm in "DE":
 						self.scorer_arm_new_de = getattr(self, "scorer_arm_new_de", 0) + 1  # (this read's new scorer-day rows: the ramp steps only on fresh ones)
-					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t), bool(night), k, noop, int(g_of[k]["rows"][0].today), int(moving_of[k]))])[-(self.ARM_KEEP_DAY if arm in "DM" else self.ARM_KEEP):]
+					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t), bool(night), k, noop, int(g_of[k]["rows"][0].today), int(moving_of[k]))])[-(self.ARM_KEEP_DAY if arm in "DME" else self.ARM_KEEP):]  # (E a day kind too: kept at 2,000 rows it held its newest ~30 days, 2026-11-22 23:0x)
 		except Exception as error:  # noqa: BLE001
 			print(f"campaign: FAILURE: the arms' read ({type(error).__name__}: {str(error)[:200]})", flush=True)
 		# (value, type, overnight, no-op: the record's NO_EFFECT, None on rows kept from before it was carried)
