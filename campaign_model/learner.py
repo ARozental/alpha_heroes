@@ -667,6 +667,7 @@ ARM_SWITCHES = {
 	"F": {"recruit_offer": True, "move_plain_group": True, "charge_net": True},
 	"H": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_net": True, "hall_bonus": True},
 	"H2": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True},
+	"H3": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True, "force_loss_high": True},
 	"Y2": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_net": True, "hall_bonus": True, "hall_save": True},
 	"G": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True},
 }
