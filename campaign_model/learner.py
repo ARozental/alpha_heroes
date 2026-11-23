@@ -1297,13 +1297,13 @@ class CampaignLearner:
 			if self.held_updates % 20 == 1:
 				print(f"campaign: FAILURE: the updates are HELD at version {self.version} ({self.held}); {self.held_updates} updates' games dropped since. A restart lifts the hold", flush=True)
 			return False
-		CampaignLearner._progress_tab(self, games)  # (the user's live numbers on the training games themselves: progress/*)
 		started, memory = time.time(), [("waited", rss_gb())]
 		marks = [("waited", time.perf_counter())]  # (each stage's moment: the seconds between them on the memory line)
 		unread = [game for game, _ in games if not restore_inputs(game)]  # (strip_inputs: only their spool files had them)
 		if unread:
 			games = [(game, info) for game, info in games if not any(game is u for u in unread)]
 			unspool(unread)
+		CampaignLearner._progress_tab(self, games)  # (the user's live numbers on the training games themselves, their inputs restored: progress/*)
 		memory.append(("taken", rss_gb()))
 		marks.append(("taken", time.perf_counter()))
 		played = []
@@ -3720,7 +3720,9 @@ class CampaignLearner:
 			print(f"campaign progress (the update's {len(games)} games, {seats_n} seats): empire at day 28 {values['empire_day28']:.0f} (se {values['empire_day28_se']:.0f}, {len(phi[28])} seats; {short} games short of day 28), at day 14 {values['empire_day14']:.0f}; "
 				f"City Hall by day 29 {values['city_hall_by_day29']:.3f}; recruits a seat {values['recruits_per_seat']:.1f}; force buys a seat {values['force_buys_per_seat']:.2f}, Φ lost in their trades a seat {values['worth_lost_in_trades']:.0f}", flush=True)
 		except Exception as error:  # noqa: BLE001 (a reading)
-			print(f"campaign: FAILURE: the progress tab's reading ({type(error).__name__}: {str(error)[:200]})", flush=True)
+			import traceback
+
+			print(f"campaign: FAILURE: the progress tab's reading ({type(error).__name__}: {str(error)[:200]}; at {traceback.format_exc().strip().splitlines()[-3].strip()[:160]})", flush=True)
 
 	def _preset_gate(self, config):
 		"""GATE P6 (config.policy_preset_check: an eval folder's records): on its stored TURN decisions, the training model's
