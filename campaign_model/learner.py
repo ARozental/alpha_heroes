@@ -2166,7 +2166,7 @@ class CampaignLearner:
 		self.scorer_arm = {arm: [tuple(r) for r in (saved.get("scorer_arm") or {}).get(arm, [])] for arm in ("S", "R", "N")}  # (each arm's (critic mix change, the played type, overnight), the newest ARM_KEEP; kept over restarts)
 		self.scorer_arm_games_seen = dict(saved.get("scorer_arm_games_seen") or {"clean": 0, "crashed": 0})
 		self.scorer_arm_fallback = int(saved.get("scorer_arm_fallback", 0) or 0)
-		self.scorer_eval_state = dict(saved.get("scorer_eval_state") or {"prior_done": False, "last": None})  # (config.scorer_eval_every: the evals' schedule, kept over restarts)
+		self.scorer_eval_state = dict(saved.get("scorer_eval_state") or {"prior_ok": False, "last": None})  # (prior_done, before 2026-11-22 18:3x, marked a failed baseline done: prior_ok is set only by one that ran)  # (config.scorer_eval_every: the evals' schedule, kept over restarts)
 		self.scorer_critic_hash = critic_hash(self.critic)
 		self.scorer_frozen_hash = heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names)
 		del saved
@@ -2346,8 +2346,8 @@ class CampaignLearner:
 		every = int(getattr(self.config, "scorer_eval_every", 0) or 0)
 		if every <= 0 or self.evaluating():
 			return
-		st = self.scorer_eval_state = getattr(self, "scorer_eval_state", None) or {"prior_done": False, "last": None}
-		if not st.get("prior_done"):
+		st = self.scorer_eval_state = getattr(self, "scorer_eval_state", None) or {"prior_ok": False, "last": None}
+		if not st.get("prior_ok") and int(st.get("prior_tries", 0) or 0) < 2:  # (the baseline until it has run, two tries at most)
 			which = "prior"
 		elif st.get("last") is None or self.scorer_updates - int(st["last"]) >= every:
 			which = "scorer"
@@ -2360,15 +2360,17 @@ class CampaignLearner:
 			held = getattr(supply_module.SHARED, "hold_campaign", None) if bool(getattr(self.config, "scorer_eval_hold_arms", True)) else None
 			if held is not None:  # (the measurement games held for the eval's length: the PC short of cores; e5 2026-11-22)
 				held.value = 1
+			ok = False
 			try:
-				CampaignLearner._scorer_eval(self, which)
+				ok = CampaignLearner._scorer_eval(self, which) is not None
 			except BaseException as error:  # noqa: BLE001 (a reading: never the run's end)
 				print(f"campaign: FAILURE: the scorer's eval ({which}) ({type(error).__name__}: {str(error)[:300]})", flush=True)
 			finally:
 				if held is not None:
 					held.value = 0
 				if which == "prior":
-					st["prior_done"] = True
+					st["prior_tries"] = int(st.get("prior_tries", 0) or 0) + 1
+					st["prior_ok"] = st.get("prior_ok") or ok
 				else:
 					st["last"] = int(self.scorer_updates)
 
@@ -2387,7 +2389,12 @@ class CampaignLearner:
 		m = build_model(s["model_kwargs"])
 		mark_resets_done(m)
 		m.load_state_dict(s["model"], strict=False)
-		policy_from_critic(m, self.critic)  # (copy_ by name: across devices)
+		# (the critic's body as a CPU copy: the learner's critic is on the card, and policy_from_critic's check compares
+		# the two with torch.equal, which needs one device; 2026-11-22 18:2x the first try failed so)
+		body = {k: v.detach().cpu() for k, v in self.critic.body.state_dict().items()}
+		from types import SimpleNamespace
+
+		policy_from_critic(m, SimpleNamespace(body=SimpleNamespace(state_dict=lambda: body)))
 		set_advice_prior(m, self.config, int(s["version"]))
 		m.eval()  # (no mirror_empire: it writes the policy's empire buffers INTO the critic, the live frozen one here)
 		h = heads_only.tensors_hash(m.state_dict(), self.scorer_frozen_names)
@@ -2426,7 +2433,7 @@ class CampaignLearner:
 		began = time.time()
 		row = evaluate.evaluate(self.config, self.server, self.battle, version=version, epoch=self.scorer_updates, stop=self.stop, model=name, per_game=per_game)
 		if row is None:
-			return
+			return None
 		games = row.get("per_game", [])
 		turn_n = sum(g.get("turn", 0) for g in games)
 		types = Counter()
@@ -2445,6 +2452,7 @@ class CampaignLearner:
 		tag = "prior" if which == "prior" else "scorer"
 		self.writer.add_scalar(f"scorer/eval_{tag}_score", float(row["score"]), self.version)
 		self.writer.add_scalar(f"scorer/eval_{tag}_score_se", float(row["score_se"]), self.version)
+		return row
 
 	def _arm_game(self, key, game, info=None, map_name=""):
 		"""campaign.stage "scorer": a measurement game (AlphaMapAI seats following Nullkiller2, its arm decisions flagged):

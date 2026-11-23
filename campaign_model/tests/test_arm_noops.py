@@ -65,7 +65,7 @@ def test_followed_advice_failures_counted(monkeypatch):
 def test_scorer_eval_schedule(monkeypatch):
 	"""config.scorer_eval_every: the prior-only baseline first, then the scorer at once, then every N scorer updates."""
 	calls = []
-	monkeypatch.setattr(CampaignLearner, "_scorer_eval", lambda self, which: calls.append(which))
+	monkeypatch.setattr(CampaignLearner, "_scorer_eval", lambda self, which: calls.append(which) or {"score": 0.1})
 	me = SimpleNamespace(config=SimpleNamespace(scorer_eval_every=20), scorer_updates=70, evaluation=None)
 	me.evaluating = lambda: me.evaluation is not None and me.evaluation.is_alive()
 	for u in (70, 70, 71, 89, 90, 91, 110):
@@ -73,3 +73,23 @@ def test_scorer_eval_schedule(monkeypatch):
 		CampaignLearner._maybe_scorer_eval(me)
 		me.evaluation.join() if me.evaluation is not None else None
 	assert calls == ["prior", "scorer", "scorer", "scorer"], calls  # (70 prior, 70 scorer (at once), 90, 110)
+
+
+def test_failed_baseline_tried_again(monkeypatch):
+	"""A baseline that fails is not marked done: tried again (two tries at most), the scorer's evals not held by it."""
+	calls = []
+
+	def fake(self, which):
+		calls.append(which)
+		if which == "prior":
+			raise RuntimeError("Expected all tensors to be on the same device")
+		return {"score": 0.1}
+
+	monkeypatch.setattr(CampaignLearner, "_scorer_eval", fake)
+	me = SimpleNamespace(config=SimpleNamespace(scorer_eval_every=20, scorer_eval_hold_arms=False), scorer_updates=1, evaluation=None)
+	me.evaluating = lambda: me.evaluation is not None and me.evaluation.is_alive()
+	for u in (1, 2, 3, 23):
+		me.scorer_updates = u
+		CampaignLearner._maybe_scorer_eval(me)
+		me.evaluation.join() if me.evaluation is not None else None
+	assert calls == ["prior", "prior", "scorer", "scorer"], calls
