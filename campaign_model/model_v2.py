@@ -1175,6 +1175,10 @@ class CampaignModelV2(nn.Module):
 		# alone a charge every entry pays cancels: a BUILD with nothing affordable traded for whatever it chose)
 		trade_cost = self.features.trade_cost_weight()
 		build_charge = trade_cost * ft.value_logit(known.build_trade)
+		if getattr(self.features, "charge_ratio_on", False):  # (batch 1f, e5 for the user 2026-11-23: a force buy's charge = 1.5 x trade_cost x what its trades lose / the purchase's price (1.5: today's median charge kept); off: as before)
+			faction = vocab_index(x["t_faction"][:, :TO], c.FACTION_VOCAB)
+			price = (self.features.building_resources[faction] * self.features.resource_price).sum(dim=-1).clamp(min=1.0)
+			build_charge = 1.5 * trade_cost * known.build_trade / price
 		# + the economy (e5 for the user, 2026-11-12; config.build_economy, 0 with it off): the situational part on each
 		# entry's views, the fixed prior (features.build_prior: its gold by value_logit, each faction's own bias), which
 		# the type's offer takes as MOVE's does
@@ -1197,10 +1201,20 @@ class CampaignModelV2(nn.Module):
 		)
 		learned[A_.RECRUIT] = self.recruit_head(recruit_in).reshape(b, TO, c.N_LEVELS, c.N_RECRUIT_AMOUNTS, c.N_RECRUIT_TARGETS)
 		recruit_charge = (trade_cost * ft.value_logit(known.recruit_trade))[..., None, None].expand_as(learned[A_.RECRUIT])
+		if getattr(self.features, "charge_ratio_on", False):  # (batch 1f: one creature's trades over its price)
+			creature_i = vocab_index(x["t_available_creature"][:, :TO], c.CREATURE_VOCAB)
+			price_one = (self.features.creature_resources[creature_i] * self.features.resource_price).sum(dim=-1).clamp(min=1.0)
+			recruit_charge = (1.5 * trade_cost * known.recruit_trade / price_one)[..., None, None].expand_as(learned[A_.RECRUIT])
 		prior[A_.RECRUIT] = self.features.recruit_prior(known.town_danger).expand_as(learned[A_.RECRUIT]) - recruit_charge
 		_, upgrade_weight, book_weight, pause_weight = self.features.nk2_weights()  # (a skill's: model.CustomFeatures.option_knowledge)
 		home_weight, defend_weight, ferry_weight, hire_weight, _ = self.features.pull_weights()  # (TRADE: trade_cost_weight since 2026-11-04)
-		if getattr(self.features, "recruit_offer_on", False):  # (config.recruit_offer, e5 for the user 2026-11-23: RECRUIT's offer in BUILD's form, the worth it buys as a logit less its trades' charge; off: as before, bit for bit)
+		if getattr(self.features, "recruit_same_on", False):  # (batch 1b, e5 for the user 2026-11-23: the table and the type's offer from the same numbers: the worth bought + recruit_prior - the charge)
+			worth = ft.value_logit(ft.recruit_worth(x, self.features, known.recruit_short))[..., None].expand_as(learned[A_.RECRUIT])
+			preference = self.features.recruit_prior(known.town_danger).expand_as(learned[A_.RECRUIT])
+			best = best_legal(preference, x["recruit_mask"]).reshape((-1,) + (1,) * (preference.dim() - 1))
+			prior[A_.RECRUIT] = worth + (preference - best) - recruit_charge  # (recruit_prior orders the entries, its best legal one at 0: the worth alone sets the type's pull, B1 2026-11-23)
+			offers[A_.RECRUIT] = -pause_weight * known.recruit_pause + best_legal(prior[A_.RECRUIT], x["recruit_mask"])
+		elif getattr(self.features, "recruit_offer_on", False):  # (config.recruit_offer, e5 for the user 2026-11-23: RECRUIT's offer in BUILD's form, the worth it buys as a logit less its trades' charge; off: as before, bit for bit)
 			worth = ft.value_logit(ft.recruit_worth(x, self.features, known.recruit_short))[..., None].expand_as(learned[A_.RECRUIT])
 			offers[A_.RECRUIT] = -pause_weight * known.recruit_pause + best_legal(worth - recruit_charge, x["recruit_mask"])
 		else:
@@ -1227,6 +1241,14 @@ class CampaignModelV2(nn.Module):
 		gain, given, last = swap_terms(stack_power(x, self.features.fight_value))  # (a swap priced by the power it moves)
 		swapping = (swap_only + gain_weight * gain + last_weight * last[:, :, None, None]) * slots.swap_only.float()
 		prior[A_.ARMY] = self.features.army_prior(known.main_score if self.features.main_on else known.hero_strength[:, :HO]).expand_as(learned[A_.ARMY]) + swapping[..., None] * whole  # (M: between heroes toward the higher own score)
+		if getattr(self.features, "army_return_on", False):  # (batch 1c: a whole stack from a hero into a town's garrison, the mirror of army_take: out and back sum to 0)
+			hd = torch.arange(HD, device=src.device)
+			hero_to_town = ((hd < HO)[:, None] & (hd >= HO)[None, :] & (hd < HO + TO)[None, :]).to(prior[A_.ARMY].dtype)
+			prior[A_.ARMY] = prior[A_.ARMY] - self.features.army_take_value() * hero_to_town[None, :, None, :, None] * whole
+		if getattr(self.features, "army_group_on", False):  # (batch 1a: the legal entries the prior cannot tell apart (exactly 0) count as one option, each less log(their number))
+			zero = (prior[A_.ARMY] == 0) & x["army_mask"].bool()
+			n = zero.flatten(1).sum(dim=1).clamp(min=1).to(prior[A_.ARMY].dtype)
+			prior[A_.ARMY] = prior[A_.ARMY] - zero.to(prior[A_.ARMY].dtype) * torch.log(n).reshape((-1,) + (1,) * (prior[A_.ARMY].dim() - 1))
 		offers[A_.ARMY] = best_legal(prior[A_.ARMY], x["army_mask"])  # (below 0 when every legal move leaves troops in a mine)
 		# its target slot (schema 16): each (stack, slot) pair's learned score and the slot's kind
 		keys = self.army_slot_k(slot_rows)
@@ -1331,7 +1353,8 @@ class CampaignModelV2(nn.Module):
 			read = adv_gain * (entries - mean.reshape((b,) + (1,) * (table.dim() - 1)))
 			out[name] = flat_log_softmax(own + read, mask)
 			own_pair = pair[:, 1] if action == A_.MULTI else 0.0
-			scores.append(self.type_bias[action] + offers.get(action, 0.0) + best_legal(learned[action] + read, mask) + named + own_pair + adv_gain * adv_types["adv_type"][:, action].clamp(-ADV_CLIP, ADV_CLIP))
+			cast_bias = -1.0 if (action == A_.CAST and getattr(self.features, "cast_bias_on", False)) else 0.0  # (batch 1e: CAST -1, the user's "a small -1")
+			scores.append(self.type_bias[action] + cast_bias + offers.get(action, 0.0) + best_legal(learned[action] + read, mask) + named + own_pair + adv_gain * adv_types["adv_type"][:, action].clamp(-ADV_CLIP, ADV_CLIP))
 			legal_types.append(mask.reshape(b, -1).any(dim=-1))
 			if reading is not None:
 				reading["plain"].append(self.type_bias[action] + offers.get(action, 0.0) + best_legal(learned[action], mask) + named + own_pair)

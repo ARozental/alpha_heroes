@@ -505,3 +505,28 @@ def test_travel_other_group_off_is_identical_and_on_moves_only_travel_and_type()
 			assert torch.equal(base[k], off[k]), k
 	moved = sorted(k for k in base if torch.is_tensor(base[k]) and not torch.equal(base[k], on[k]))
 	assert set(moved) <= {"travel_logp", "type_logp"}, moved
+
+
+def test_batch1_switches_off_identical_and_on_only_their_tables():
+	"""(batch 1, e5 for the user 2026-11-23) each of army_group, fight_group, recruit_same, army_return, cast_bias,
+	charge_ratio: off (unset or False) every output bit for bit; on, only the outputs it may touch move."""
+	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
+	xs = {k: torch.from_numpy(v) for k, v in x.items()}
+	t = policy.features
+	policy.eval()
+	allowed = {"army_group": {"army_logp", "type_logp"}, "fight_group": {"move_logp", "type_logp"}, "recruit_same": {"recruit_logp", "type_logp"},
+		"army_return": {"army_logp", "multi_logp", "type_logp"}, "cast_bias": {"type_logp"}, "charge_ratio": {"build_logp", "recruit_logp", "type_logp"}}
+	with torch.no_grad():
+		base = policy(xs)
+	for name, may in allowed.items():
+		with torch.no_grad():
+			setattr(t, f"{name}_on", False)
+			off = policy(xs)
+			setattr(t, f"{name}_on", True)
+			on = policy(xs)
+		setattr(t, f"{name}_on", False)
+		for k in base:
+			if torch.is_tensor(base[k]):
+				assert torch.equal(base[k], off[k]), (name, k)
+		moved = {k for k in base if torch.is_tensor(base[k]) and not torch.equal(base[k], on[k])}
+		assert moved <= may, (name, moved)

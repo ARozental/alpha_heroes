@@ -678,6 +678,10 @@ class CustomFeatures(nn.Module):
 			+ ft.bounded(self.army_gather, 0.0, 4.0, 1.0, CORRECTION_STEP) * toward
 		)
 
+	def army_take_value(self):
+		"""army_take's value in logits (a whole stack from a town's garrison into a hero there; 1.5 at the start)."""
+		return ft.bounded(self.army_take, 0.0, 4.0, 1.5, CORRECTION_STEP)
+
 	def army_slot_priors(self):
 		"""Schema 16's ARMY priors (2026-11-07), each learned from where it starts: (a move within one army -5: on the
 		learned part, so a decision with only those keeps ARMY's type score; an entry legal only as a swap -3; the target
@@ -1195,6 +1199,8 @@ class CustomFeatures(nn.Module):
 		# and every campaign step of daac154's went eager, 3-4x slower, 2026-11-05)
 		slow, foreign = c.MultiKind.DROP_SLOW, c.MultiKind.DROP_FOREIGN
 		drops = self.drop_prior(x, f, torch.stack([gains[:, :HO, slow], gains[:, :HO, foreign]], dim=-1))
+		if getattr(self, "army_return_on", False):  # (batch 1c, e5 for the user 2026-11-23: a drop into a garrison priced as the hero-to-town move it is, -army_take; a disband as before)
+			drops = torch.where(x["h_drop_kept"][:, :HO].bool(), -self.army_take_value() * torch.ones_like(drops), drops)
 		prior[:, :HO, slow], prior[:, :HO, foreign] = drops[..., 0], drops[..., 1]
 		cost = torch.zeros_like(prior)
 		weaker = (1.0 - self.stronger_receiver(x, f)) * self.give_all_cost_weight()
@@ -1508,12 +1514,16 @@ class CustomFeatures(nn.Module):
 		entered = (on_tile(x["t_pos"][:, :TO], own).float() * garrison[:, None, None, :]).amax(dim=-1)
 		return (met + entered) * self.gain(self.meeting_gain)
 
-	def plain_grouped(self, x, logits, obj, fights, on_tile, ours_here, legal):
+	def plain_grouped(self, x, logits, obj, fights, on_tile, ours_here, legal, fight=None):
 		"""(config.move_plain_group, e5 for the user 2026-11-23 05:1x) the MOVE prior's logits with a hero window's plain
 		tiles (no object, no fight, no hero or town of ours on it) counted together as one option: each of them less
 		log(the number of legal plain tiles in that window), so "walk to open ground" weighs what its average tile weighs
 		and the tiles' own values still order them within it. Off (the attribute unset or False): the logits as they are.
 		Only the prior the tables take (tile_prior): the network's readings (tile_prior_view, tile_shift) unchanged."""
+		if getattr(self, "fight_group_on", False) and fight is not None:  # (batch 1a: the tiles whose fight would lose us more than it returns count as one option, each less log(their number))
+			losing = fights & (fight < 0)
+			k = (losing & legal.bool()).flatten(1).sum(dim=1).clamp(min=1).to(logits.dtype)
+			logits = logits - losing.to(logits.dtype) * torch.log(k)[:, None, None]
 		if not getattr(self, "move_plain_group_on", False):
 			return logits
 		own_heroes = on_tile(x["h_pos"][:, :HO], x["h_present"][:, :HO] & (x["h_owner"][:, :HO] == c.OWNER_SELF)).any(dim=-1)
@@ -1805,7 +1815,7 @@ class CustomFeatures(nn.Module):
 			dim=-1,
 		)  # CELL_FEATURES
 		return {
-			"tile_value": value, "tile_prior": self.plain_grouped(x, logits, obj, fights, on_tile, ours_here, pick("move_mask")), "tile_prior_view": view, "tile_night": night, "tile_shift": logits - prior, "move_features": move, "cell_features": cells, "tile_object_gold": object_gold, "tile_fight_gold": fight, "tile_fight_ratio": fight_ratio, "tile_fights": fights.float(),
+			"tile_value": value, "tile_prior": self.plain_grouped(x, logits, obj, fights, on_tile, ours_here, pick("move_mask"), fight), "tile_prior_view": view, "tile_night": night, "tile_shift": logits - prior, "move_features": move, "cell_features": cells, "tile_object_gold": object_gold, "tile_fight_gold": fight, "tile_fight_ratio": fight_ratio, "tile_fights": fights.float(),
 			"tile_stacks": (monster | guarded).float(),  # (a wandering monster or its zone: model_v2's battle head)
 			"move_strength": ft.strength_view(torch.cat([this_hero, main_army], dim=-1)), "move_relative": relative,  # (model_v2: MOVE_STRENGTH, MOVE_RELATIVE)
 			"move_rate": rate,  # (model_v2: the MOVE pair's gain-per-movement and IRR views, MOVE_RATE)

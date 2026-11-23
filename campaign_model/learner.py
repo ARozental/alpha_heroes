@@ -656,6 +656,15 @@ PACE_MOST_S = 0.5  # (config.critic_pace: the longest one sleep, e5 2026-11-20)
 
 
 XPR_ORDER = [("X", 0), ("P", 1), ("X", 1), ("R", 1)] + [(arm, r) for r in range(2, 200) for arm in "PXR"]  # (restart 8's eval order, e5 for the user 2026-11-23)
+# Each eval arm's start-policy switches (scorer.SWITCHES; the prior alone otherwise, through one served path): the user's
+# rulings via e5, 2026-11-23 (X: restart 8; Y1: batch 1)
+ARM_SWITCHES = {
+	"P": {},
+	"R": {"recruit_offer": True},
+	"X": {"recruit_offer": True, "move_plain_group": True},
+	"X2": {"recruit_offer": True, "move_plain_group": True, "travel_other_group": True},
+	"Y1": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_ratio": True},
+}
 X2_ORDER = [("X", 1), ("X2", 0), ("X2", 1)] + [(arm, r) for r in range(2, 200) for arm in ("P", "X", "X2")]  # (restart 9's)
 
 
@@ -2202,6 +2211,8 @@ class CampaignLearner:
 		stream (scorer.train_scorer); the held-out pairs made once from the stream's fixed held-out; the critic's and the
 		frozen set's hashes asserted (a change stops the run); the trained set measured at the first update (the tensors
 		the loss reaches) and printed; checkpoint_latest after each update. Nothing plays: no policy update, no evals."""
+		if bool(getattr(self.config, "scorer_eval_only", False)):  # (e5 for the user, 2026-11-23: no training, the arms' evals only)
+			return CampaignLearner._eval_only_tick(self)
 		if not CampaignLearner.critic_ready(self):
 			return False
 		from . import heads_only
@@ -2488,6 +2499,50 @@ class CampaignLearner:
 			print(f"campaign: FAILURE: an eval game's ledger columns ({type(error).__name__}: {str(error)[:160]})", flush=True)
 		return out
 
+	def _eval_only_tick(self):
+		"""(config.scorer_eval_only) the next arm of scorer_eval_arms not yet in its folder (replicate 0 played) starts one
+		evaluation (eval_own_replicates replicates, from 0) when none plays; the averaged weights from the checkpoint's own
+		state (no update makes them here); never an update, never a save. Returns False (no update ran)."""
+		import contextlib
+		from types import SimpleNamespace
+
+		from .scorer import Ema
+
+		if getattr(self, "scorer_ema", None) is None:
+			state = getattr(self, "scorer_ema_state", None) or {}
+			params = dict(self.model.named_parameters())
+			sp = dict(self.scorer.named_parameters())
+			named = {k: (sp if k.startswith("scorer.") else params).get(k.split(".", 1)[1]) for k in state}
+			named = {k: v for k, v in named.items() if v is not None}
+			self.scorer_ema = Ema(named, state=state) if named else None
+			if self.scorer_ema is None:
+				self.scorer_ema = SimpleNamespace(applied=contextlib.nullcontext)
+			print(f"campaign scorer eval-only: the averaged weights from the checkpoint ({len(named)} tensors); arms {getattr(self.config, 'scorer_eval_arms', '')}", flush=True)
+		if self.evaluating():
+			time.sleep(5)
+			return False
+		arms = [a.strip() for a in str(getattr(self.config, "scorer_eval_arms", "") or "").split(",") if a.strip()]
+		todo = [a for a in arms if not CampaignLearner._played(self, a, 0)]
+		if not todo:
+			if not getattr(self, "scorer_eval_only_done", False):
+				print(f"campaign scorer eval-only: every arm played ({', '.join(arms)})", flush=True)
+				self.scorer_eval_only_done = True
+			time.sleep(30)
+			return False
+		which = todo[0]
+		st = self.scorer_eval_state = getattr(self, "scorer_eval_state", None) or {}
+
+		def run():
+			try:
+				CampaignLearner._scorer_eval(self, which)
+			except BaseException as error:  # noqa: BLE001 (a reading)
+				print(f"campaign: FAILURE: the eval-only arm {which} ({type(error).__name__}: {str(error)[:300]})", flush=True)
+
+		print(f"campaign scorer eval: starting the arm {which} ({', '.join(k for k, v in ARM_SWITCHES.get(which, {}).items() if v) or 'the prior alone'}), eval-only, {int(getattr(self.config, 'eval_own_replicates', 1) or 1)} replicates", flush=True)
+		self.evaluation = threading.Thread(target=run, daemon=True, name="campaign-scorer-eval")
+		self.evaluation.start()
+		return False
+
 	def _played(self, arm, replicate):
 		"""Whether eval_tilt_<arm>/eval_games.jsonl holds a game of this replicate."""
 		import json
@@ -2648,7 +2703,7 @@ class CampaignLearner:
 		with self.model_lock:
 			version = self.version
 			allowed = allowed_types(self.scorer_type_counts)
-			folder = self.out / ("eval_prior" if which == "prior" else "eval_sampled" if which == "sampled" else f"eval_tilt_{which}" if which in ("W", "P", "R", "X", "X2") else "eval_scorer")
+			folder = self.out / ("eval_prior" if which == "prior" else "eval_sampled" if which == "sampled" else f"eval_tilt_{which}" if which in ("W",) + tuple(ARM_SWITCHES) else "eval_scorer")
 			replicate = int((getattr(self, "scorer_eval_state", None) or {}).get("tilt_n", 0) or 0) // 2 if which in ("W", "P") else 0  # (both arms on replicate k before k + 1)
 			if bool(getattr(self.config, "scorer_eval_x2", False)) and which in ("X", "P", "X2"):  # (restart 9's order)
 				replicate = X2_ORDER[int((getattr(self, "scorer_eval_state", None) or {}).get("x2_n", 0) or 0)][1]
@@ -2668,10 +2723,10 @@ class CampaignLearner:
 				name = "scorer_eval"
 				gain = max(float(getattr(self, "scorer_gain", 0.0) or 0.0), 1e-6) if which == "sampled" else 0.0  # (the sampled policy at the update's capped gain, as "scorer_sampled" is served)
 				tilt = str(getattr(self.config, "scorer_tilt", "types") or "types") if which == "sampled" else "types"
-				if which in ("W", "P", "R", "X", "X2"):  # (restart 6: one served path for both arms: the prior's type; MOVE's entries at the entry gain (W) or a vanishing one (P, R, X))
+				if which in ("W",) + tuple(ARM_SWITCHES):  # (restart 6: one served path for both arms: the prior's type; MOVE's entries at the entry gain (W) or a vanishing one (P, R, X))
 					gain, tilt = (float(getattr(self.config, "scorer_entry_gain", 500.0)) if which == "W" else 1e-6), "move_entries"
 				with self.scorer_ema.applied():
-					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, gain, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"), tilt=tilt, recruit_offer=(which in ("R", "X", "X2")), move_plain_group=(which in ("X", "X2")), travel_other_group=(which == "X2"))
+					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, gain, end_zero=(str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"), tilt=tilt, **ARM_SWITCHES.get(which, {}))
 				self.server.set_model(name, version, state)
 				torch.save(state, records / "served_state.pt")
 			self.battle.pin_eval()
@@ -2714,7 +2769,7 @@ class CampaignLearner:
 			se = float(row.get("score_own_se") if row.get("score_own_se", "") != "" else row.get("score_se"))
 		except (TypeError, ValueError):
 			se = float("nan")
-		tag = "prior" if which == "prior" else "sampled" if which == "sampled" else f"tilt_{which}" if which in ("W", "P", "R", "X", "X2") else "scorer"
+		tag = "prior" if which == "prior" else "sampled" if which == "sampled" else f"tilt_{which}" if which in ("W",) + tuple(ARM_SWITCHES) else "scorer"
 		if score == score:
 			self.writer.add_scalar(f"scorer/eval_{tag}_score", float(score), self.version)
 			self.writer.add_scalar(f"scorer/eval_{tag}_score_se", float(se), self.version)
@@ -2730,7 +2785,7 @@ class CampaignLearner:
 			rep0 = [g["score"] for g in games if g.get("replicate", 0) == 0]
 			per_game_fb = mean([g.get("fallback", 0) / max(g.get("turn", 0), 1) for g in games])
 			per_game_early = mean([g.get("early_end", 0) / max(g.get("days_played", 0), 1) for g in games])
-			label = "the prior-only start policy" if which == "prior" else "the sampled scorer" if which == "sampled" else f"arm {which}, replicate {replicate}" if which in ("W", "P", "R", "X", "X2") else "the served scorer"
+			label = "the prior-only start policy" if which == "prior" else "the sampled scorer" if which == "sampled" else f"arm {which}, replicate {replicate}" if which in ("W",) + tuple(ARM_SWITCHES) else "the served scorer"
 			mix = " ".join(f"{t} {n / max(turn_n, 1):.3f}" for t, n in types.most_common(8))
 			share = lambda key: (lambda tot: " ".join(f"{t} {n / max(sum(tot.values()), 1):.3f}" for t, n in tot.most_common(6)))(sum((Counter(g.get(key) or {}) for g in games), Counter()))  # noqa: E731
 			loops = [g["loops_cut"] for g in games if g.get("loops_cut") is not None]
@@ -2744,8 +2799,13 @@ class CampaignLearner:
 				f"eliminated {sum(g.get('eliminated', 0) for g in games)}, won {sum(g.get('won', 0) for g in games)}; the seat's TURN decisions {turn_n}, fallbacks (a type it may not choose: the policy's own) {fallback} "
 				f"({fallback / max(turn_n, 1):.4f}; a game's mean {per_game_fb:.4f}); the day ended within its first ten decisions {sum(g.get('early_end', 0) for g in games) / max(days, 1):.3f} of {days} player-days (a game's mean {per_game_early:.3f}); "
 				f"types: {mix}; {time.time() - began:.0f} s", flush=True)
-			if which in ("W", "P", "R", "X", "X2"):
-				if bool(getattr(self.config, "scorer_eval_x2", False)):
+			if which in ("W",) + tuple(ARM_SWITCHES):
+				if bool(getattr(self.config, "scorer_eval_only", False)):  # (each arm against X and P, the stored arms)
+					for base in ("X", "P"):
+						if base != which:
+							CampaignLearner._tilt_pairs(self, which, base)
+					CampaignLearner._ledger_line(self, which, games)
+				elif bool(getattr(self.config, "scorer_eval_x2", False)):
 					CampaignLearner._tilt_pairs(self, "X", "P")
 					CampaignLearner._tilt_pairs(self, "X2", "P")
 					CampaignLearner._tilt_pairs(self, "X2", "X")

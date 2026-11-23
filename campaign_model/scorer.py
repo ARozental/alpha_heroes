@@ -945,18 +945,16 @@ class ScorerServed(nn.Module):
 		self.register_buffer("allowed", torch.zeros(len(c.ActionType), dtype=torch.bool))
 		self.register_buffer("gain", torch.zeros(()))
 		self.register_buffer("end_zero", torch.zeros((), dtype=torch.bool))  # (the merit rule: END served at 0)
-		self.register_buffer("recruit_offer", torch.zeros((), dtype=torch.bool))
-		self.register_buffer("move_plain_group", torch.zeros((), dtype=torch.bool))
-		self.register_buffer("travel_other_group", torch.zeros((), dtype=torch.bool))  # (config.travel_other_group for this served name)  # (config.move_plain_group for this served name)  # (config.recruit_offer for this served name: the policy's RECRUIT offer in BUILD's form)
+		for name in SWITCHES:  # (the start-policy switches this served name carries: the policy's features.<name>_on)
+			self.register_buffer(name, torch.zeros((), dtype=torch.bool))
 		self.register_buffer("tilt", torch.zeros((), dtype=torch.long))  # (0: the tilt on types and every scored table; 1: "move_entries", the prior's type and MOVE's entries tilted only, at gain > 0)
 		self._tap = StateTap(policy)
 
 	def forward(self, x):
 		features = getattr(self.policy, "features", None)
 		if features is not None:
-			features.recruit_offer_on = bool(self.recruit_offer)
-			features.move_plain_group_on = bool(self.move_plain_group)
-			features.travel_other_group_on = bool(self.travel_other_group)
+			for name in SWITCHES:
+				setattr(features, f"{name}_on", bool(getattr(self, name)))
 		out, type_score, legal, tables = served_parts(self.policy, self.scorer, self._tap, x, self.scale, self.allowed, bool(self.end_zero))
 		if int(self.tilt) == 1 and float(self.gain) > 0:
 			type_logp, new_tables = move_entry_logits(out, tables, float(self.gain))
@@ -975,9 +973,13 @@ def served_build(model_kwargs):
 
 
 TILTS = {"types": 0, "move_entries": 1}
+# The start-policy switches a served name carries (each the policy's features.<name>_on; off: the forward as before, bit for
+# bit): recruit_offer, move_plain_group, travel_other_group (restarts 7-9); batch 1 (e5 for the user, 2026-11-23): army_group,
+# fight_group, recruit_same, army_return, cast_bias, charge_ratio
+SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio")
 
 
-def served_state(model, scorer, scales, allowed, gain=0.0, end_zero=False, tilt="types", recruit_offer=False, move_plain_group=False, travel_other_group=False):
+def served_state(model, scorer, scales, allowed, gain=0.0, end_zero=False, tilt="types", **switches):
 	"""The state the learner serves as "scorer": the policy's, the scorer's, the raw scales, the allowed types, the gain (0:
 	the argmax; > 0 the sampled policy)."""
 	state = {f"policy.{k}": v.detach().cpu() for k, v in model.state_dict().items()}
@@ -987,9 +989,10 @@ def served_state(model, scorer, scales, allowed, gain=0.0, end_zero=False, tilt=
 	state["gain"] = torch.as_tensor(float(gain), dtype=torch.float32)
 	state["end_zero"] = torch.as_tensor(bool(end_zero), dtype=torch.bool)
 	state["tilt"] = torch.as_tensor(TILTS[tilt], dtype=torch.long)
-	state["recruit_offer"] = torch.as_tensor(bool(recruit_offer), dtype=torch.bool)
-	state["move_plain_group"] = torch.as_tensor(bool(move_plain_group), dtype=torch.bool)
-	state["travel_other_group"] = torch.as_tensor(bool(travel_other_group), dtype=torch.bool)
+	unknown = set(switches) - set(SWITCHES)
+	assert not unknown, f"served_state: unknown switches {sorted(unknown)}"
+	for name in SWITCHES:
+		state[name] = torch.as_tensor(bool(switches.get(name, False)), dtype=torch.bool)
 	return state
 
 
