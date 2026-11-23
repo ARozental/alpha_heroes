@@ -1378,12 +1378,30 @@ def marginal_worth(x, t):
 	return t.resource_price * stock_marginal(held, stock_thresholds(x, t), t.phi_stock_floor)
 
 
+def force_charge(t, ratio):
+	"""(charge_linear) a force buy's charge in logits from its ratio (Φ's trade loss / the purchase's price): linear,
+	force_loss_scale x ratio; with force_loss_convex (e5's grid, 2026-11-23 10:4x) scale x ratio x (1 + ratio): small
+	trades cheaper, large ones dearer."""
+	if getattr(t, "force_loss_convex_on", False):
+		return t.force_loss_scale() * ratio * (1.0 + ratio)
+	return t.force_loss_scale() * ratio
+
+
 def trade_loss(x, t, cost):
 	"""(charge_linear) what Φ loses in the trades a purchase short of resources makes [...] (gold, never below 0), cost
-	[B, ..., R] the purchase's resources: AlphaMapAI's tradesFor mirrored (each resource short in turn, bought from the
-	spare resource that gives away the least worth a unit bought, marginal_worth x give / get, the spares depleted as
-	it goes; continuous lots), then Φ's change from it exactly: the stock_value of the units sold lost, less the
-	stock_value the units bought add, each at its price (empire.empire_value's resources part)."""
+	[B, ..., R] the purchase's resources: trade_breakdown's first part."""
+	return trade_breakdown(x, t, cost)[0]
+
+
+def trade_breakdown(x, t, cost):
+	"""(charge_linear) the trades a purchase short of resources makes, cost [B, ..., R]: AlphaMapAI's
+	tradesFor mirrored (each resource short in turn, bought from the spare resource that gives away the least worth a
+	unit bought, marginal_worth x give / get, the spares depleted as it goes; continuous lots). Returns three [...] gold
+	figures, never below 0: Φ's loss (the stock_value of the units sold lost, less the stock_value the units bought add,
+	each at its price: empire.empire_value's resources part); the loss on the NON-discounted units (the user via e5,
+	2026-11-23 10:3x: units sold out of a stock's excess over its threshold count nothing, in any amount; each unit sold
+	from below the threshold counts its full price less its share of what its sales fetched, at the bought resources'
+	prices); and the market's loss at plain prices (sold less bought)."""
 	R = c.N_RESOURCES
 	shape = cost.shape
 	b = shape[0]
@@ -1393,8 +1411,10 @@ def trade_loss(x, t, cost):
 	spare = (have - flat).clamp(min=0.0)
 	give, get = market_rates(x, t)  # [B, R sold, R bought]
 	worth = marginal_worth(x, t)  # [B, R]
+	price = t.resource_price
 	sold = torch.zeros_like(flat)
 	bought = torch.zeros_like(flat)
+	fetched = torch.zeros_like(flat)  # (by the resource sold: the plain-price worth of what its sales bought)
 	ids = torch.arange(R, device=flat.device)
 	for buy in range(R):
 		g, q = give[:, None, :, buy], get[:, None, :, buy]  # [B, 1, R sold]
@@ -1409,15 +1429,21 @@ def trade_loss(x, t, cost):
 			take = torch.minimum(left, spare.gather(-1, best).squeeze(-1) / rate) * ok
 			spare = spare.scatter_add(-1, best, -(take * rate).unsqueeze(-1))
 			sold = sold.scatter_add(-1, best, (take * rate).unsqueeze(-1))
+			fetched = fetched.scatter_add(-1, best, (take * price[buy]).unsqueeze(-1))
 			need = need.clone()
 			need[..., buy] = left - take
 			bought[..., buy] = bought[..., buy] + take
 	threshold = stock_thresholds(x, t)[:, None, :]
 	held = have.expand_as(flat)
-	price = t.resource_price
 	out_ = ((stock_value(held, threshold, t.phi_stock_floor) - stock_value(held - sold, threshold, t.phi_stock_floor)) * price).sum(dim=-1)
 	in_ = ((stock_value(held + bought, threshold, t.phi_stock_floor) - stock_value(held, threshold, t.phi_stock_floor)) * price).sum(dim=-1)
-	return (out_ - in_).clamp(min=0.0).reshape(shape[:-1])
+	phi = (out_ - in_).clamp(min=0.0)
+	excess = (held - threshold).clamp(min=0.0)  # (the stock's discounted part: sold first, as the agent sells the least valued first)
+	plain_units = (sold - excess).clamp(min=0.0)
+	share = plain_units / sold.clamp(min=1e-9)
+	plain = (plain_units * price - share * fetched).clamp(min=0.0).sum(dim=-1)
+	market = ((sold * price).sum(dim=-1) - (bought * price).sum(dim=-1)).clamp(min=0.0)
+	return phi.reshape(shape[:-1]), plain.reshape(shape[:-1]), market.reshape(shape[:-1])
 
 
 def recruit_worth(x, t, cannot):
