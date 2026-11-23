@@ -2,6 +2,7 @@
 to the own-step ring (every 10th S-day to the ruler), an update takes min(share x pairs, the ring's) once each; the
 arms line reads S-day against M-day."""
 import threading
+import torch
 from types import SimpleNamespace
 
 import numpy as np
@@ -192,3 +193,25 @@ def test_restart2_split_gate_and_names(monkeypatch):
 	me2.scorer_gain = 0.0  # (before the first bisection: served all the same, at a vanishing gain)
 	CampaignLearner._serve_scorer(me2)
 	assert served["scorer_sampled"] == float(__import__("torch").as_tensor(1e-6, dtype=__import__("torch").float32))
+
+
+def test_gain_capped_and_said(monkeypatch):
+	"""(e5 2026-11-22 23:4x) scorer_gain_max: g = min(the bisection's, the cap); the bisection's value kept for the line,
+	the realized entropy read at the capped gain."""
+	import campaign_model.scorer as S
+	from types import SimpleNamespace
+	from contextlib import nullcontext
+
+	monkeypatch.setattr(S, "served_parts", lambda *a, **k: ("parts",))
+	monkeypatch.setattr(S, "s_rows_inputs", lambda rows, device: len(rows))
+	monkeypatch.setattr(S, "gain_for_entropy", lambda p, target, **k: 1011.0)
+	seen = []
+	monkeypatch.setattr(S, "served_entropy", lambda *a, **k: (seen.append(a[-1]), torch.tensor([0.9]))[1])
+	monkeypatch.setattr(S, "allowed_types", lambda counts: np.ones(14, bool))
+	for cap, want in ((250.0, 250.0), (0.0, 1011.0)):
+		seen.clear()
+		me = SimpleNamespace(config=SimpleNamespace(scorer_entropy=0.5, scorer_gain_max=cap, scorer_target_rule="merit"), scorer_type_counts={}, device=torch.device("cpu"),
+			scorer_scales=SimpleNamespace(scale=lambda: np.ones(15)), model=SimpleNamespace(train=lambda f: None), scorer=None, scorer_tap=None, scorer_ema=SimpleNamespace(applied=nullcontext))
+		CampaignLearner._set_gain(me, [{"rows": [object()], "own_kind": "E"}], None)
+		assert me.scorer_gain == want and seen == [want]
+		assert (me.scorer_gain_capped == 1011.0) if cap else (me.scorer_gain_capped is None)

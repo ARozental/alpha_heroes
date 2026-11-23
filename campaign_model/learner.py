@@ -2612,6 +2612,11 @@ class CampaignLearner:
 				parts = served_parts(self.model, self.scorer, self.scorer_tap, s_rows_inputs(rows, self.device), scale, allowed, (str(getattr(self.config, "scorer_target_rule", "") or "") == "merit"))
 				scope = str(getattr(self.config, "scorer_entropy_scope", "types") or "types")
 				self.scorer_gain = float(gain_for_entropy(parts, target, scope=scope))
+				cap = float(getattr(self.config, "scorer_gain_max", 0.0) or 0.0)
+				self.scorer_gain_capped = None
+				if cap > 0 and self.scorer_gain > cap:  # (the cap binds: the bisection's value kept for the line)
+					self.scorer_gain_capped = self.scorer_gain
+					self.scorer_gain = cap
 				self.scorer_gain_entropy = float(served_entropy(*parts, self.scorer_gain, scope=scope).mean())
 				d_rows = [g["rows"][0] for g in own if g.get("own_kind") == "D"][:256]
 				if d_rows:  # (restart 2: END's margin under the argmax's top option on the update's D steps)
@@ -2728,7 +2733,7 @@ class CampaignLearner:
 				+ (f"D's ARMY moves: the scorer predicts {da[0]:+.5f}, the critic says {da[1]:+.5f} ({da[2]} rows); " if da else "D's ARMY moves: none this update; ")
 				+ f"END's margin under the top, 5-update mean {margin5:.4f}; "
 				+ f"the NK2 buffer {self.nk2_stream.buffer_games() if getattr(self, 'nk2_stream', None) is not None else float('nan'):.0f} games (cap {getattr(self.config, 'nk2_buffer_cap_games', 0)}); ")
-			print(f"campaign scorer phase 2.1: D {fmt(d, 'D')}; END's margin under the top {dm[0]:.4f} (END the top on {dm[1]:.2f} of D steps) | E {fmt(eday, 'E')}; the gain {getattr(self, 'scorer_gain', 0.0):.4g}, the type's entropy {getattr(self, 'scorer_gain_entropy', float('nan')):.3f} on the {getattr(self, 'scorer_gain_rows', '?')} rows (target {getattr(self.config, 'scorer_entropy', 0)}) | M {fmt(mday, 'M')}; "
+			print(f"campaign scorer phase 2.1: D {fmt(d, 'D')}; END's margin under the top {dm[0]:.4f} (END the top on {dm[1]:.2f} of D steps) | E {fmt(eday, 'E')}; the gain {getattr(self, 'scorer_gain', 0.0):.4g}{(' (CAPPED: the bisection ' + format(self.scorer_gain_capped, '.4g') + ')') if getattr(self, 'scorer_gain_capped', None) else ''}, the type's entropy {getattr(self, 'scorer_gain_entropy', float('nan')):.3f} on the {getattr(self, 'scorer_gain_rows', '?')} rows (target {getattr(self.config, 'scorer_entropy', 0)}) | M {fmt(mday, 'M')}; "
 				f"the play share {before:.3f} -> {ph['share']:.3f}{'' if fresh_rows else ' (held: no new D/E rows this update)'}, D's part of it {split:.3f} (the D gate: capped 5-update {capped5:.2f}, steps {steps5:.1f}: {'PASSED' if gate else 'not yet'}); "
 				+ own_part
 				+ f"the own steps this update {getattr(self, 'scorer_own_last', 0)} by kind {getattr(self, 'scorer_own_kinds', {})} (factor {ph['own_factor']:.3f}), the ring {len(ring)} (held out {len(getattr(self, 'scorer_own_held', []) or [])}), distinct army states {st.get('distinct', 0) / max(st.get('steps', 0), 1):.2f}; "
