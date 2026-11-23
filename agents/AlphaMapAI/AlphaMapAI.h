@@ -284,6 +284,11 @@ class AlphaMapAI : public CAdventureAI
 	double takeMorale = 1.0;
 	std::set<std::vector<int64_t>> seenToday;
 	std::set<std::tuple<int, int, int>> loopsToday;
+	// Batch 2 (e5 for the user, 2026-11-23): the towns that chose BUILD's save entry today (no BUILD or RECRUIT entries of
+	// theirs until tomorrow; part of stateFingerprint, so a save is never read as a loop) and the saves made
+	std::set<ObjectInstanceID> savingToday;
+	int savesMade = 0;
+	BuildingID hallNext(const CGTownInstance * town) const; // (the hall chain's target: Town Hall, City Hall, Capitol, or the cheapest missing prerequisite)
 	int loopsCut = 0;
 	std::map<int, int> loopsCutTypes; // (by action type: the summary's "loops_cut_types")
 	std::vector<int64_t> stateFingerprint(ObjectInstanceID other = ObjectInstanceID()) const; // (other: the dialog's other army)

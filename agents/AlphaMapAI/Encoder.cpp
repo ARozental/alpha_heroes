@@ -1624,12 +1624,20 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 		const auto * town = cb->getTown(decision.towns[t]);
 		if(decision.towns[t] == ObjectInstanceID() || !town)
 			continue;
+		// Batch 2 (e5 for the user, 2026-11-23): the hall chain's target; a town that saved today gets no BUILD or RECRUIT
+		// entries until tomorrow
+		const BuildingID hall = hallNext(town);
+		if(hall != BuildingID::NONE && hall.getNum() >= 0 && hall.getNum() < N_BUILDINGS)
+			in.at(In::hall_next, t, hall.getNum()) = 1;
+		const bool saving = savingToday.count(town->id) > 0;
+		if(saving)
+			in.at(In::t_saving, t) = 1;
 		// BUILD: the server's rules (CGameHandler::buildStructure): canBuildStructure for normal buildings; automatic and
 		// special ones are never built by hand; the grail's needs a visiting hero with the grail (canBuildStructure
 		// does not check that). One short of resources only is built too when our market's trades of what it leaves
 		// over cover the rest (tradesFor; the entry's d: payByTrades first; the user, 2026-11-04: build+trade, no amount
 		// for the model to set), still build_short: the model's prior prices the trades
-		for(int b = 0; b < N_BUILDINGS; ++b)
+		for(int b = 0; !saving && b < N_BUILDINGS; ++b)
 		{
 			// (BUILD's SHIP is a boat, below, by the boat's own rules: VCMI's building 20, "ship" (buildingsLibrary.json),
 			// is a hidden building of no cost that canBuildStructure allows whenever the shipyard stands, and its entry
@@ -1656,11 +1664,17 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 					in.at(In::build_mask, t, b) = 1;
 					decision.entries[static_cast<int>(ActionType::BUILD)][t * N_BUILDINGS + b] = Entry{town->id, {}, b, 0, 0, 1};
 				}
+				else if(hall.getNum() == b) // (batch 2: the hall target past our trades: a save, d 2)
+				{
+					in.at(In::build_mask, t, b) = 1;
+					in.at(In::build_save, t, b) = 1;
+					decision.entries[static_cast<int>(ActionType::BUILD)][t * N_BUILDINGS + b] = Entry{town->id, {}, b, 0, 0, 2};
+				}
 			}
 		}
 		// A boat at the town's shipyard (the user, 2026-11-04: another thing to build where the town can), BUILD's SHIP
 		// entry: the shipyard built, its water free (IShipyard::shipyardStatus), its price ours (getBoatCost)
-		if(const auto * yard = dynamic_cast<const IShipyard *>(town); yard && town->hasBuilt(BuildingID::SHIPYARD) && BuildingID::SHIP < N_BUILDINGS)
+		if(const auto * yard = dynamic_cast<const IShipyard *>(town); !saving && yard && town->hasBuilt(BuildingID::SHIPYARD) && BuildingID::SHIP < N_BUILDINGS)
 		{
 			TResources price;
 			yard->getBoatCost(price);
@@ -1674,7 +1688,7 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 		// it, the model's choice (2026-10-28, the user: "buy and give it to the hero" in one decision, not two)
 		const CGHeroInstance * visitor = town->getVisitingHero();
 		const std::array<const CArmedInstance *, N_RECRUIT_TARGETS> into = {town->getUpperArmy(), visitor && visitor->tempOwner == playerID ? visitor : nullptr};
-		for(int level = 0; level < std::min<int>(town->creatures.size(), N_LEVELS); ++level)
+		for(int level = 0; !saving && level < std::min<int>(town->creatures.size(), N_LEVELS); ++level)
 		{
 			const auto & [count, ids] = town->creatures[level];
 			if(ids.empty() || count <= 0)
@@ -2008,4 +2022,47 @@ void AlphaMapAI::encodeQuestionGuards(Decision & decision, const std::string & t
 			in.at(In::d_guard_creature, i) = stack->getId().getNum();
 			in.at(In::d_guard_count, i++) = static_cast<int>(stack->getQuantityID());
 		}
+}
+
+
+BuildingID AlphaMapAI::hallNext(const CGTownInstance * town) const
+{
+	// Batch 2 (e5 for the user, 2026-11-23): the first of Town Hall, City Hall, Capitol not built; while its prerequisites
+	// are missing (PREREQUIRES), the cheapest missing one at the market's resource values (NK2's BuildAnalyzer walk,
+	// getFulfillmentCandidates), down to a building that is allowed, short of resources or built today's limit away; none
+	// when the chain is done or blocked otherwise (a Capitol elsewhere, forbidden)
+	BuildingID target;
+	for(const auto hall : {BuildingID::TOWN_HALL, BuildingID::CITY_HALL, BuildingID::CAPITOL})
+		if(!town->hasBuilt(hall))
+		{
+			target = hall;
+			break;
+		}
+	for(int depth = 0; target != BuildingID::NONE && depth < 8; ++depth)
+	{
+		if(!town->getTown()->buildings.count(target))
+			return BuildingID::NONE;
+		const auto state = cb->canBuildStructure(town, target);
+		if(state == EBuildingState::ALLOWED || state == EBuildingState::NO_RESOURCES || state == EBuildingState::CANT_BUILD_TODAY)
+			return target;
+		if(state != EBuildingState::PREREQUIRES)
+			return BuildingID::NONE;
+		const auto missing = town->genBuildingRequirements(target, false).getFulfillmentCandidates([&](const BuildingID & id) -> bool { return town->hasBuilt(id); });
+		BuildingID cheapest;
+		int64_t best = std::numeric_limits<int64_t>::max();
+		for(const auto & id : missing)
+		{
+			const auto found = town->getTown()->buildings.find(id);
+			if(found == town->getTown()->buildings.end())
+				continue;
+			const int64_t value = found->second->resources.marketValue();
+			if(value < best)
+			{
+				best = value;
+				cheapest = id;
+			}
+		}
+		target = cheapest;
+	}
+	return BuildingID::NONE;
 }

@@ -976,7 +976,7 @@ TILTS = {"types": 0, "move_entries": 1}
 # The start-policy switches a served name carries (each the policy's features.<name>_on; off: the forward as before, bit for
 # bit): recruit_offer, move_plain_group, travel_other_group (restarts 7-9); batch 1 (e5 for the user, 2026-11-23): army_group,
 # fight_group, recruit_same, army_return, cast_bias, charge_ratio
-SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net")
+SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save")
 
 
 def served_state(model, scorer, scales, allowed, gain=0.0, end_zero=False, tilt="types", **switches):

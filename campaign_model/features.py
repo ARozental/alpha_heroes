@@ -1390,6 +1390,18 @@ def recruit_worth(x, t, cannot):
 	return bought * worth.unsqueeze(-1)
 
 
+def days_to_afford(x, t):
+	"""(batch 2's save, e5 for the user 2026-11-23) each building's days until our income pays what we lack of it
+	[B, TO, N_BUILDINGS]: the shortfall at resource prices over our daily income at resource prices (g_income), at most 28."""
+	faction = vocab_index(x["t_faction"][:, : c.OWN_TOWNS], c.FACTION_VOCAB)
+	cost = t.building_resources[faction]  # [B, TO, NB, R]
+	have = x["g_resources"].clamp(min=0).float()
+	price = t.resource_price
+	short = (cost - have[:, None, None, :]).clamp(min=0.0)
+	income = (x["g_income"].clamp(min=0).float() * price).sum(dim=-1).clamp(min=1.0)
+	return ((short * price).sum(dim=-1) / income[:, None, None]).clamp(max=28.0)
+
+
 def purchase_trades(x, t):
 	"""What a purchase short of resources costs Φ in the trades the agent makes for it (AlphaMapAI::payByTrades, since
 	2026-11-04: building or recruiting trades for itself, the user's): (each building's [B, TO, N_BUILDINGS] where

@@ -245,6 +245,7 @@ void AlphaMapAI::makeTurn()
 			seenToday.clear(); // (bundle 60's loop guard: a new day's states)
 			loopsToday.clear();
 			futile.clear();
+			savingToday.clear(); // (batch 2: a new day's purchases)
 		}
 		activeHero = ObjectInstanceID(); // the dialogs' context: no hero yet this turn (a question before our first
 		activeTarget = int3(-1, -1, -1); // move, a start-of-turn event, got yesterday's last hero: 2026-10-28 review)
@@ -1065,7 +1066,7 @@ void AlphaMapAI::sendRecords(bool final)
 			sendToRecordServer(recordSocket, gameKey + ":" + color + ":battle#" + std::to_string(battlesSent++), battleJson);
 		if(final)
 		{
-			const auto done = ", \"traded_purchases\": " + std::to_string(tradedPurchases) + ", \"boats\": " + std::to_string(boatsBuilt) + ", \"loops_cut\": " + std::to_string(loopsCut) + ", \"probes_no_way\": " + std::to_string(probesNoWay) + ", \"loops_cut_types\": {" + [this] { std::string out; for(const auto & [type, n] : loopsCutTypes) out += (out.empty() ? "\"" : ", \"") + std::to_string(type) + "\": " + std::to_string(n); return out; }() + "}" + ", \"skills_bought\": " + std::to_string(skillsBought) + ", \"stacks_merged\": " + std::to_string(stacksMerged) + ", \"multi_actions\": " + std::to_string(multiActions) + ", \"take_mismatches\": " + std::to_string(takeMismatches);
+			const auto done = ", \"traded_purchases\": " + std::to_string(tradedPurchases) + ", \"boats\": " + std::to_string(boatsBuilt) + ", \"loops_cut\": " + std::to_string(loopsCut) + ", \"saves\": " + std::to_string(savesMade) + ", \"probes_no_way\": " + std::to_string(probesNoWay) + ", \"loops_cut_types\": {" + [this] { std::string out; for(const auto & [type, n] : loopsCutTypes) out += (out.empty() ? "\"" : ", \"") + std::to_string(type) + "\": " + std::to_string(n); return out; }() + "}" + ", \"skills_bought\": " + std::to_string(skillsBought) + ", \"stacks_merged\": " + std::to_string(stacksMerged) + ", \"multi_actions\": " + std::to_string(multiActions) + ", \"take_mismatches\": " + std::to_string(takeMismatches);
 			const auto summary = "{\"errors\": " + std::to_string(errors) + ", \"failed_actions\": " + std::to_string(failedActions) + done + teacherJson() + adviceJson() + "}";
 			sendToRecordServer(recordSocket, gameKey + ":" + color + ":done", summary);
 		}

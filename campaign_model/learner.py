@@ -665,6 +665,8 @@ ARM_SWITCHES = {
 	"X2": {"recruit_offer": True, "move_plain_group": True, "travel_other_group": True},
 	"Y1": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_net": True},
 	"F": {"recruit_offer": True, "move_plain_group": True, "charge_net": True},
+	"H": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_net": True, "hall_bonus": True},
+	"Y2": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_net": True, "hall_bonus": True, "hall_save": True},
 	"G": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True},
 }
 X2_ORDER = [("X", 1), ("X2", 0), ("X2", 1)] + [(arm, r) for r in range(2, 200) for arm in ("P", "X", "X2")]  # (restart 9's)
@@ -2205,7 +2207,8 @@ class CampaignLearner:
 		self.scorer_critic_hash = critic_hash(self.critic)
 		self.scorer_frozen_hash = heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names)
 		del saved
-		print(f"campaign: stage scorer: frozen {f} tensors ({fp} parameters), hash {self.scorer_frozen_hash}; trainable {t} tensors ({tp} parameters) besides the scorer's {sum(p_.numel() for p_ in self.scorer.parameters())}; "
+		before_batch2 = [n for n in self.scorer_frozen_names if n not in ("features.hall_bonus", "features.save_day_cost")]  # (batch 2's two scalars, frozen too: the set as it was, for the restarts' gate)
+		print(f"campaign: stage scorer: frozen {f} tensors ({fp} parameters), hash {self.scorer_frozen_hash}; the set before batch 2: {len(before_batch2)} tensors, hash {heads_only.tensors_hash(self.model.state_dict(), before_batch2)}; trainable {t} tensors ({tp} parameters) besides the scorer's {sum(p_.numel() for p_ in self.scorer.parameters())}; "
 			f"the critic's hash {self.scorer_critic_hash}; {'resumed at scorer update ' + str(self.scorer_updates) if self.scorer_updates else 'the step begins'}; scales {'frozen' if self.scorer_scales.frozen is not None else 'measuring'}; lr {float(getattr(config, 'scorer_lr', 1e-3)):g}", flush=True)
 
 	def _scorer_step(self, epoch):

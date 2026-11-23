@@ -80,7 +80,10 @@ ObjectInstanceID topVisitable(const CCallback & cb, const int3 & pos)
 
 std::vector<int64_t> AlphaMapAI::stateFingerprint(ObjectInstanceID other) const
 {
-	return fingerprint(*cb, other);
+	auto print = fingerprint(*cb, other);
+	for(const auto & town : savingToday) // (batch 2: a save changes what we may do today, not the game: a new state for the loop guard)
+		print.push_back(-1000000 - static_cast<int64_t>(town.getNum()));
+	return print;
 }
 
 bool AlphaMapAI::execute(const Decision & decision, const Choice & choice)
@@ -124,6 +127,12 @@ bool AlphaMapAI::execute(const Decision & decision, const Choice & choice)
 						cb->buildBoat(yard);
 						++boatsBuilt;
 					}
+				}
+				else if(e.d == 2) // (batch 2's save: nothing built, the town buys nothing more today)
+				{
+					savingToday.insert(town->id);
+					++savesMade;
+					return true;
 				}
 				else
 				{

@@ -639,6 +639,8 @@ class CampaignModelV2(nn.Module):
 
 	def forward(self, x):
 		x = self.read_inputs(x)
+		if "build_save" in x and not getattr(getattr(self, "features", None), "hall_save_on", False):  # (batch 2: a schema-22 client's save entries are not ours with the switch off: the model as before, bit for bit)
+			x = {**x, "build_mask": x["build_mask"] & ~x["build_save"].bool()}
 		known = self.domain_knowledge(x)
 		state = self.encode(x)
 		state = self.take_sides(state)
@@ -1185,6 +1187,14 @@ class CampaignModelV2(nn.Module):
 		build_known = self.features.build_prior(x, known)
 		if getattr(self.features, "charge_net_on", False):  # (batch 1f as e5 set it for the user, 2026-11-23 08:4x: a force buy's entry = value_logit(its worth - trade_cost x the gold of worth its trades lose); the charge is that entry's difference from the entry without the trades)
 			build_charge = build_known - self.features.build_prior(x, known, lost=trade_cost * known.build_trade)
+		hall_on, save_on = getattr(self.features, "hall_bonus_on", False), getattr(self.features, "hall_save_on", False)
+		if hall_on or save_on:  # (batch 2, e5 for the user 2026-11-23: the hall chain's target + hall_bonus; a save entry = that + nothing traded - save_day_cost x the days to afford it)
+			bonus, day_cost = self.features.hall_weights()
+			build_known = build_known + bonus * x["hall_next"][:, :TO].to(build_known.dtype)
+			if save_on:
+				save = x["build_save"][:, :TO].bool()
+				build_known = torch.where(save, build_known - day_cost * ft.days_to_afford(x, self.features), build_known)
+				build_charge = torch.where(save, torch.zeros_like(build_charge), build_charge)
 		learned[A_.BUILD] = self.build_scores(own_towns, x) + self.build_bias + self.build_situational(known.build_entry.to(own_towns.dtype)).squeeze(-1) * self.features.economy_on()  # (x the switch: its biases once trained are not 0 on a zero entry)
 		prior[A_.BUILD] = self.nk2_build(known.build_rewards).squeeze(-1) - build_charge + build_known
 		offers[A_.BUILD] = best_legal(build_known - build_charge, x["build_mask"])
