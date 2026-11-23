@@ -102,8 +102,8 @@ def test_sampled_gain_set_on_own_rows(monkeypatch):
 
 	monkeypatch.setattr(S, "served_parts", parts)
 	monkeypatch.setattr(S, "s_rows_inputs", lambda rows, device: len(rows))
-	monkeypatch.setattr(S, "gain_for_entropy", lambda p, target: 0.5 * target)
-	monkeypatch.setattr(S, "served_entropy", lambda *a: torch.tensor([2.0]))
+	monkeypatch.setattr(S, "gain_for_entropy", lambda p, target, **k: 0.5 * target)
+	monkeypatch.setattr(S, "served_entropy", lambda *a, **k: torch.tensor([2.0]))
 	monkeypatch.setattr(S, "allowed_types", lambda counts: np.ones(14, bool))
 	me = SimpleNamespace(config=SimpleNamespace(scorer_entropy=2.0), scorer_type_counts={}, device=torch.device("cpu"), scorer_scales=SimpleNamespace(scale=lambda: np.ones(15)),
 		model=SimpleNamespace(train=lambda flag: None), scorer=None, scorer_tap=None, scorer_ema=SimpleNamespace(applied=lambda: contextlib.nullcontext()))
