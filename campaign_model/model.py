@@ -1386,7 +1386,7 @@ class CustomFeatures(nn.Module):
 		rest_prior = pulled(f.main) if self.main_on else rest  # (M: the logits' pulls by the new main)
 		gain = value * discount
 		if "travel_stop" not in x:
-			return ft.value_logit(gain) + rest, ft.value_logit(gain) + rest_prior, value, ft.value_logit(gain) + rest
+			return ft.value_logit(gain) + rest, self.other_grouped(x, ft.value_logit(gain) + rest_prior, contents, hidden), value, ft.value_logit(gain) + rest
 		stops, known = ft.travel_stops(x)
 		manned = self.town_strength(x, f.town_power, manned=True)
 		here = ft.night_danger(x, f.hero_strength, manned, x["h_pos"][:, :HO].unsqueeze(2))  # [B, HO, 1]
@@ -1399,7 +1399,23 @@ class CustomFeatures(nn.Module):
 			foes = tuple(t.index_select(0, decision) for t in ft.enemies(x, f.hero_strength))
 			towns = ft.town_night(x, f.hero_strength, manned, f.town_strength, f.town_stakes, decision, hero, foes, stops.reshape(b * HO, -1, 3), f.phi_total if self.town_night == 2 else None).reshape(b, HO, -1)
 			night = night + towns * known * self.night_weight()
-		return ft.value_logit(gain) + rest, ft.value_logit(gain + night) + rest_prior, value, ft.value_logit(gain + night) + rest
+		return ft.value_logit(gain) + rest, self.other_grouped(x, ft.value_logit(gain + night) + rest_prior, contents, hidden), value, ft.value_logit(gain + night) + rest
+
+	def other_grouped(self, x, logits, contents, hidden):
+		"""(config.travel_other_group, e5 for the user 2026-11-23 06:1x) TRAVEL's logits [B, HO, A] with a hero's "other"
+		areas (no object of any counted class, OTHER and VISITED aside, and fully revealed) counted together as one option:
+		each of them less log(the number of the hero's legal ones), as move_plain_group does MOVE's plain tiles; an area with
+		land to reveal keeps its own entry. Off (the attribute unset or False): the logits as they are."""
+		if not getattr(self, "travel_other_group_on", False):
+			return logits
+		counted = torch.ones(c.N_OBJECT_CLASSES, dtype=torch.bool, device=contents.device)
+		counted[int(c.ObjectClass.OTHER)] = False
+		counted[int(c.ObjectClass.VISITED)] = False
+		other = ((contents * counted.to(contents.dtype)).sum(dim=-1) == 0) & (hidden <= 0)  # [B, A]
+		legal = x["travel_mask"][:, :HO].reshape(logits.shape).bool()
+		group = other.unsqueeze(1) & legal  # [B, HO, A]
+		n = group.sum(dim=-1, keepdim=True).clamp(min=1).to(logits.dtype)
+		return logits - other.unsqueeze(1).to(logits.dtype) * torch.log(n)
 
 	def travel_pulls(self, x, f, areas, main):
 		"""Nullkiller2's plans across days in each hero's TRAVEL areas [B, HO, A, 3] (gold): a main hero's pull to the area of

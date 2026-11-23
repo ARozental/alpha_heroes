@@ -484,3 +484,24 @@ def test_move_plain_group_off_is_identical_and_on_moves_only_move_and_type():
 			outs[arm] = m.eval()(xs)
 	differ = sorted(k for k in outs["X"] if torch.is_tensor(outs["X"][k]) and not torch.equal(outs["X"][k], outs["P"][k]))
 	assert set(differ) <= {"move_logp", "type_logp"}, differ
+
+
+def test_travel_other_group_off_is_identical_and_on_moves_only_travel_and_type():
+	"""(config.travel_other_group, e5 for the user 2026-11-23) off (unset or False): every output bit for bit; on: only
+	the TRAVEL table and the type log-probabilities can move."""
+	cfg, policy, critic, x, decisions, groups, model_decode = _setup()
+	xs = {k: torch.from_numpy(v) for k, v in x.items()}
+	t = policy.features
+	policy.eval()
+	with torch.no_grad():
+		base = policy(xs)
+		t.travel_other_group_on = False
+		off = policy(xs)
+		t.travel_other_group_on = True
+		on = policy(xs)
+	t.travel_other_group_on = False
+	for k in base:
+		if torch.is_tensor(base[k]):
+			assert torch.equal(base[k], off[k]), k
+	moved = sorted(k for k in base if torch.is_tensor(base[k]) and not torch.equal(base[k], on[k]))
+	assert set(moved) <= {"travel_logp", "type_logp"}, moved

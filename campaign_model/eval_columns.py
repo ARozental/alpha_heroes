@@ -11,6 +11,7 @@ import glob
 import json
 import pickle
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -26,6 +27,33 @@ BANKS = {16, 84, 24, 85, 25, 63}
 CLASSES = ("mine", "dwelling", "pickup", "fight", "rival_hero", "rival_town", "neutral_town", "own_town", "own_hero", "other_object", "plain")
 DAYS = (15, 29)
 LEDGER_DAYS = (8, 15, 22, 29)
+KNOWN_DAYS = (8, 15, 22, 29)
+COLS_VERSION = 2  # (the records' columns' version: an older game's computed again from its records; 2: restart 9's map and TRAVEL columns)
+TRAVEL_CLASSES = ("town", "mine", "pickup", "fight", "own_town", "own_hero", "dwelling", "unrevealed", "other", "other_object")
+
+
+def travel_class(counts, hidden):
+	"""A TRAVEL area's class from its object counts by ObjectClass and its hidden share (the town read's, restart 9's
+	grouped "other": no counted object and fully revealed)."""
+	OC = c.ObjectClass
+	if counts[OC.TOWN] > 0:
+		return "town"
+	if counts[OC.MINE] > 0:
+		return "mine"
+	if counts[OC.PICKUP] + counts[OC.TREASURE] > 0:
+		return "pickup"
+	if counts[OC.BANK] + counts[OC.MONSTER] > 0:
+		return "fight"
+	if counts[OC.OUR_TOWN] > 0:
+		return "own_town"
+	if counts[OC.OUR_HERO] > 0:
+		return "own_hero"
+	if counts[OC.DWELLING] > 0:
+		return "dwelling"
+	if hidden > 0:
+		return "unrevealed"
+	counted = sum(counts[k] for k in range(c.N_OBJECT_CLASSES) if k not in (OC.OTHER, OC.VISITED))
+	return "other" if counted == 0 else "other_object"
 
 
 def classify(obj, owner, creature, flags):
@@ -69,7 +97,7 @@ def record_columns(records, worth_t, price):
 		if d.action_type == int(c.ActionType.END):
 			ends[d.day] = float(gold[i])
 		firsts.setdefault(d.day, i)
-	out = {"recruit_legal_days": sum(1 for v in days.values() if v[0]), "recruit_days": sum(1 for v in days.values() if v[0] and v[1]), "end_gold": float(np.mean(list(ends.values()))) if ends else float("nan"),
+	out = {"cols_v": COLS_VERSION, "recruit_legal_days": sum(1 for v in days.values() if v[0]), "recruit_days": sum(1 for v in days.values() if v[0] and v[1]), "end_gold": float(np.mean(list(ends.values()))) if ends else float("nan"),
 		"builds": sum(1 for d in turn if d.action_type == int(c.ActionType.BUILD))}
 
 	def worth(cre, cnt):
@@ -139,6 +167,26 @@ def record_columns(records, worth_t, price):
 			if e.action_type in (int(c.ActionType.ARMY), int(c.ActionType.MULTI)):
 				moved += 1
 				break
+	# (restart 9) the map revealed and the towns not ours we know at the first decision of KNOWN_DAYS; each TRAVEL's area class
+	g = {k: np.asarray(v) for k, v in decode_fields([turn[firsts[d]] for d in KNOWN_DAYS if d in firsts], ("g_tiles", "t_present", "t_owner")).items()} if any(d in firsts for d in KNOWN_DAYS) else None
+	if g is not None:
+		for k_, day in enumerate([d for d in KNOWN_DAYS if d in firsts]):
+			tiles = g["g_tiles"][k_].astype(float)
+			out[f"revealed_d{day}"] = float(tiles[..., c.GridCount.REVEALED].sum() / max(tiles[..., c.GridCount.ON_MAP].sum(), 1))
+			out[f"towns_known_d{day}"] = int((g["t_present"][k_].astype(bool) & (g["t_owner"][k_] != c.OWNER_SELF)).sum())
+	travels = [d for d in turn if d.action_type == int(c.ActionType.TRAVEL)]
+	if travels:
+		from . import features as ft
+		from .records import decode_inputs
+
+		x = {k: torch.as_tensor(np.asarray(v)) for k, v in decode_inputs(travels).items()}
+		counts, hidden = ft.area_contents(x, ft.object_counts(x))
+		cls = []
+		for r, d in enumerate(travels):
+			a = int(d.index) % (c.MAP_LEVELS * c.TRAVEL_GRID * c.TRAVEL_GRID)
+			cls.append(travel_class(counts[r, a].numpy(), float(hidden[r, a])))
+		for name in TRAVEL_CLASSES:
+			out[f"tdest_{name}"] = cls.count(name) / len(cls)
 	out["meetings_a_day"] = meet / max(len(days), 1)
 	out["meetings_moved_a_day"] = moved / max(len(days), 1)
 	out["meetings_idle_a_day"] = (meet - moved) / max(len(days), 1)
@@ -169,6 +217,25 @@ def ledger_columns(game, color):
 		if others:
 			out[f"army_rivals_d{day}"] = float(np.mean([0.0 if lost(p) else army(p) for p in others]))
 			out[f"towns_rivals_d{day}"] = float(np.mean([0 if lost(p) else len(p.get("towns", [])) for p in others]))
+	# (restart 9) neutral towns taken over the game: a seat's town count rising on a day no player's fell; ours, and the mean rival seat's
+	days = sorted(game.ledgers or {})
+	ours_n, rivals_n, seats = 0, 0, set()
+	for a, b in zip(days, days[1:]):
+		pa = {p["color"]: len(p.get("towns", [])) for p in game.ledgers[a]["players"]}
+		pb = {p["color"]: len(p.get("towns", [])) for p in game.ledgers[b]["players"]}
+		lost = sum(max(0, pa[o] - pb.get(o, pa[o])) for o in pa)
+		for col, n in pb.items():
+			gained = n - pa.get(col, n)
+			if COLORS[col] != color:
+				seats.add(col)
+			if gained > 0 and lost == 0:
+				if COLORS[col] == color:
+					ours_n += gained
+				else:
+					rivals_n += gained
+	if days:
+		out["neutral_taken_ours"] = ours_n
+		out["neutral_taken_rivals"] = rivals_n / max(len(seats), 1)
 	return out
 
 
@@ -186,7 +253,7 @@ def columns_from_records(folder, worth_t, price):
 			except ValueError:
 				continue
 			have[(int(g["setup"]), int(g.get("replicate", 0)))] = g
-	need = [r for r in rows if "towns_d15" not in r and "heroes_lost" not in r and "dest_plain" not in have.get((int(r["setup"]), int(r.get("replicate", 0))), {})]
+	need = [r for r in rows if int(r.get("cols_v", 0) or 0) < COLS_VERSION and int(have.get((int(r["setup"]), int(r.get("replicate", 0))), {}).get("cols_v", 0) or 0) < COLS_VERSION]
 	if need:
 		recs = []
 		for path in glob.glob(str(folder / "records_v*" / "game_*.pkl")):
@@ -196,11 +263,13 @@ def columns_from_records(folder, worth_t, price):
 				continue
 			turn = [d for d in g["decisions"] if d.kind == c.DecisionKind.TURN]
 			if turn:
-				recs.append((g["color"], max(d.day for d in turn), sum(1 for d in turn if d.action_type >= 0), g["decisions"]))
+				recs.append((g["color"], max(d.day for d in turn), sum(1 for d in turn if d.action_type >= 0), g["decisions"], g.get("ledgers")))
 		for r in need:
-			match = [ds for col, last, n, ds in recs if col == r["color"] and last == r["last_day"] and n == r["turn"]]
+			match = [(ds, led) for col, last, n, ds, led in recs if col == r["color"] and last == r["last_day"] and n == r["turn"]]
 			if len(match) == 1:
 				key = (int(r["setup"]), int(r.get("replicate", 0)))
-				have[key] = {**have.get(key, {}), "setup": key[0], "replicate": key[1], **record_columns(match[0], worth_t, price)}
+				ds, led = match[0]
+				extra = ledger_columns(SimpleNamespace(ledgers=led), r["color"]) if led else {}
+				have[key] = {**have.get(key, {}), "setup": key[0], "replicate": key[1], **record_columns(ds, worth_t, price), **extra}
 		cache.write_text("".join(json.dumps(v) + "\n" for v in have.values()))
 	return have

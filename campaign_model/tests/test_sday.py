@@ -359,3 +359,23 @@ def test_xpr_order_skips_played_and_ledger_columns(monkeypatch, tmp_path):
 	cols = eval_columns.ledger_columns(g, "RED")
 	assert cols["towns_ours_d8"] == 1 and cols["towns_rivals_d8"] == 2.0 and abs(cols["army_rivals_d8"] / cols["army_ours_d8"] - 3.0) < 1e-6 and "army_ours_d22" not in cols
 	assert eval_columns.classify(np.array([53, -1, 98, 34]), np.array([0, 0, 1, 1]), np.array([-1, -1, -1, -1]), np.array([0, 0, 0, 0])).tolist() == [0, 10, 7, 8]
+
+
+def test_x2_order_skips_played(monkeypatch, tmp_path):
+	"""(restart 9) X r1 (skipped when played), X2 r0, X2 r1, then P, X, X2 a replicate."""
+	import json
+
+	ran = []
+	monkeypatch.setattr(CampaignLearner, "_scorer_eval", lambda self, which: ran.append((which, L.X2_ORDER[int(self.scorer_eval_state.get("x2_n", 0))][1])) or {"ok": 1})
+	from battle_model import supply as supply_module
+
+	monkeypatch.setattr(supply_module, "SHARED", SimpleNamespace(hold_campaign=SimpleNamespace(value=0)))
+	(tmp_path / "eval_tilt_X").mkdir()
+	(tmp_path / "eval_tilt_X" / "eval_games.jsonl").write_text(json.dumps({"setup": 1, "replicate": 1}) + "\n")
+	cfg = SimpleNamespace(scorer_eval_every=4, scorer_eval_sampled=True, scorer_eval_x2=True, scorer_eval_xpr=True, scorer_eval_rp=False, scorer_eval_tilt_arms=False, scorer_eval_first_own=0, scorer_eval_hold_arms=True, scorer_eval_hold_slots=4)
+	me = SimpleNamespace(config=cfg, scorer_eval_state={"sampled_last": 370}, scorer_updates=374, scorer_own_updates_here=0, evaluating=lambda: False, scorer_gain=1e-6, out=tmp_path)
+	for upd in (374, 378, 382, 386, 390):
+		me.scorer_updates = upd
+		CampaignLearner._maybe_scorer_eval(me)
+		me.evaluation.join(5)
+	assert ran == [("X2", 0), ("X2", 1), ("P", 2), ("X", 2), ("X2", 2)], ran
