@@ -593,12 +593,119 @@ def mix_weights(day, side, belly=3.5):
 	return torch.cat([w * p, (1 - w) * p, torch.full_like(w, END_SHARE)], dim=1)
 
 
+def served_parts(policy, scorer, tap, x, scale, allowed):
+	"""The scorer's scores at these inputs, as served: (the policy's outputs, each type's score [B, T] by the critic's mix
+	(raw units: scale), legal-and-allowed [B, T], MOVE's entries' scores [B, E] (their own, without the type's) or None,
+	MOVE's legal entries [B, E] or None). The policy's forward runs once; the tap gives the scorer its state."""
+	from .model import dense
+	from .model_v2 import real_only
+
+	out = dict(policy(x))
+	state, known = tap.state, tap.known
+	glob = state.glob
+	b, T = glob.shape[0], len(c.ActionType)
+	mixw = mix_weights(x["g_day"], x["g_map"][:, 0]).to(glob.dtype) * scale.to(glob.dtype)  # (the outputs' common unit back to raw)
+	types = Scorer.build(scorer.types(glob).reshape(b, T, OUTPUTS))
+	type_score = (types * mixw.unsqueeze(1)).sum(-1)  # [B, T]
+	legal = torch.isfinite(out["type_logp"]) & allowed.unsqueeze(0)
+	entry_score, entry_legal = None, None
+	mv_t = int(c.ActionType.MOVE)
+	if known.n > 0 and bool(allowed[mv_t]):
+		mv = scorer.move(state.move_pairs)
+		if scorer.fore is not None and hasattr(state, "fore_move"):
+			mv = mv + scorer.fore(state.fore_move)
+		entries = Scorer.build(dense(real_only(mv, known), known.windows, known.n, b).reshape(b, -1, OUTPUTS))
+		entry_score = (entries * mixw.unsqueeze(1)).sum(-1)  # [B, E]
+		entry_legal = torch.isfinite(out["move_logp"].reshape(b, -1))
+	return out, type_score, legal, entry_score, entry_legal
+
+
+def sampled_logits(out, type_score, legal, entry_score, entry_legal, gain):
+	"""(phase 2.1's restart 2, e5 for the user 2026-11-22 21:06) the served tables from the scorer's scores. gain 0: the
+	argmax (one-hot at the top legal allowed option, MOVE's best entry; a row with none allowed the policy's as it is).
+	gain g > 0: a sampled policy, each table the policy's prior plus g x the scorer's mix score centred under that prior
+	(types: an allowed legal type its score less the prior-weighted mean over the allowed legal ones, a legal type the
+	scorer does not score 0; MOVE's entries the same within MOVE, MOVE's type score the new entries' expected score), every
+	legal option finite: the client samples it. Returns (type_logp, move_logp or None) in the policy's shapes."""
+	mv_t = int(c.ActionType.MOVE)
+	prior_t = out["type_logp"]
+	b = prior_t.shape[0]
+	neg = lambda t: torch.full_like(t, float("-inf"))  # noqa: E731
+	move_logp = None
+	if gain <= 0:
+		cand = torch.where(legal, type_score, neg(type_score))
+		best_entry = None
+		if entry_score is not None:
+			es = torch.where(entry_legal, type_score[:, mv_t : mv_t + 1] + entry_score, neg(entry_score))
+			best_val, best_entry = es.max(dim=1)
+			cand[:, mv_t] = torch.where(legal[:, mv_t], best_val, neg(best_val))
+		top_val, top = cand.max(dim=1)
+		chosen = torch.isfinite(top_val)
+		onehot = neg(prior_t).scatter(1, top.unsqueeze(1), 0.0)
+		type_logp = torch.where(chosen.unsqueeze(1), onehot, prior_t)
+		if best_entry is not None:
+			table = out["move_logp"].reshape(b, -1)
+			mv_hot = neg(table).scatter(1, best_entry.unsqueeze(1), 0.0)
+			use = (chosen & (top == mv_t)).unsqueeze(1)
+			move_logp = torch.where(use, mv_hot, table).reshape(out["move_logp"].shape)
+		return type_logp, move_logp
+	score = type_score.clone()
+	if entry_score is not None:  # (MOVE's entries first: their new distribution, then MOVE's type score its expectation)
+		table = out["move_logp"].reshape(b, -1)
+		p_e = torch.softmax(torch.where(entry_legal, table, neg(table)), dim=1).nan_to_num(0.0)
+		es = torch.where(entry_legal, entry_score, torch.zeros_like(entry_score))
+		centred_e = es - (p_e * es).sum(1, keepdim=True)
+		new_e = torch.where(entry_legal, table + gain * centred_e, neg(table))
+		move_logp = torch.log_softmax(new_e, dim=1).reshape(out["move_logp"].shape)
+		q_e = torch.softmax(new_e, dim=1).nan_to_num(0.0)
+		score[:, mv_t] = type_score[:, mv_t] + (q_e * es).sum(1)
+	finite = torch.isfinite(prior_t)
+	p_t = torch.softmax(prior_t, dim=1).nan_to_num(0.0) * legal
+	s_t = torch.where(legal, score, torch.zeros_like(score))
+	mean = (p_t * s_t).sum(1, keepdim=True) / p_t.sum(1, keepdim=True).clamp(min=1e-12)
+	centred = torch.where(legal, s_t - mean, torch.zeros_like(s_t))
+	type_logp = torch.where(finite, torch.log_softmax(torch.where(finite, prior_t + gain * centred, neg(prior_t)), dim=1), prior_t)
+	return type_logp, move_logp
+
+
+def served_entropy(out, type_score, legal, entry_score, entry_legal, gain):
+	"""[B] the served policy's entropy at gain: the type's, plus MOVE's share times its entries' (the other tables are the
+	policy's own at every gain)."""
+	type_logp, move_logp = sampled_logits(out, type_score, legal, entry_score, entry_legal, gain)
+	p = torch.exp(type_logp).nan_to_num(0.0)
+	h = -(p * torch.where(torch.isfinite(type_logp), type_logp, torch.zeros_like(type_logp))).sum(1)
+	if move_logp is not None:
+		lm = move_logp.reshape(move_logp.shape[0], -1)
+		pm = torch.exp(lm).nan_to_num(0.0)
+		h = h + p[:, int(c.ActionType.MOVE)] * -(pm * torch.where(torch.isfinite(lm), lm, torch.zeros_like(lm))).sum(1)
+	return h
+
+
+def gain_for_entropy(parts, target=2.0, low=0.0, high=1e5, steps=40):
+	"""(phase 2.1's restart 2) the gain g at which the served policy's mean entropy over these rows is target (bisection on
+	log g; the entropy falls as g grows); low when even g ~ 0 is under target, high when even high is over it."""
+	with torch.no_grad():
+		h0 = float(served_entropy(*parts, 1e-6).mean())
+		if h0 <= target:
+			return low
+		if float(served_entropy(*parts, high).mean()) >= target:
+			return high
+		lo, hi = 1e-6, high
+		for _ in range(steps):
+			mid = (lo * hi) ** 0.5
+			if float(served_entropy(*parts, mid).mean()) > target:
+				lo = mid
+			else:
+				hi = mid
+		return (lo * hi) ** 0.5
+
+
 class ScorerServed(nn.Module):
-	"""The inference server's "scorer" model (phase 2's arm S): the policy's forward, then its type and MOVE tables
-	replaced by one-hot at the scorer's top legal option by the critic's mix (mix_weights, the scorer's outputs back in
-	raw units by the scales), among the allowed types (a buffer: the learner's count of NK2 pairs a type) and MOVE's
-	entries; an allowed type other than MOVE keeps the policy's own table within it. A row with no allowed legal option
-	is the policy's as it is. Every other output the policy's (its memory, its phi)."""
+	"""The inference server's "scorer" model (phase 2's arm S; phase 2.1's S-days): the policy's forward, then its type and
+	MOVE tables from the scorer's scores by the critic's mix (served_parts, sampled_logits): the argmax at gain 0 (a
+	buffer: the S arm's reading), the sampled policy at gain > 0 (the learner sets it: the entropy on the update's
+	own-step rows at config.scorer_entropy). Among the allowed types (a buffer: the learner's count of NK2 pairs a type)
+	and MOVE's entries; every other output the policy's (its memory, its phi)."""
 
 	def __init__(self, policy):
 		super().__init__()
@@ -606,44 +713,15 @@ class ScorerServed(nn.Module):
 		self.scorer = scorer_for(policy)
 		self.register_buffer("scale", torch.ones(OUTPUTS))
 		self.register_buffer("allowed", torch.zeros(len(c.ActionType), dtype=torch.bool))
+		self.register_buffer("gain", torch.zeros(()))
 		self._tap = StateTap(policy)
 
 	def forward(self, x):
-		from .model import dense
-		from .model_v2 import real_only
-
-		out = dict(self.policy(x))
-		state, known = self._tap.state, self._tap.known
-		glob = state.glob
-		b, T = glob.shape[0], len(c.ActionType)
-		scale = self.scale.to(glob.dtype)
-		mixw = mix_weights(x["g_day"], x["g_map"][:, 0]).to(glob.dtype) * scale  # (the outputs' common unit back to raw)
-		types = Scorer.build(self.scorer.types(glob).reshape(b, T, OUTPUTS))
-		type_score = (types * mixw.unsqueeze(1)).sum(-1)  # [B, T]
-		legal = torch.isfinite(out["type_logp"]) & self.allowed.unsqueeze(0)
-		cand = torch.where(legal, type_score, torch.full_like(type_score, float("-inf")))
-		move_key = "move_logp"
-		mv_t = int(c.ActionType.MOVE)
-		best_entry = None
-		if known.n > 0 and bool(self.allowed[mv_t]):
-			mv = self.scorer.move(state.move_pairs)
-			if self.scorer.fore is not None and hasattr(state, "fore_move"):
-				mv = mv + self.scorer.fore(state.fore_move)
-			entries = Scorer.build(dense(real_only(mv, known), known.windows, known.n, b).reshape(b, -1, OUTPUTS))
-			entry_score = type_score[:, mv_t : mv_t + 1] + (entries * mixw.unsqueeze(1)).sum(-1)  # [B, E]
-			table = out[move_key].reshape(b, -1)
-			entry_score = torch.where(torch.isfinite(table), entry_score, torch.full_like(entry_score, float("-inf")))
-			best_val, best_entry = entry_score.max(dim=1)
-			cand[:, mv_t] = torch.where(legal[:, mv_t], best_val, torch.full_like(best_val, float("-inf")))
-		top_val, top = cand.max(dim=1)
-		chosen = torch.isfinite(top_val)  # (rows with an allowed legal option; the others the policy's)
-		onehot = torch.full_like(out["type_logp"], float("-inf")).scatter(1, top.unsqueeze(1), 0.0)
-		out["type_logp"] = torch.where(chosen.unsqueeze(1), onehot, out["type_logp"])
-		if best_entry is not None:
-			table = out[move_key].reshape(b, -1)
-			mv_hot = torch.full_like(table, float("-inf")).scatter(1, best_entry.unsqueeze(1), 0.0)
-			use = (chosen & (top == mv_t)).unsqueeze(1)
-			out[move_key] = torch.where(use, mv_hot, table).reshape(out[move_key].shape)
+		out, type_score, legal, entry_score, entry_legal = served_parts(self.policy, self.scorer, self._tap, x, self.scale, self.allowed)
+		type_logp, move_logp = sampled_logits(out, type_score, legal, entry_score, entry_legal, float(self.gain))
+		out["type_logp"] = type_logp
+		if move_logp is not None:
+			out["move_logp"] = move_logp
 		return out
 
 
@@ -654,12 +732,14 @@ def served_build(model_kwargs):
 	return ScorerServed(build_model(model_kwargs))
 
 
-def served_state(model, scorer, scales, allowed):
-	"""The state the learner serves as "scorer": the policy's, the scorer's, the raw scales, the allowed types."""
+def served_state(model, scorer, scales, allowed, gain=0.0):
+	"""The state the learner serves as "scorer": the policy's, the scorer's, the raw scales, the allowed types, the gain (0:
+	the argmax; > 0 the sampled policy)."""
 	state = {f"policy.{k}": v.detach().cpu() for k, v in model.state_dict().items()}
 	state.update({f"scorer.{k}": v.detach().cpu() for k, v in scorer.state_dict().items()})
 	state["scale"] = torch.as_tensor(scales.scale(), dtype=torch.float32)
 	state["allowed"] = torch.as_tensor(allowed, dtype=torch.bool)
+	state["gain"] = torch.as_tensor(float(gain), dtype=torch.float32)
 	return state
 
 

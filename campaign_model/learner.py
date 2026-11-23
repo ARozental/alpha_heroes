@@ -2266,6 +2266,7 @@ class CampaignLearner:
 		self.version += 1
 		self.scorer_updates += 1
 		self.scorer_type_counts.update(int(d.action_type) for d in pair_decisions(pool))
+		CampaignLearner._set_gain(self, own, pool)
 		CampaignLearner._serve_scorer(self)
 		arm_line = CampaignLearner._read_arms(self)
 		CampaignLearner._phase21(self, avg)
@@ -2350,12 +2351,13 @@ class CampaignLearner:
 
 		try:
 			allowed = allowed_types(self.scorer_type_counts)
+			gain = float(getattr(self, "scorer_gain", 0.0) or 0.0) if float(getattr(self.config, "scorer_entropy", 0.0) or 0.0) > 0 else 0.0  # (restart 2: the sampled policy's gain; 0 the argmax)
 			ema = getattr(self, "scorer_ema", None)
 			if ema is not None:  # (served from the averaged weights)
 				with ema.applied():
-					state = served_state(self.model, self.scorer, self.scorer_scales, allowed)
+					state = served_state(self.model, self.scorer, self.scorer_scales, allowed, gain)
 			else:
-				state = served_state(self.model, self.scorer, self.scorer_scales, allowed)
+				state = served_state(self.model, self.scorer, self.scorer_scales, allowed, gain)
 			self.server.set_model("scorer", self.version, state)
 			self.scorer_allowed = [c.ActionType(t).name for t in np.flatnonzero(allowed)]
 		except Exception as error:  # noqa: BLE001
@@ -2573,6 +2575,29 @@ class CampaignLearner:
 		except Exception as error:  # noqa: BLE001 (one game: never the run's end)
 			print(f"campaign: FAILURE: a measurement game's arm pairs ({type(error).__name__}: {str(error)[:200]})", flush=True)
 
+	def _set_gain(self, own, pool):
+		"""(config.scorer_entropy > 0: restart 2's sampled policy) the gain g at which the served policy's mean entropy on
+		this update's own-step rows (their s rows, the first 256; the NK2 pool's when the update had none) is the target,
+		from the averaged weights as served (scorer.gain_for_entropy); kept for the serve. A reading: never the update's end."""
+		target = float(getattr(self.config, "scorer_entropy", 0.0) or 0.0)
+		if target <= 0:
+			self.scorer_gain = 0.0
+			return
+		try:
+			from .scorer import allowed_types, gain_for_entropy, s_rows_inputs, served_entropy, served_parts
+
+			rows = [g["rows"][0] for g in own][:256] if own else [pool["decisions"][i] for i in np.asarray(pool["train"])[0::2][:256]]
+			self.scorer_gain_rows = "own" if own else "nk2"
+			allowed = torch.as_tensor(allowed_types(self.scorer_type_counts), dtype=torch.bool, device=self.device)
+			scale = torch.as_tensor(self.scorer_scales.scale(), dtype=torch.float32, device=self.device)
+			self.model.train(False)
+			with torch.no_grad(), self.scorer_ema.applied():
+				parts = served_parts(self.model, self.scorer, self.scorer_tap, s_rows_inputs(rows, self.device), scale, allowed)
+				self.scorer_gain = float(gain_for_entropy(parts, target))
+				self.scorer_gain_entropy = float(served_entropy(*parts, self.scorer_gain).mean())
+		except Exception as error:  # noqa: BLE001 (the gain kept as it was)
+			print(f"campaign: FAILURE: the sampled policy's gain ({type(error).__name__}: {str(error)[:200]})", flush=True)
+
 	def _day_stats(self, kind):
 		"""(the day kinds) over the arm window's same-day rows of a kind ("D" or "M"): {days, steps_a_day, total, army}:
 		TURN steps a player-day, the day's mean total mix change, the ARMY share of its steps; None with none."""
@@ -2638,7 +2663,8 @@ class CampaignLearner:
 			print(f"campaign scorer phase 2.1: S-day {fmt(d)} | M-day {fmt(mday)}; the play share {before:.3f} -> {ph['share']:.3f} (S-day steps a day, 5-update mean {steps5:.1f}; free to {free}, past it under {loop:.0f}); "
 				f"the own share supplied {getattr(self, 'scorer_own_last', 0)} pairs this update (factor {ph['own_factor']:.3f}), the ring {len(ring)} (held out {len(getattr(self, 'scorer_own_held', []) or [])}), distinct army states {st.get('distinct', 0) / max(st.get('steps', 0), 1):.2f}; "
 				f"the own-step ruler unexplained {own_r.get('unexplained', float('nan')):.4f} same-day {own_r.get('sameday_unexplained', float('nan')):.4f}; "
-				f"the guard: same-day fit (averaged) {fit:.4f}, 5-update mean {mean5:.4f}, level {ph['level'] if ph['level'] is not None else float('nan'):.4f}{' GUARD ON' if ph['guard_on'] else ''}; the critic's hash {critic_hash(self.critic) == self.scorer_critic_hash}, the frozen set unchanged {heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names) == self.scorer_frozen_hash}", flush=True)
+				+ (f"the sampled policy's gain {getattr(self, 'scorer_gain', 0.0):.4g} (entropy {getattr(self, 'scorer_gain_entropy', float('nan')):.3f} on the {getattr(self, 'scorer_gain_rows', '?')} rows, target {getattr(self.config, 'scorer_entropy', 0)}); " if float(getattr(self.config, "scorer_entropy", 0.0) or 0.0) > 0 else "the served scorer the argmax; ")
+				+ f"the guard: same-day fit (averaged) {fit:.4f}, 5-update mean {mean5:.4f}, level {ph['level'] if ph['level'] is not None else float('nan'):.4f}{' GUARD ON' if ph['guard_on'] else ''}; the critic's hash {critic_hash(self.critic) == self.scorer_critic_hash}, the frozen set unchanged {heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names) == self.scorer_frozen_hash}", flush=True)
 			w = self.writer
 			w.add_scalar("scorer/phase_play_share", float(ph["share"]), self.version)
 			if d is not None:

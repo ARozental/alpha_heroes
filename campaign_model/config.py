@@ -507,6 +507,11 @@ class CampaignConfig:
 	scorer_sday_loop: float = 64.0
 	scorer_arm_regime: str = ""
 	scorer_guard_rise: float = 0.05
+	# (phase 2.1's restart 2, e5 for the user 2026-11-22 21:06) the served scorer as a sampled policy: logit = the policy's
+	# prior + g x the scorer's mix score centred under the prior, g set each update so the policy's mean entropy on the
+	# update's own-step rows is scorer_entropy (0: the argmax, the S arm's reading; one switch for the S arm and S-days:
+	# the client asks the same served name for both)
+	scorer_entropy: float = 0.0
 	scorer_eval_hold_arms: bool = True  # (no new measurement game starts while a scorer eval plays: the PC's cores)
 	# The credit of four points (e5 for the user, 2026-11-19: "we want to at the very least ensure an average effect for
 	# each 2/5/7/end day points"): each horizon's credit (the share's real change less its baseline, mixed with the log

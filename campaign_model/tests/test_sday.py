@@ -85,3 +85,34 @@ def test_phase21_ramp_and_guard(monkeypatch):
 		CampaignLearner._phase21(me, {"sameday_unexplained": 0.80})  # (the fit worse by 0.10: the guard)
 	assert me.scorer_phase["guard_on"] and me.scorer_phase["own_factor"] == 0.5
 	assert me.scorer_phase["share"] <= held + 0.04  # (held once the guard is on)
+
+
+def test_sampled_gain_set_on_own_rows(monkeypatch):
+	"""(restart 2) config.scorer_entropy > 0: the gain bisected on the update's own-step rows (the NK2 pool's without any),
+	from the averaged weights; 0 (the argmax) with the target 0."""
+	import contextlib
+
+	import torch
+
+	seen = {}
+
+	def parts(model, scorer, tap, x, scale, allowed):
+		seen["n"] = x
+		return ("parts",)
+
+	monkeypatch.setattr(S, "served_parts", parts)
+	monkeypatch.setattr(S, "s_rows_inputs", lambda rows, device: len(rows))
+	monkeypatch.setattr(S, "gain_for_entropy", lambda p, target: 0.5 * target)
+	monkeypatch.setattr(S, "served_entropy", lambda *a: torch.tensor([2.0]))
+	monkeypatch.setattr(S, "allowed_types", lambda counts: np.ones(14, bool))
+	me = SimpleNamespace(config=SimpleNamespace(scorer_entropy=2.0), scorer_type_counts={}, device=torch.device("cpu"), scorer_scales=SimpleNamespace(scale=lambda: np.ones(15)),
+		model=SimpleNamespace(train=lambda flag: None), scorer=None, scorer_tap=None, scorer_ema=SimpleNamespace(applied=lambda: contextlib.nullcontext()))
+	own = [{"rows": [d(3, i, ARMY, ARM_SDAY)]} for i in range(5)]
+	CampaignLearner._set_gain(me, own, None)
+	assert me.scorer_gain == 1.0 and me.scorer_gain_rows == "own" and seen["n"] == 5
+	pool = {"decisions": [d(3, i, MOVE, 0) for i in range(8)], "train": np.arange(8)}
+	CampaignLearner._set_gain(me, [], pool)
+	assert me.scorer_gain_rows == "nk2" and seen["n"] == 4  # (the pairs' s rows: every other trained row)
+	me.config.scorer_entropy = 0.0
+	CampaignLearner._set_gain(me, own, pool)
+	assert me.scorer_gain == 0.0
