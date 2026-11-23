@@ -2165,7 +2165,7 @@ class CampaignLearner:
 			self.scorer_type_counts = estimated_type_counts(self.nk2_stream, self.scorer_updates * int(self.config.nk2_rows) // 2)
 			print(f"campaign: stage scorer: the types' pair counts estimated (a checkpoint without them): " + ", ".join(f"{c.ActionType(t).name} {n}" for t, n in sorted(self.scorer_type_counts.items())), flush=True)
 		self.scorer_arm_queue = []  # (the measurement games' arm pairs waiting for the critic's read: (groups, arms, key))
-		self.scorer_arm = {arm: [tuple(r) for r in (saved.get("scorer_arm") or {}).get(arm, [])] for arm in ("S", "R", "N")}  # (each arm's (critic mix change, the played type, overnight), the newest ARM_KEEP; kept over restarts)
+		self.scorer_arm = {arm: [tuple(r) for r in (saved.get("scorer_arm") or {}).get(arm, [])] for arm in ("S", "R", "N", "D", "M")}  # (each arm's (critic mix change, the played type, overnight), the newest ARM_KEEP; kept over restarts)
 		self.scorer_arm_games_seen = dict(saved.get("scorer_arm_games_seen") or {"clean": 0, "crashed": 0})
 		self.scorer_arm_fallback = int(saved.get("scorer_arm_fallback", 0) or 0)
 		self.scorer_eval_state = dict(saved.get("scorer_eval_state") or {"prior_ok": False, "last": None})  # (prior_done, before 2026-11-22 18:3x, marked a failed baseline done: prior_ok is set only by one that ran)  # (config.scorer_eval_every: the evals' schedule, kept over restarts)
@@ -2192,10 +2192,18 @@ class CampaignLearner:
 		CampaignLearner._unit_rule(self)
 		set_advice_prior(self.critic.body, self.config, self.version)
 		mirror_empire(self.critic.body, self.model)
-		groups = self.nk2_stream.take(int(self.config.nk2_rows), keep_floor=True)
+		own = CampaignLearner._own_take(self, int(self.config.nk2_rows) // 2)  # (the S-day arm's steps, config.scorer_own_share: 0 = NK2's alone)
+		groups = self.nk2_stream.take(int(self.config.nk2_rows) - 2 * len(own), keep_floor=True)
+		if own and groups:
+			groups = list(groups) + own
+			self.scorer_own_taken = getattr(self, "scorer_own_taken", 0) + len(own)
+		elif own:  # (no NK2 take this time: the own steps back in the ring, untaken)
+			self.scorer_own = (getattr(self, "scorer_own", None) or []) + own
+			own = []
 		pool = assemble(groups) if groups else None
 		if pool is None:
 			return False
+		self.scorer_own_last = len(own)
 		fresh = self.nk2_stream.daily_heldout if getattr(self.config, "nk2_heldout_fresh", False) else None
 		if fresh and not getattr(self, "scorer_heldout_is_fresh", False):  # (the fresh held-out fixed: the headline; the one before it the seen seeds' ruler)
 			if self.scorer_heldout is not None:
@@ -2268,7 +2276,13 @@ class CampaignLearner:
 		for n in ("unexplained", "sameday_unexplained", "nextday_unexplained"):
 			if g(avg, n) == g(avg, n):
 				self.writer.add_scalar(f"scorer/avg_{n}_heldout", float(avg[n]), self.version)
-		for attr, label, tag in (("scorer_heldout2", "the old ruler", "old"), ("scorer_heldout3", "seen seeds", "seen")):
+		held_own = getattr(self, "scorer_own_held", None) or []
+		if getattr(self, "scorer_own_heldout", None) is None and len(held_own) >= 1000:  # (the S-day arm's own-step ruler: fixed once it has 1,000 pairs)
+			from .scorer import heldout_set
+
+			self.scorer_own_heldout = heldout_set(self.critic, list(held_own), self.scorer_scales, self.config, self.device)
+			print(f"campaign scorer: the own-step ruler (every 10th S-day, never trained on): {len(self.scorer_own_heldout['decisions'])} pairs", flush=True)
+		for attr, label, tag in (("scorer_heldout2", "the old ruler", "old"), ("scorer_heldout3", "seen seeds", "seen"), ("scorer_own_heldout", "own steps", "own")):
 			if getattr(self, attr, None):
 				old_r = read_heldout(self.model, self.scorer, self.scorer_tap, getattr(self, attr), self.scorer_scales, self.device, self.config)
 				print(f"campaign scorer held-out ({label}, {len(getattr(self, attr)['decisions'])} pairs): unexplained {old_r.get('unexplained', float('nan')):.4f} same-day {old_r.get('sameday_unexplained', float('nan')):.4f} next-day {old_r.get('nextday_unexplained', float('nan')):.4f}", flush=True)
@@ -2337,6 +2351,7 @@ class CampaignLearner:
 			print(f"campaign: FAILURE: the scorer not served ({type(error).__name__}: {str(error)[:200]})", flush=True)
 
 	ARM_KEEP = 2000  # (each arm's newest pairs in the rolling reading)
+	ARM_KEEP_DAY = 20000  # (the day kinds D, M: a whole day's steps a draw)
 
 	# ---- the move scorer's evals (e5 for the user, 2026-11-22 18:07: "the real test") ----
 
@@ -2537,6 +2552,7 @@ class CampaignLearner:
 			for g in groups:  # (the game's map: with its seed in the name, a game played again after a restart is known; the de-duplication's key)
 				g["map"] = str(map_name)
 			arms = [a for _, _, a in found]
+			CampaignLearner._own_steps_in(self, [g for g, a in zip(groups, arms) if a == "D"])
 			folder = self.out / "arm_pairs"
 			folder.mkdir(exist_ok=True)
 			with (folder / f"{key}.pkl").open("wb") as f:
@@ -2546,13 +2562,58 @@ class CampaignLearner:
 		except Exception as error:  # noqa: BLE001 (one game: never the run's end)
 			print(f"campaign: FAILURE: a measurement game's arm pairs ({type(error).__name__}: {str(error)[:200]})", flush=True)
 
+	def _own_steps_in(self, groups):
+		"""(the S-day arm, PREPARED) a measurement game's S-day pairs: every 10th S-day (by its map, colour and day) to the
+		own-step ruler (its first 3,000 pairs: fixed), the rest to the ring of the newest config.scorer_own_ring pairs, each
+		taken once by an update (config.scorer_own_share); the distinct army states among an S-day's steps counted (the
+		loop guard's fingerprint: how much of the pair count is new)."""
+		if not groups:
+			return
+		import zlib
+
+		ring = self.scorer_own = getattr(self, "scorer_own", None) or []
+		held = self.scorer_own_held = getattr(self, "scorer_own_held", None) or []
+		stats = self.scorer_own_stats = getattr(self, "scorer_own_stats", None) or {"days": 0, "steps": 0, "distinct": 0, "held_days": 0}
+		by_day = {}
+		for g in groups:
+			r = g["rows"][0]
+			by_day.setdefault((str(g.get("map", "")), str(r.color), int(r.day)), []).append(g)
+		for key, gs in by_day.items():
+			try:
+				f = decode_fields([g["rows"][0] for g in gs], ("h_present", "h_owner", "h_army_creature", "h_army_count"))
+				ours = f["h_present"].astype(bool) & (f["h_owner"] == c.OWNER_SELF)
+				states = {(tuple((f["h_army_creature"][i] * ours[i][:, None]).ravel()), tuple((f["h_army_count"][i] * ours[i][:, None]).ravel())) for i in range(len(gs))}
+				stats["distinct"] += len(states)
+			except Exception:  # noqa: BLE001 (a reading)
+				stats["distinct"] += len(gs)
+			stats["days"] += 1
+			stats["steps"] += len(gs)
+			if zlib.crc32(repr(key).encode()) % 10 == 0 and len(held) < 3000:
+				held.extend(gs)
+				stats["held_days"] += 1
+			else:
+				ring.extend(gs)
+		keep = int(getattr(self.config, "scorer_own_ring", 20000) or 20000)
+		if len(ring) > keep:
+			del ring[: len(ring) - keep]
+
+	def _own_take(self, pairs):
+		"""(config.scorer_own_share) the update's own steps: min(share x pairs, the ring's), the newest first, each taken once."""
+		share = float(getattr(self.config, "scorer_own_share", 0.0) or 0.0)
+		ring = getattr(self, "scorer_own", None) or []
+		n = min(int(share * pairs), len(ring)) if share > 0 else 0
+		if n <= 0:
+			return []
+		taken, self.scorer_own = ring[-n:], ring[:-n]
+		return taken
+
 	def _recompute_arms(self):
 		"""(the targets changed) the arm window emptied and every stored game's arm pairs (arm_pairs/*.pkl) queued for the
 		new rule's read; the old rule's ("neutral") same-day means for the same rows printed once beside it. Returns the queue."""
 		from .scorer import arm_values
 
 		self.scorer_arm_recompute = False
-		self.scorer_arm = {"S": [], "R": [], "N": []}
+		self.scorer_arm = {"S": [], "R": [], "N": [], "D": [], "M": []}
 		self.scorer_arm_seen = None
 		self.scorer_arm_duplicates = self.scorer_arm_fallback = 0
 		queue = []
@@ -2563,7 +2624,7 @@ class CampaignLearner:
 				queue.append((d["groups"], d["arms"], path.stem))
 			except Exception as error:  # noqa: BLE001
 				print(f"campaign: FAILURE: the arm pairs {path.name} not read ({type(error).__name__}: {str(error)[:120]})", flush=True)
-		old, new = {"S": [], "R": [], "N": []}, {"S": [], "R": [], "N": []}
+		old, new = {a: [] for a in "SRNDM"}, {a: [] for a in "SRNDM"}
 		try:
 			for groups, arms, _ in queue:
 				for rule, into in (("neutral", old), (None, new)):
@@ -2615,12 +2676,13 @@ class CampaignLearner:
 						self.scorer_arm_fallback = getattr(self, "scorer_arm_fallback", 0) + 1
 						continue
 					noop = bool(g_of[k]["rows"][0].flags & NO_EFFECT)  # (the arm's own action changed nothing: the record's flag)
-					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t), bool(night), k, noop, int(g_of[k]["rows"][0].today), int(moving_of[k]))])[-self.ARM_KEEP:]
+					self.scorer_arm.setdefault(arm, [])
+					self.scorer_arm[arm] = (self.scorer_arm[arm] + [(float(v), int(t), bool(night), k, noop, int(g_of[k]["rows"][0].today), int(moving_of[k]))])[-(self.ARM_KEEP_DAY if arm in "DM" else self.ARM_KEEP):]
 		except Exception as error:  # noqa: BLE001
 			print(f"campaign: FAILURE: the arms' read ({type(error).__name__}: {str(error)[:200]})", flush=True)
 		# (value, type, overnight, no-op: the record's NO_EFFECT, None on rows kept from before it was carried)
 		rows = {a: [(r[0], r[1], bool(r[2]) if len(r) >= 3 else False, r[4] if len(r) >= 5 else None) for r in self.scorer_arm[a]] for a in ("S", "R", "N")}
-		if not any(rows.values()):
+		if not any(rows.values()) and not any(self.scorer_arm.get(a) for a in "DM"):
 			return None
 		stat = lambda xs: (float(np.mean(xs)), float(np.std(xs) / np.sqrt(len(xs))) if len(xs) > 1 else float("nan"), len(xs)) if xs else (float("nan"), float("nan"), 0)  # noqa: E731
 		w = self.writer
@@ -2687,6 +2749,34 @@ class CampaignLearner:
 		mv_sd = float(np.std(mv["S"] + mv["N"])) if len(mv["S"]) + len(mv["N"]) > 1 else float("nan")
 		mv_gap = mv_s[0] - mv_n[0]
 		move_part = f"MOVE only same-day: S {fmt(mv_s)} N {fmt(mv_n)}; S-N {vs(mv_s, mv_n)} (d {mv_gap / mv_sd if mv_sd == mv_sd and mv_sd > 0 else float('nan'):+.3f})"
+		# (the day kinds, PREPARED) S-day (D) against M-day (M): TURN steps a day, the day's total mix change (its same-day
+		# steps' sum), the type mix; D's mean by type and by its index in the day; the own ring's distinct states
+		day_part = ""
+		if any(self.scorer_arm.get(a) for a in "DM"):
+			parts = []
+			for a in "DM":
+				rs = self.scorer_arm.get(a) or []
+				days = {}
+				for r in rs:
+					if len(r) >= 4 and not r[2]:
+						days.setdefault(tuple(r[3][:3]), []).append(r)
+				if not days:
+					continue
+				tot = [sum(r[0] for r in v) for v in days.values()]
+				steps = [len(v) for v in days.values()]
+				mix_t = Counter(c.ActionType(r[1]).name if r[1] >= 0 else "?" for v in days.values() for r in v)
+				parts.append(f"{a}: {len(days)} days, TURN steps a day {np.mean(steps):.1f}, the day's total {np.mean(tot):+.4f}+-{(np.std(tot) / np.sqrt(len(tot)) if len(tot) > 1 else float('nan')):.4f}; types " + " ".join(f"{t} {n / max(sum(mix_t.values()), 1):.2f}" for t, n in mix_t.most_common(5)))
+				if a == "D":
+					by_t = {}
+					for v in days.values():
+						for r in v:
+							by_t.setdefault(c.ActionType(r[1]).name if r[1] >= 0 else "?", []).append(r[0])
+					by_i = {lab: [r[0] for v in days.values() for r in v if len(r) >= 6 and lo <= r[5] < hi] for lab, lo, hi in (("0-9", 0, 10), ("10-31", 10, 32), ("32+", 32, 10**6))}
+					parts.append("D's step mean by type " + " ".join(f"{t} {np.mean(x):+.4f} ({len(x)})" for t, x in sorted(by_t.items(), key=lambda kv: -len(kv[1]))[:6]) + " | by index " + " ".join(f"{lab} {np.mean(x):+.4f} ({len(x)})" for lab, x in by_i.items() if x))
+			st = getattr(self, "scorer_own_stats", None)
+			if st and st.get("steps"):
+				parts.append(f"the own ring {len(getattr(self, 'scorer_own', []) or [])} pairs (held out {len(getattr(self, 'scorer_own_held', []) or [])}), distinct army states {st['distinct'] / st['steps']:.2f} of the S-day steps, taken by updates {getattr(self, 'scorer_own_taken', 0)}")
+			day_part = "\ncampaign scorer arms' day kinds: " + " || ".join(parts)
 		ff = getattr(self, "scorer_follow_failed", None) or {}
 		games = getattr(self, "scorer_arm_games_seen", {})
 		return ("campaign scorer arms (the critic's mix change s -> s', rolling) " + " | ".join(lines)
@@ -2694,7 +2784,7 @@ class CampaignLearner:
 			+ f"\ncampaign scorer arms' bookkeeping: the argmax's types {','.join(getattr(self, 'scorer_allowed', []))}; S arms left out as the policy's own {getattr(self, 'scorer_arm_fallback', 0)}; duplicates left out (a game played again) {getattr(self, 'scorer_arm_duplicates', 0)}; measurement games since the start: clean {games.get('clean', 0)}, crashed {games.get('crashed', 0)} (a crash loses its last turn's records)"
 			+ f"\ncampaign scorer arms' no-ops (same-day rows whose own action changed nothing, the record's flag; rows with it): " + (", ".join(noop_part) or "none yet") + (f"; {gaps}" if gaps else "")
 			+ "\ncampaign scorer arms' types against N: " + " || ".join(blind) + f"; {move_part}" + (f"; {end_part}" if end_part else "")
-			+ (f"; the followed advice that changed nothing: {ff['failed'] / max(ff['games'], 1):.1f} a game ({ff['failed'] / max(ff['followed'], 1):.3f} of {ff['followed']} followed, ARMY {ff['failed_army'] / max(ff['games'], 1):.1f} a game) over {ff['games']} games since the start" if ff.get("games") else ""))
+			+ (f"; the followed advice that changed nothing: {ff['failed'] / max(ff['games'], 1):.1f} a game ({ff['failed'] / max(ff['followed'], 1):.3f} of {ff['followed']} followed, ARMY {ff['failed_army'] / max(ff['games'], 1):.1f} a game) over {ff['games']} games since the start" if ff.get("games") else "") + day_part)
 
 	def _scorer_csv(self, metrics, seconds):
 		"""One row of run/campaign/scorer_progress.csv an update: the readings (held-out, fresh), per output, the targets'."""

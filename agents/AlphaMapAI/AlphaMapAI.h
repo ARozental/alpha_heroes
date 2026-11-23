@@ -142,6 +142,8 @@ constexpr uint32_t RECORD_FALLBACK = 64; // (with RECORD_ADVICE) the advice is N
 constexpr uint32_t RECORD_ARM_S = 256; // (ALPHA_MAP_ARM_EVERY) the move scorer's measurement arm: the scorer's top option played (model "scorer")
 constexpr uint32_t RECORD_ARM_R = 512; // ... a uniformly random legal option played
 constexpr uint32_t RECORD_ARM_N = 1024; // ... Nullkiller2's advised option played (the null arm)
+constexpr uint32_t RECORD_ARM_SDAY = 2048; // (ALPHA_MAP_ARM_ARMS "D") the S-day arm: the scorer's top option at every TURN decision of that player's day
+constexpr uint32_t RECORD_ARM_MDAY = 4096; // (ALPHA_MAP_ARM_ARMS "M") the M-day arm: Nullkiller2's advice at every TURN decision of that player's day
 constexpr uint32_t RECORD_PARTNER = 128; // (ALPHA_MAP_TEACHER_PAIRS) the teacher's next TURN record after one the day's draw kept: the move scorer's s' (campaign_model/scorer.py)
 constexpr uint32_t RECORD_HUMAN = 32; // a human player's decision (Recorder.cpp), recorded as a teacher's: its choice the player's
 
@@ -393,7 +395,15 @@ class AlphaMapAI : public CAdventureAI
 	int armDay = -1;
 	int armAt = -1;
 	std::mt19937_64 armRng;
-	std::string armArms = "SRN"; // (ALPHA_MAP_ARM_ARMS: the arms drawn, of S, R, N; e5 2026-11-22)
+	std::string armArms = "SRN"; // (ALPHA_MAP_ARM_ARMS: the arms drawn, of S, R, N, and the day kinds D, M; e5 2026-11-22)
+	// (the day kinds, e5 for the user 2026-11-22 19:4x: with D or M in ALPHA_MAP_ARM_ARMS, an arm day's kind is drawn at
+	// its first TURN decision among the mask's letters; a day kind holds for every TURN decision of that day, D the
+	// served scorer's top option (asked of "scorer", never the advice), M Nullkiller2's advice, each record flagged
+	// RECORD_ARM_SDAY / RECORD_ARM_MDAY; an S, R or N kind is one decision at armAt, as before. Without D and M the draw is
+	// the old one, its stream unchanged)
+	int dayKind = -1; // (3 D, 4 M; -1 none)
+	size_t dayArm = 0; // (with the day kinds: the S, R or N kind drawn for the day's one arm decision)
+	int dayKindDate = -1;
 	std::vector<int> armTypes; // (ALPHA_MAP_ARM_TYPES, comma-separated ActionTypes: R draws its type among these legal ones, the scorer arm's own option set; empty: every type)
 	// Its first request matching nothing of ours (a teleport's move, a boat, a disband): the advice is the first task of its
 	// plan whose first step is an entry of ours (planFirstStep), flagged RECORD_FALLBACK; counted apart in adviceJson

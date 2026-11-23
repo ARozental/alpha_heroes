@@ -593,12 +593,39 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 	if(armEvery > 0 && decision.kind == DecisionKind::TURN)
 	{
 		const int today = cb->getDate(Date::DAY);
+		const bool dayKinds = armArms.find('D') != std::string::npos || armArms.find('M') != std::string::npos;
 		if(today != armDay)
 		{
 			armDay = today;
-			armAt = (today + playerID.getNum()) % armEvery == 0 ? std::uniform_int_distribution<int>(0, armSpan - 1)(armRng) : -1;
+			const bool armToday = (today + playerID.getNum()) % armEvery == 0;
+			if(dayKinds && armToday) // (the kind first, among the mask's letters: a day kind from the day's first decision on)
+			{
+				const char kind = armArms[std::uniform_int_distribution<size_t>(0, armArms.size() - 1)(armRng)];
+				if(kind == 'D' || kind == 'M')
+				{
+					dayKind = kind == 'D' ? 3 : 4;
+					dayKindDate = today;
+					armAt = -1;
+				}
+				else
+				{
+					dayArm = std::string("SRN").find(kind);
+					armAt = std::uniform_int_distribution<int>(0, armSpan - 1)(armRng);
+				}
+			}
+			else
+				armAt = armToday ? std::uniform_int_distribution<int>(0, armSpan - 1)(armRng) : -1;
 		}
-		if(armAt >= 0 && decisionsToday == armAt)
+		if(dayKindDate == today && dayKind >= 3)
+			arm = dayKind == 4 && !advice ? -1 : dayKind; // (an M step without the advice in this state: not one)
+		else if(dayKinds && armAt >= 0 && decisionsToday == armAt)
+		{
+			arm = static_cast<int>(dayArm);
+			armAt = -1;
+			if(arm == 2 && !advice)
+				arm = -1;
+		}
+		else if(armAt >= 0 && decisionsToday == armAt)
 		{
 			arm = std::uniform_int_distribution<int>(0, 2)(armRng);
 			armAt = -1;
@@ -630,7 +657,7 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 				std::scoped_lock lock(inferenceMutex);
 				if(!inference)
 					throw std::runtime_error("no model");
-				version = inference->request(arm == 0 ? std::string("scorer") : modelName, 1, inputs, reply);
+				version = inference->request(arm == 0 || arm == 3 ? std::string("scorer") : modelName, 1, inputs, reply);
 				break;
 			}
 			catch(const std::exception & e)
@@ -694,7 +721,7 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 		}
 		else
 			choice = sample(decision, outputs);
-		if(advice && (arm == 2 || (arm < 0 && followAdvice > 0 && std::uniform_real_distribution<double>(0.0, 1.0)(followRng) < followAdvice))) // (N always the advice; S and R never)
+		if(advice && (arm == 2 || arm == 4 || (arm < 0 && followAdvice > 0 && std::uniform_real_distribution<double>(0.0, 1.0)(followRng) < followAdvice))) // (N and M always the advice; S, R and D never)
 		{
 			// (a test's only, ALPHA_MAP_FOLLOW_ADVICE: its choice played at this chance instead of ours; the sample drawn all
 			// the same and the chance from a generator of its own, so the arms' draws stay in step)
@@ -715,7 +742,7 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 			entry.flags |= RECORD_ADVICE | (adviceFallback ? RECORD_FALLBACK : 0);
 		}
 		if(arm >= 0)
-			entry.flags |= arm == 0 ? RECORD_ARM_S : arm == 1 ? RECORD_ARM_R : RECORD_ARM_N;
+			entry.flags |= arm == 0 ? RECORD_ARM_S : arm == 1 ? RECORD_ARM_R : arm == 2 ? RECORD_ARM_N : arm == 3 ? RECORD_ARM_SDAY : RECORD_ARM_MDAY;
 		if(plan)
 		{
 			entry.plan = plan;

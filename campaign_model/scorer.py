@@ -577,7 +577,7 @@ def finite(x):
 
 # ---- phase 2: the scorer's top option, served (e5 for the user, 2026-11-22 14:14) ----
 
-ARM_FLAGS = {"S": 256, "R": 512, "N": 1024}  # (AlphaMapAI.h RECORD_ARM_*: the measurement arm a record played)
+ARM_FLAGS = {"S": 256, "R": 512, "N": 1024, "D": 2048, "M": 4096}  # (AlphaMapAI.h RECORD_ARM_*: the measurement arm a record played; D, M the day kinds, every TURN decision of a player's day)
 ALLOWED_MIN_ROWS = 500  # (a type in the argmax only with this many NK2 pairs trained on: TRAVEL and the unseen types out)
 END_SHARE = 0.10  # (the belly credit's end share)
 

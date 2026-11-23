@@ -486,6 +486,12 @@ class CampaignConfig:
 	# recorded, s' given s's), "recorded" (the action shows: the read's calibration reference)
 	scorer_target_rule: str = "neutral"
 	scorer_eval_prior: str = ""
+	# (e5 for the user, 2026-11-22 19:4x: the scorer shown what the critic thinks of its own moves; PREPARED, the user's
+	# ruling pending: NK2 games only since 13:10) the S-day arm's steps (scorer_arm_arms with "D": the scorer plays a
+	# player's whole day in the measurement games) kept in a ring of the newest scorer_own_ring pairs, every 10th S-day
+	# held out for the own-step ruler; an update takes min(scorer_own_share x its pairs, the ring's) of them, each once
+	scorer_own_share: float = 0.0
+	scorer_own_ring: int = 20000
 	scorer_eval_hold_arms: bool = True  # (no new measurement game starts while a scorer eval plays: the PC's cores)
 	# The credit of four points (e5 for the user, 2026-11-19: "we want to at the very least ensure an average effect for
 	# each 2/5/7/end day points"): each horizon's credit (the share's real change less its baseline, mixed with the log
