@@ -3756,15 +3756,19 @@ class CampaignLearner:
 				self.probe_x = [s_rows_inputs(rows[i : i + 32], torch.device("cpu")) for i in range(0, min(len(rows), 256), 32)]
 			if not getattr(self, "probe_x", None):
 				return
-			import copy
+			from .model import build_model
 
-			model = copy.deepcopy(self.model).cpu().eval()
+			model = getattr(self, "probe_model", None)
+			if model is None:  # (a plain CPU model of its own, as an inference server builds one: the training model holds CUDA graphs no deepcopy takes, joint10p 14:0x)
+				model = self.probe_model = build_model(self.kwargs)
+				mark_resets_done(model)
+				model.eval()
+			model.load_state_dict({k: v.detach().cpu() for k, v in self.model.state_dict().items()})  # (the switches come with the state: synced at the load)
 			outs = []
 			with torch.no_grad():
 				for x in self.probe_x:
 					o = model(x)
 					outs.append((o["type_logp"].detach(), o["move_logp"].reshape(o["move_logp"].shape[0], -1).detach()))
-			del model
 			if start:
 				ref = self.out / "policy_probe_start.pt"  # (the run's TRUE start: kept over restarts)
 				if ref.exists():
