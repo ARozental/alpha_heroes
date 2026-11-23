@@ -234,21 +234,71 @@ class Scorer(nn.Module):
 	every type), from MOVE's pair vectors (+ the tile's forecasts) and from TRAVEL's; share_k and growth_k the running
 	sums of their increments over the days, the end its own. Every weight 0 to start: it predicts 0 until it learns."""
 
-	def __init__(self, dim, pair_dim, fore):
+	def __init__(self, dim, pair_dim, fore, army_dim=0, town_dim=0, recruit_dim=0):
 		super().__init__()
 		from .model_v2 import zero_weight
 
 		self.types = zero_weight(dim, len(c.ActionType) * OUTPUTS)
 		self.move, self.travel = zero_weight(pair_dim, OUTPUTS), zero_weight(pair_dim, OUTPUTS)
 		self.fore = zero_weight(fore, OUTPUTS) if fore else None
+		# (restart 2 (b), e5 for the user 2026-11-22 21:06: entry scores beyond MOVE) ARMY's entries: a term from the
+		# policy's army_src (the source holder and stack), one from its army_dst (the destination holder), one an amount;
+		# their sum an entry's (A to B and B to A apart: the source's and the destination's terms differ); 0 to start
+		self.army_src = zero_weight(army_dim, OUTPUTS) if army_dim else None
+		self.army_dst = zero_weight(army_dim, OUTPUTS) if army_dim else None
+		self.army_amount = nn.Parameter(torch.zeros(c.N_ARMY_AMOUNTS, OUTPUTS)) if army_dim else None
+		# BUILD: a town's token times a building's embedding (the policy's own, detached); RECRUIT: the policy's recruit
+		# input (a town and level) + an amount and a target term; HIRE: a town's token times a tavern hero's; 0 to start
+		self.build_entry = zero_weight(town_dim, OUTPUTS) if town_dim else None
+		self.recruit_entry = zero_weight(recruit_dim, OUTPUTS) if recruit_dim else None
+		self.recruit_amount = nn.Parameter(torch.zeros(c.N_RECRUIT_AMOUNTS, OUTPUTS)) if recruit_dim else None
+		self.recruit_target = nn.Parameter(torch.zeros(c.N_RECRUIT_TARGETS, OUTPUTS)) if recruit_dim else None
+		self.hire_entry = zero_weight(town_dim, OUTPUTS) if town_dim else None
 
 	@staticmethod
 	def build(raw):
 		"""[.., OUTPUTS] increments -> [.., OUTPUTS] scores: the share's and the growth's running sums over days, the end."""
 		return torch.cat([raw[..., :DAYS].cumsum(-1), raw[..., DAYS : 2 * DAYS].cumsum(-1), raw[..., 2 * DAYS :]], dim=-1)
 
-	def played(self, state, known, action, index):
-		"""The played options' OUTPUTS scores [B, OUTPUTS]: the type's term + MOVE's or TRAVEL's entry term at its index."""
+	def army_entries(self, entry):
+		"""[B, HD * A * HD * N_ARMY_AMOUNTS, OUTPUTS] raw increments of every ARMY entry (the table's order: from holder,
+		slot, to holder, amount), from the tapped army_src [B, HD, A, d] and army_dst [B, HD, d]; None without them."""
+		if self.army_src is None or not entry or "army_src" not in entry:
+			return None
+		src, dst = self.army_src(entry["army_src"].detach()), self.army_dst(entry["army_dst"].detach())  # [B, HD, A, O], [B, HD, O] (detached: the policy's own ARMY heads untouched by the scorer's loss)
+		b = src.shape[0]
+		full = src[:, :, :, None, None, :] + dst[:, None, None, :, None, :] + self.army_amount[None, None, None, None, :, :]
+		return full.reshape(b, -1, OUTPUTS)
+
+	def entries(self, entry):
+		"""{type: [B, E, OUTPUTS] raw increments of every entry of its table, in the table's order} for ARMY, BUILD, RECRUIT
+		and HIRE, from the tapped inputs (StateTap.entry: detached); a type missing without its inputs."""
+		out = {}
+		if not entry:
+			return out
+		army = self.army_entries(entry)
+		if army is not None:
+			out[int(c.ActionType.ARMY)] = army
+		towns = entry.get("towns")
+		if self.build_entry is not None and towns is not None and entry.get("building") is not None:
+			from .model_v2 import TO
+
+			t = towns[:, :TO].detach()
+			out[int(c.ActionType.BUILD)] = self.build_entry(t[:, :, None, :] * entry["building"].detach()[None, None]).reshape(t.shape[0], -1, OUTPUTS)
+		if self.recruit_entry is not None and entry.get("recruit_in") is not None:
+			r = self.recruit_entry(entry["recruit_in"].detach())  # [B, TO, L, O]
+			full = r[:, :, :, None, None, :] + self.recruit_amount[None, None, None, :, None, :] + self.recruit_target[None, None, None, None, :, :]
+			out[int(c.ActionType.RECRUIT)] = full.reshape(r.shape[0], -1, OUTPUTS)
+		if self.hire_entry is not None and towns is not None and entry.get("tavern") is not None:
+			from .model_v2 import TO
+
+			t = towns[:, :TO].detach()
+			out[int(c.ActionType.HIRE)] = self.hire_entry(t[:, :, None, :] * entry["tavern"].detach()[:, None, :, :]).reshape(t.shape[0], -1, OUTPUTS)
+		return out
+
+	def played(self, state, known, action, index, entry=None):
+		"""The played options' OUTPUTS scores [B, OUTPUTS]: the type's term + MOVE's, TRAVEL's or ARMY's entry term at its
+		index (entry: the tapped ARMY inputs, StateTap.entry)."""
 		from .model import dense
 		from .model_v2 import HO, TG, L, W, real_only
 
@@ -265,6 +315,9 @@ class Scorer(nn.Module):
 		travel = self.travel(state.travel_pairs).reshape(b, -1, OUTPUTS)
 		pick = travel.gather(1, index.clamp(0, travel.shape[1] - 1).view(b, 1, 1).expand(b, 1, OUTPUTS)).squeeze(1)
 		raw = raw + torch.where((action == int(c.ActionType.TRAVEL)).unsqueeze(1), pick, torch.zeros_like(pick))
+		for t, table in self.entries(entry).items():  # (ARMY, BUILD, RECRUIT, HIRE: restart 2 (b))
+			pick = table.gather(1, index.clamp(0, table.shape[1] - 1).view(b, 1, 1).expand(b, 1, OUTPUTS)).squeeze(1)
+			raw = raw + torch.where((action == t).unsqueeze(1), pick, torch.zeros_like(pick))
 		return self.build(raw)
 
 
@@ -273,7 +326,10 @@ def scorer_for(model):
 	from .model_v2 import FORE_FIGHT, FORE_MOVE
 
 	adv = model.advantage
-	return Scorer(adv.types.in_features, adv.move.in_features, FORE_FIGHT + FORE_MOVE if hasattr(adv, "fore") else 0)
+	army, build_q, recruit = getattr(model, "army_src", None), getattr(model, "build_q", None), getattr(model, "recruit_head", None)
+	recruit_in = recruit[0].in_features if isinstance(recruit, nn.Sequential) else 0
+	return Scorer(adv.types.in_features, adv.move.in_features, FORE_FIGHT + FORE_MOVE if hasattr(adv, "fore") else 0, army.out_features if army is not None else 0,
+		build_q.in_features if build_q is not None and hasattr(model, "building") and hasattr(model, "hire_k") else 0, recruit_in)
 
 
 class StateTap:
@@ -281,13 +337,37 @@ class StateTap:
 
 	def __init__(self, model):
 		self.state = self.known = None
+		self.entry = {}  # (restart 2 (b): the policy's ARMY inputs at this forward: army_src's and army_dst's outputs)
 		self.handle = model.advantage.register_forward_pre_hook(self._take)
+		self.handles = [getattr(model, n).register_forward_hook(self._keep(n)) for n in ("army_src", "army_dst") if hasattr(model, n)]
+		# (BUILD, RECRUIT, HIRE: the inputs of the policy's build_q (our towns' tokens), recruit_head (a town and level's
+		# recruit input) and hire_k (the tavern's heroes); the building table the policy's own embedding)
+		for module, key in (("build_q", "towns"), ("recruit_head", "recruit_in"), ("hire_k", "tavern")):
+			if hasattr(model, module):
+				self.handles.append(getattr(model, module).register_forward_pre_hook(self._keep_input(key)))
+		self._model = model
+
+	def _keep_input(self, name):
+		def hook(module, args):
+			self.entry[name] = args[0]
+			if name == "towns" and hasattr(self._model, "building"):
+				self.entry["building"] = self._model.building.weight
+
+		return hook
 
 	def _take(self, module, args):
 		self.state, self.known = args[0], args[1]
 
+	def _keep(self, name):
+		def hook(module, args, output):
+			self.entry[name] = output
+
+		return hook
+
 	def close(self):
 		self.handle.remove()
+		for h in self.handles:
+			h.remove()
 
 
 class Scales:
@@ -372,6 +452,22 @@ def s_rows_inputs(decisions, device):
 	return {k: torch.from_numpy(v).to(device) for k, v in decode_inputs(decisions).items()}
 
 
+class Optimizers:
+	"""Several optimizers stepped as one (train_scorer's zero_grad and step): the scorer's and the trained set's as before,
+	the entry heads' their own (restart 2 (b): a saved state of the first loads as it is). None entries skipped."""
+
+	def __init__(self, *optimizers):
+		self.optimizers = [o for o in optimizers if o is not None]
+
+	def zero_grad(self, set_to_none=True):
+		for o in self.optimizers:
+			o.zero_grad(set_to_none=set_to_none)
+
+	def step(self):
+		for o in self.optimizers:
+			o.step()
+
+
 def predict(model, scorer, tap, decisions, device, chunk, grad=False, decode=None):
 	"""The scorer's played-option outputs [N, OUTPUTS] for these decisions (the policy's forward, its state tapped).
 	decode: decisions -> the model's inputs on the device (a test's own; else s_rows_inputs)."""
@@ -383,7 +479,7 @@ def predict(model, scorer, tap, decisions, device, chunk, grad=False, decode=Non
 		with torch.set_grad_enabled(grad):
 			model(decode(ds))
 			action, index = choice(ds)
-			outs.append(scorer.played(tap.state, tap.known, action, index))
+			outs.append(scorer.played(tap.state, tap.known, action, index, getattr(tap, "entry", None)))
 	return torch.cat(outs) if outs else torch.zeros(0, OUTPUTS, device=device)
 
 
@@ -593,10 +689,15 @@ def mix_weights(day, side, belly=3.5):
 	return torch.cat([w * p, (1 - w) * p, torch.full_like(w, END_SHARE)], dim=1)
 
 
+ENTRY_TABLES = ((int(c.ActionType.MOVE), "move_logp"), (int(c.ActionType.ARMY), "army_logp"))  # (the types whose entries the scorer scores; restart 2 (b): ARMY beside MOVE)
+TIE_BREAK = 1e-6  # (an argmax among entries the scorer cannot tell apart, its heads still 0: the policy's own prior decides)
+
+
 def served_parts(policy, scorer, tap, x, scale, allowed):
 	"""The scorer's scores at these inputs, as served: (the policy's outputs, each type's score [B, T] by the critic's mix
-	(raw units: scale), legal-and-allowed [B, T], MOVE's entries' scores [B, E] (their own, without the type's) or None,
-	MOVE's legal entries [B, E] or None). The policy's forward runs once; the tap gives the scorer its state."""
+	(raw units: scale), legal-and-allowed [B, T], {type: (its entries' own scores [B, E] (without the type's), its legal
+	entries [B, E], the policy's output key)} for MOVE and ARMY when allowed). The policy's forward runs once; the tap gives
+	the scorer its state and the ARMY inputs."""
 	from .model import dense
 	from .model_v2 import real_only
 
@@ -608,76 +709,86 @@ def served_parts(policy, scorer, tap, x, scale, allowed):
 	types = Scorer.build(scorer.types(glob).reshape(b, T, OUTPUTS))
 	type_score = (types * mixw.unsqueeze(1)).sum(-1)  # [B, T]
 	legal = torch.isfinite(out["type_logp"]) & allowed.unsqueeze(0)
-	entry_score, entry_legal = None, None
+	tables = {}
 	mv_t = int(c.ActionType.MOVE)
 	if known.n > 0 and bool(allowed[mv_t]):
 		mv = scorer.move(state.move_pairs)
 		if scorer.fore is not None and hasattr(state, "fore_move"):
 			mv = mv + scorer.fore(state.fore_move)
 		entries = Scorer.build(dense(real_only(mv, known), known.windows, known.n, b).reshape(b, -1, OUTPUTS))
-		entry_score = (entries * mixw.unsqueeze(1)).sum(-1)  # [B, E]
-		entry_legal = torch.isfinite(out["move_logp"].reshape(b, -1))
-	return out, type_score, legal, entry_score, entry_legal
+		tables[mv_t] = ((entries * mixw.unsqueeze(1)).sum(-1), torch.isfinite(out["move_logp"].reshape(b, -1)), "move_logp")
+	keys = {int(c.ActionType.ARMY): "army_logp", int(c.ActionType.BUILD): "build_logp", int(c.ActionType.RECRUIT): "recruit_logp", int(c.ActionType.HIRE): "hire_logp"}
+	for t, raw in scorer.entries(getattr(tap, "entry", None)).items():
+		key = keys[t]
+		if bool(allowed[t]) and key in out and raw.shape[1] == out[key].reshape(b, -1).shape[1]:
+			tables[t] = ((Scorer.build(raw) * mixw.unsqueeze(1)).sum(-1), torch.isfinite(out[key].reshape(b, -1)), key)
+	return out, type_score, legal, tables
 
 
-def sampled_logits(out, type_score, legal, entry_score, entry_legal, gain):
+def sampled_logits(out, type_score, legal, tables, gain):
 	"""(phase 2.1's restart 2, e5 for the user 2026-11-22 21:06) the served tables from the scorer's scores. gain 0: the
-	argmax (one-hot at the top legal allowed option, MOVE's best entry; a row with none allowed the policy's as it is).
-	gain g > 0: a sampled policy, each table the policy's prior plus g x the scorer's mix score centred under that prior
-	(types: an allowed legal type its score less the prior-weighted mean over the allowed legal ones, a legal type the
-	scorer does not score 0; MOVE's entries the same within MOVE, MOVE's type score the new entries' expected score), every
-	legal option finite: the client samples it. Returns (type_logp, move_logp or None) in the policy's shapes."""
-	mv_t = int(c.ActionType.MOVE)
+	argmax (one-hot at the top legal allowed option; within a scored table its best entry, ties broken by the policy's
+	prior; a row with none allowed the policy's as it is). gain g > 0: a sampled policy, each table the policy's prior plus
+	g x the scorer's mix score centred under that prior (types: an allowed legal type its score less the prior-weighted
+	mean over the allowed legal ones, a legal type the scorer does not score 0; a scored table's entries the same within it,
+	its type's score the new entries' expected score), every legal option finite: the client samples it. Returns (type_logp,
+	{output key: its new table}) in the policy's shapes."""
 	prior_t = out["type_logp"]
 	b = prior_t.shape[0]
 	neg = lambda t: torch.full_like(t, float("-inf"))  # noqa: E731
-	move_logp = None
+	new_tables = {}
 	if gain <= 0:
 		cand = torch.where(legal, type_score, neg(type_score))
-		best_entry = None
-		if entry_score is not None:
-			es = torch.where(entry_legal, type_score[:, mv_t : mv_t + 1] + entry_score, neg(entry_score))
-			best_val, best_entry = es.max(dim=1)
-			cand[:, mv_t] = torch.where(legal[:, mv_t], best_val, neg(best_val))
+		best = {}
+		for t, (es, el, key) in tables.items():
+			table = out[key].reshape(b, -1)
+			tie = torch.where(el, table, torch.zeros_like(table)) * TIE_BREAK
+			v = torch.where(el, type_score[:, t : t + 1] + es + tie, neg(es))
+			best_val, best_entry = v.max(dim=1)
+			cand[:, t] = torch.where(legal[:, t], best_val, neg(best_val))
+			best[t] = best_entry
 		top_val, top = cand.max(dim=1)
 		chosen = torch.isfinite(top_val)
 		onehot = neg(prior_t).scatter(1, top.unsqueeze(1), 0.0)
 		type_logp = torch.where(chosen.unsqueeze(1), onehot, prior_t)
-		if best_entry is not None:
-			table = out["move_logp"].reshape(b, -1)
-			mv_hot = neg(table).scatter(1, best_entry.unsqueeze(1), 0.0)
-			use = (chosen & (top == mv_t)).unsqueeze(1)
-			move_logp = torch.where(use, mv_hot, table).reshape(out["move_logp"].shape)
-		return type_logp, move_logp
+		for t, (es, el, key) in tables.items():
+			table = out[key].reshape(b, -1)
+			hot = neg(table).scatter(1, best[t].unsqueeze(1), 0.0)
+			use = chosen & (top == t)
+			if t != int(c.ActionType.MOVE):  # (a table the scorer cannot yet tell apart, its entries' scores all equal: the policy's own, as before its heads)
+				spread = torch.where(el, es, neg(es)).amax(1) - torch.where(el, es, torch.full_like(es, float("inf"))).amin(1)
+				use = use & (spread > 1e-12)
+			new_tables[key] = torch.where(use.unsqueeze(1), hot, table).reshape(out[key].shape)
+		return type_logp, new_tables
 	score = type_score.clone()
-	if entry_score is not None:  # (MOVE's entries first: their new distribution, then MOVE's type score its expectation)
-		table = out["move_logp"].reshape(b, -1)
-		p_e = torch.softmax(torch.where(entry_legal, table, neg(table)), dim=1).nan_to_num(0.0)
-		es = torch.where(entry_legal, entry_score, torch.zeros_like(entry_score))
-		centred_e = es - (p_e * es).sum(1, keepdim=True)
-		new_e = torch.where(entry_legal, table + gain * centred_e, neg(table))
-		move_logp = torch.log_softmax(new_e, dim=1).reshape(out["move_logp"].shape)
+	for t, (es, el, key) in tables.items():  # (a table's entries first: their new distribution, then its type's score their expectation)
+		table = out[key].reshape(b, -1)
+		p_e = torch.softmax(torch.where(el, table, neg(table)), dim=1).nan_to_num(0.0)
+		e0 = torch.where(el, es, torch.zeros_like(es))
+		centred_e = e0 - (p_e * e0).sum(1, keepdim=True)
+		new_e = torch.where(el, table + gain * centred_e, neg(table))
+		new_tables[key] = torch.log_softmax(new_e, dim=1).reshape(out[key].shape)
 		q_e = torch.softmax(new_e, dim=1).nan_to_num(0.0)
-		score[:, mv_t] = type_score[:, mv_t] + (q_e * es).sum(1)
+		score[:, t] = type_score[:, t] + (q_e * e0).sum(1)
 	finite = torch.isfinite(prior_t)
 	p_t = torch.softmax(prior_t, dim=1).nan_to_num(0.0) * legal
 	s_t = torch.where(legal, score, torch.zeros_like(score))
 	mean = (p_t * s_t).sum(1, keepdim=True) / p_t.sum(1, keepdim=True).clamp(min=1e-12)
 	centred = torch.where(legal, s_t - mean, torch.zeros_like(s_t))
 	type_logp = torch.where(finite, torch.log_softmax(torch.where(finite, prior_t + gain * centred, neg(prior_t)), dim=1), prior_t)
-	return type_logp, move_logp
+	return type_logp, new_tables
 
 
-def served_entropy(out, type_score, legal, entry_score, entry_legal, gain):
-	"""[B] the served policy's entropy at gain: the type's, plus MOVE's share times its entries' (the other tables are the
-	policy's own at every gain)."""
-	type_logp, move_logp = sampled_logits(out, type_score, legal, entry_score, entry_legal, gain)
+def served_entropy(out, type_score, legal, tables, gain):
+	"""[B] the served policy's entropy at gain: the type's, plus each scored table's type share times its entries' (the
+	other tables are the policy's own at every gain)."""
+	type_logp, new_tables = sampled_logits(out, type_score, legal, tables, gain)
 	p = torch.exp(type_logp).nan_to_num(0.0)
-	h = -(p * torch.where(torch.isfinite(type_logp), type_logp, torch.zeros_like(type_logp))).sum(1)
-	if move_logp is not None:
-		lm = move_logp.reshape(move_logp.shape[0], -1)
-		pm = torch.exp(lm).nan_to_num(0.0)
-		h = h + p[:, int(c.ActionType.MOVE)] * -(pm * torch.where(torch.isfinite(lm), lm, torch.zeros_like(lm))).sum(1)
+	ent = lambda lp: -(torch.exp(lp).nan_to_num(0.0) * torch.where(torch.isfinite(lp), lp, torch.zeros_like(lp))).sum(1)  # noqa: E731
+	h = ent(type_logp)
+	for t, (_, _, key) in tables.items():
+		lm = new_tables[key].reshape(new_tables[key].shape[0], -1)
+		h = h + p[:, t] * ent(lm)
 	return h
 
 
@@ -717,11 +828,10 @@ class ScorerServed(nn.Module):
 		self._tap = StateTap(policy)
 
 	def forward(self, x):
-		out, type_score, legal, entry_score, entry_legal = served_parts(self.policy, self.scorer, self._tap, x, self.scale, self.allowed)
-		type_logp, move_logp = sampled_logits(out, type_score, legal, entry_score, entry_legal, float(self.gain))
+		out, type_score, legal, tables = served_parts(self.policy, self.scorer, self._tap, x, self.scale, self.allowed)
+		type_logp, new_tables = sampled_logits(out, type_score, legal, tables, float(self.gain))
 		out["type_logp"] = type_logp
-		if move_logp is not None:
-			out["move_logp"] = move_logp
+		out.update(new_tables)
 		return out
 
 

@@ -2139,11 +2139,18 @@ class CampaignLearner:
 		self.scorer_frozen_names = heads_only.frozen_names(self.model)
 		self.scorer = scorer_for(self.model).to(self.device)
 		if "scorer" in saved:
-			self.scorer.load_state_dict(saved["scorer"])
-		params = list(self.scorer.parameters()) + [p_ for _, p_ in self.model.named_parameters() if p_.requires_grad]
-		self.scorer_optimizer = torch.optim.Adam(params, lr=float(getattr(config, "scorer_lr", 1e-3)))
+			missing, unexpected = self.scorer.load_state_dict(saved["scorer"], strict=False)  # (restart 2 (b): the entry heads new, 0 to start)
+			if missing or unexpected:
+				print(f"campaign: stage scorer: the scorer's checkpoint without {sorted(missing)} (new heads, 0 to start), with {sorted(unexpected)} unused", flush=True)
+		entry_names = {n for n, _ in self.scorer.named_parameters() if n.startswith(("army_", "build_entry", "recruit_", "hire_entry"))}
+		params = [p_ for n, p_ in self.scorer.named_parameters() if n not in entry_names] + [p_ for _, p_ in self.model.named_parameters() if p_.requires_grad]
+		self.scorer_optimizer = torch.optim.Adam(params, lr=float(getattr(config, "scorer_lr", 1e-3)))  # (its parameters as before: a saved state loads as it is)
 		if saved.get("scorer_optimizer"):
 			self.scorer_optimizer.load_state_dict(saved["scorer_optimizer"])
+		entry_params = [p_ for n, p_ in self.scorer.named_parameters() if n in entry_names]
+		self.scorer_entry_optimizer = torch.optim.Adam(entry_params, lr=float(getattr(config, "scorer_lr", 1e-3))) if entry_params else None  # (the entry heads' own: restart 2 (b))
+		if self.scorer_entry_optimizer is not None and saved.get("scorer_entry_optimizer"):
+			self.scorer_entry_optimizer.load_state_dict(saved["scorer_entry_optimizer"])
 		from .scorer import TARGETS_VERSION
 
 		same_targets = int(saved.get("scorer_targets_version", 0) or 0) == TARGETS_VERSION if "scorer" in saved else True
@@ -2254,7 +2261,9 @@ class CampaignLearner:
 		self.model.train(False)
 		from .scorer import read_heldout
 
-		metrics = train_scorer(self.model, self.scorer, self.scorer_tap, self.scorer_optimizer, pool, self.scorer_heldout, self.scorer_scales, self.critic, self.config, self.device, ema=self.scorer_ema)
+		from .scorer import Optimizers
+
+		metrics = train_scorer(self.model, self.scorer, self.scorer_tap, Optimizers(self.scorer_optimizer, getattr(self, "scorer_entry_optimizer", None)), pool, self.scorer_heldout, self.scorer_scales, self.critic, self.config, self.device, ema=self.scorer_ema)
 		with self.scorer_ema.applied():  # (the averaged weights' readings: the held-out and the old ruler; e5 for the user, 2026-11-22 15:53)
 			avg = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout, self.scorer_scales, self.device, self.config, boot=int(getattr(self.config, "scorer_boot", 100) or 0))
 			avg_old = read_heldout(self.model, self.scorer, self.scorer_tap, self.scorer_heldout2, self.scorer_scales, self.device, self.config) if getattr(self, "scorer_heldout2", None) else {}
@@ -3190,7 +3199,7 @@ class CampaignLearner:
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
 		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "policy_updates": int(getattr(self, "policy_updates", 0)), "optimizers_reset": str(getattr(self, "optimizers_reset", "")), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "belly_pool": getattr(self, "belly_pool", None), "belly_ev": getattr(self, "belly_ev", None), "belly_trust_ema": getattr(self, "belly_trust_ema", None), "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {})),
 			"belly_rule": self.belly_rule.state() if getattr(self, "belly_rule", None) is not None else None} if getattr(self, "critic", None) is not None else {}),
-			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates), "scorer_type_counts": dict(getattr(self, "scorer_type_counts", {})), "scorer_ema": self.scorer_ema.state() if getattr(self, "scorer_ema", None) is not None else getattr(self, "scorer_ema_state", None), "scorer_arm": getattr(self, "scorer_arm", None), "scorer_arm_games_seen": getattr(self, "scorer_arm_games_seen", None), "scorer_arm_fallback": getattr(self, "scorer_arm_fallback", 0), "scorer_eval_state": getattr(self, "scorer_eval_state", None), "scorer_phase": getattr(self, "scorer_phase", None), "scorer_arm_regime": str(getattr(self.config, "scorer_arm_regime", "") or ""), "scorer_targets_version": __import__("campaign_model.scorer", fromlist=["TARGETS_VERSION"]).TARGETS_VERSION} if getattr(self, "scorer", None) is not None else {})}, path)
+			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_entry_optimizer": self.scorer_entry_optimizer.state_dict() if getattr(self, "scorer_entry_optimizer", None) is not None else None, "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates), "scorer_type_counts": dict(getattr(self, "scorer_type_counts", {})), "scorer_ema": self.scorer_ema.state() if getattr(self, "scorer_ema", None) is not None else getattr(self, "scorer_ema_state", None), "scorer_arm": getattr(self, "scorer_arm", None), "scorer_arm_games_seen": getattr(self, "scorer_arm_games_seen", None), "scorer_arm_fallback": getattr(self, "scorer_arm_fallback", 0), "scorer_eval_state": getattr(self, "scorer_eval_state", None), "scorer_phase": getattr(self, "scorer_phase", None), "scorer_arm_regime": str(getattr(self.config, "scorer_arm_regime", "") or ""), "scorer_targets_version": __import__("campaign_model.scorer", fromlist=["TARGETS_VERSION"]).TARGETS_VERSION} if getattr(self, "scorer", None) is not None else {})}, path)
 
 	# ---- the loss shares (config.loss_shares) ----
 

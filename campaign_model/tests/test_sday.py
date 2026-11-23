@@ -116,3 +116,36 @@ def test_sampled_gain_set_on_own_rows(monkeypatch):
 	me.config.scorer_entropy = 0.0
 	CampaignLearner._set_gain(me, own, pool)
 	assert me.scorer_gain == 0.0
+
+
+def test_entry_tables_argmax_and_ties():
+	"""(restart 2 (b)) at gain 0 a scored table whose entries all tie keeps the policy's own table (its heads still 0: as
+	before them); one whose entries differ goes one-hot at the best; MOVE one-hot as before."""
+	import torch
+
+	T = len(c.ActionType)
+	b = 2
+	type_logp = torch.full((b, T), float("-inf"))
+	type_logp[:, [0, ARMY]] = torch.log(torch.tensor([0.5, 0.5]))
+	army_logp = torch.log(torch.tensor([[0.2, 0.3, 0.5], [0.2, 0.3, 0.5]]))
+	out = {"type_logp": type_logp, "army_logp": army_logp}
+	type_score = torch.zeros(b, T)
+	type_score[:, ARMY] = 1.0
+	legal = torch.isfinite(type_logp)
+	es = torch.tensor([[0.0, 0.0, 0.0], [0.0, 2.0, 0.0]])  # (row 0: a tie; row 1: entry 1 best)
+	tlp, tables = S.sampled_logits(out, type_score, legal, {ARMY: (es, torch.ones(b, 3, dtype=torch.bool), "army_logp")}, 0.0)
+	assert int(tlp[0].argmax()) == ARMY and int(tlp[1].argmax()) == ARMY
+	assert torch.equal(tables["army_logp"][0], army_logp[0])  # (a tie: the policy's own)
+	assert torch.isfinite(tables["army_logp"][1]).sum() == 1 and int(tables["army_logp"][1].argmax()) == 1
+
+
+def test_optimizers_step_both():
+	import torch
+
+	a, b2 = torch.nn.Parameter(torch.ones(1)), torch.nn.Parameter(torch.ones(1))
+	opt = S.Optimizers(torch.optim.SGD([a], lr=1.0), torch.optim.SGD([b2], lr=1.0), None)
+	(a + b2).sum().backward()
+	opt.step()
+	assert float(a) == 0.0 and float(b2) == 0.0
+	opt.zero_grad()
+	assert a.grad is None and b2.grad is None
