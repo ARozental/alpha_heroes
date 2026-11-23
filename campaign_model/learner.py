@@ -2181,7 +2181,7 @@ class CampaignLearner:
 		regime = str(getattr(config, "scorer_arm_regime", "") or "")
 		if regime != str(saved.get("scorer_arm_regime", "") or ""):  # (another input regime: the window's rows never pooled with this one's)
 			print(f"campaign: stage scorer: the arm window's regime {saved.get('scorer_arm_regime', '') or 'none'} -> {regime or 'none'}: the window emptied ({sum(len(v) for v in self.scorer_arm.values())} rows of the old regime set aside; arm_pairs/ kept)", flush=True)
-			self.scorer_arm = {a: [] for a in "SRNDM"}
+			self.scorer_arm = {a: [] for a in "SRNDME"}
 			self.scorer_arm_seen = None
 		self.scorer_eval_state = dict(saved.get("scorer_eval_state") or {"prior_ok": False, "last": None})  # (prior_done, before 2026-11-22 18:3x, marked a failed baseline done: prior_ok is set only by one that ran)  # (config.scorer_eval_every: the evals' schedule, kept over restarts)
 		self.scorer_critic_hash = critic_hash(self.critic)
@@ -2797,7 +2797,7 @@ class CampaignLearner:
 		from .scorer import arm_values
 
 		self.scorer_arm_recompute = False
-		self.scorer_arm = {"S": [], "R": [], "N": [], "D": [], "M": []}
+		self.scorer_arm = {a: [] for a in "SRNDME"}
 		self.scorer_arm_seen = None
 		self.scorer_arm_duplicates = self.scorer_arm_fallback = 0
 		queue = []
@@ -2808,7 +2808,7 @@ class CampaignLearner:
 				queue.append((d["groups"], d["arms"], path.stem))
 			except Exception as error:  # noqa: BLE001
 				print(f"campaign: FAILURE: the arm pairs {path.name} not read ({type(error).__name__}: {str(error)[:120]})", flush=True)
-		old, new = {a: [] for a in "SRNDM"}, {a: [] for a in "SRNDM"}
+		old, new = {a: [] for a in "SRNDME"}, {a: [] for a in "SRNDME"}  # (E too: KeyError 'E' at restart 4's start, 2026-11-22 23:2x, the reading lost)
 		try:
 			for groups, arms, _ in queue:
 				for rule, into in (("neutral", old), (None, new)):
