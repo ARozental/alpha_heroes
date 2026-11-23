@@ -457,6 +457,20 @@ def host_available_gb():
 	return float("nan")
 
 
+def adam_fingerprint(state):
+	"""(e5 2026-11-23: Adam's state through a restart) an optimizer state_dict's step counts and its first state's exp_avg
+	md5 (by the lowest parameter index): "step <min>-<max>, <n> states, exp_avg[<i>] <md5 12>"."""
+	import hashlib
+
+	st = state.get("state", {})
+	if not st:
+		return "no state"
+	steps = [float(v["step"]) for v in st.values() if "step" in v]
+	k = min(st)
+	digest = hashlib.md5(st[k]["exp_avg"].detach().cpu().contiguous().numpy().tobytes()).hexdigest()[:12] if "exp_avg" in st[k] else "none"
+	return f"step {min(steps):.0f}-{max(steps):.0f}, {len(st)} states, exp_avg[{k}] {digest}"
+
+
 def mirror_empire(critic_body, model):
 	"""The separate critic's Φ as the policy's (the audit of 2026-11-18: set_advice_prior refilled the critic's from
 	EmpireConfig() every update while the run's ramps, _ramp_no_town / _ramp_phi / _unit_rule, set the policy's alone:
@@ -920,6 +934,7 @@ class CampaignLearner:
 				self.lr_scale, self.grad_clips, self.clip_samples = 1.0, None, []
 			f, fp, t, tp = self.heads_only
 			names = heads_only.frozen_names(self.model)
+			print(f"campaign: heads only: Adam {adam_fingerprint(self.optimizer.state_dict())} (policy updates {self.policy_updates})", flush=True)  # (the restart's gate: the checkpoint's own, read before the stop)
 			print(f"campaign: heads only: frozen {f} tensors ({fp} parameters), hash {heads_only.tensors_hash(self.model.state_dict(), names)}; trained {t} tensors ({tp} parameters); the optimizer's groups: " + ", ".join(f"{g.get('name')} {sum(p.numel() for p in g['params'])}" for g in self.optimizer.param_groups), flush=True)
 		if getattr(config, "stage", "joint") == "scorer":  # (the move scorer, step 1.2: scorer.py)
 			CampaignLearner._scorer_setup(self, config, resume)
@@ -1485,6 +1500,7 @@ class CampaignLearner:
 				self.version += 1
 				self.policy_updates = getattr(self, "policy_updates", 0) + 1
 				self.server.set_model("current", self.version, self.model)
+				CampaignLearner._save_term_grads(self, metrics.pop("term_grads", None))
 				self.games_used += len(games)
 				self._refresh_features()
 				CampaignLearner._policy_probe(self)
@@ -1512,6 +1528,7 @@ class CampaignLearner:
 				self.version += 1
 				self.policy_updates = getattr(self, "policy_updates", 0) + 1
 				self.server.set_model("current", self.version, self.model)
+				CampaignLearner._save_term_grads(self, metrics.pop("term_grads", None))
 				self.games_used += len(games)
 				self._refresh_features()
 				CampaignLearner._policy_probe(self)
@@ -3660,6 +3677,23 @@ class CampaignLearner:
 
 	# ---- the loss shares (config.loss_shares) ----
 
+	def _save_term_grads(self, grads):
+		"""(config.term_grads_every, e5 for the user 2026-11-23) this update's per-term gradient sums on the trained set to
+		run/campaign/term_grads/v<version>.pt ({"names", "sums": {term: [tensors]}, "micro_batches", "seconds",
+		"update_seconds"}) and one line: the instrument's cost against the update's time. A reading: never the update's end."""
+		if not grads:
+			return
+		try:
+			folder = self.out / "term_grads"
+			folder.mkdir(parents=True, exist_ok=True)
+			grads = {**grads, "sums": {k: v for k, v in grads["sums"].items() if any(bool(t.any()) for t in v)}}  # (terms with no gradient on the trained set left out: ~1/3 of the file)
+			torch.save({**grads, "version": self.version}, folder / f"v{self.version:05d}.pt")
+			share = grads["seconds"] / max(grads["update_seconds"], 1e-9)
+			self.writer.add_scalar("progress/term_grads_time_share", share, self.version)
+			print(f"campaign term gradients (version {self.version}): {grads['micro_batches']} micro-batches, terms {', '.join(sorted(grads['sums']))}; {grads['seconds']:.1f} s of the update's {grads['update_seconds']:.1f} s ({100 * share:.1f}%)", flush=True)
+		except Exception as error:  # noqa: BLE001
+			print(f"campaign: FAILURE: the per-term gradients' file ({type(error).__name__}: {str(error)[:200]})", flush=True)
+
 	def _progress_tab(self, games):
 		"""(e5 for the user, 2026-11-23 13:0x: "what number should I look at in the TB that changes every step") the update's
 		finished games, every seat: progress/empire_day28 and empire_day14, the mean of Φ at that day (the run's Φ, its
@@ -3671,17 +3705,26 @@ class CampaignLearner:
 		try:
 			from .empire import STATUS_LOST, empire_value
 			from . import features as ft
+			from .labels import COLORS
 			from battle_model.layers import vocab_index
 			from .scorer import s_rows_inputs
 
 			phi = {14: [], 28: []}
 			short, halls, recruits, seats_n, force_n, lost = 0, [], 0, 0, 0, 0.0
 			chosen = []
-			for game, _ in games:
+			alive28, lived = set(), {}  # (the fixed window, e5 2026-11-23 15:28: seats alive at day 28, their days 1-28; and each seat's days lived)
+			w_force, w_lost, w_full, w_recruits, a_full = 0, 0.0, 0.0, 0, 0.0
+			for gi, (game, _) in enumerate(games):
 				led = getattr(game, "ledgers", None) or {}
 				first = led[min(led)] if led else {"players": []}
 				colors = [p["color"] for p in first.get("players", [])]
 				seats_n += len(colors)
+				for day in sorted(led):
+					for p in led[day].get("players", []):
+						if p.get("status") != STATUS_LOST:
+							lived[(gi, p["color"])] = max(lived.get((gi, p["color"]), 0), int(day))
+				if 28 in led:
+					alive28.update((gi, p["color"]) for p in led[28].get("players", []) if p.get("status") != STATUS_LOST)
 				for day in (14, 28):
 					snap = led.get(day)
 					if snap is None:
@@ -3701,11 +3744,14 @@ class CampaignLearner:
 				for d in game.decisions:
 					if d.kind == int(c.DecisionKind.TURN) and d.action_type in (int(c.ActionType.BUILD), int(c.ActionType.RECRUIT)):
 						recruits += d.action_type == int(c.ActionType.RECRUIT)
-						chosen.append(d)
+						in_window = (gi, COLORS.index(d.color) if isinstance(d.color, str) else d.color) in alive28 and int(d.day) <= 28  # (a record's color by name, the ledger's by index)
+						w_recruits += in_window and d.action_type == int(c.ActionType.RECRUIT)
+						chosen.append((d, in_window))
 			t = self.features_cpu
 			TO, NB, LV = c.OWN_TOWNS, c.N_BUILDINGS, c.N_LEVELS
 			for i in range(0, len(chosen), 64):
-				part = chosen[i : i + 64]
+				part = [d for d, _ in chosen[i : i + 64]]
+				window = [w for _, w in chosen[i : i + 64]]
 				x = s_rows_inputs(part, torch.device("cpu"))
 				with torch.no_grad():
 					faction = vocab_index(x["t_faction"][:, :TO], c.FACTION_VOCAB)
@@ -3713,27 +3759,39 @@ class CampaignLearner:
 					rcost = t.creature_resources[vocab_index(x["t_available_creature"][:, :TO], c.CREATURE_VOCAB)]
 					have = x["g_resources"].clamp(min=0).float()
 					cannot = ((rcost > 0) & (have[:, None, None, :] < rcost)).any(-1)
-					bl, rl = ft.trade_loss(x, t, bcost), ft.trade_loss(x, t, rcost)
+					(bl, bf, _), (rl, rf, _) = ft.trade_breakdown(x, t, bcost), ft.trade_breakdown(x, t, rcost)
 				for r, d in enumerate(part):
 					k = int(d.index)
+					one = None
 					if d.action_type == int(c.ActionType.BUILD):
 						tt, bb = k // NB, k % NB
 						if bool(x["build_short"][r, tt, bb]) and not ("build_save" in x and bool(x["build_save"][r, tt, bb])):
-							force_n += 1
-							lost += float(bl[r, tt, bb])
+							one = (float(bl[r, tt, bb]), float(bf[r, tt, bb]))
 					else:
 						rest = k // c.N_RECRUIT_TARGETS
 						lv, tt = (rest // c.N_RECRUIT_AMOUNTS) % LV, rest // (c.N_RECRUIT_AMOUNTS * LV)
 						if bool(cannot[r, tt, lv]):
-							force_n += 1
-							lost += float(rl[r, tt, lv])
+							one = (float(rl[r, tt, lv]), float(rf[r, tt, lv]))
+					if one is not None:
+						force_n += 1
+						lost += one[0]
+						a_full += one[1]
+						if window[r]:
+							w_force += 1
+							w_lost += one[0]
+							w_full += one[1]
 			seats = max(seats_n, 1)
 			values = {"empire_day28": float(np.mean(phi[28])) if phi[28] else float("nan"), "empire_day14": float(np.mean(phi[14])) if phi[14] else float("nan"),
 				"empire_day28_se": float(np.std(phi[28], ddof=1) / np.sqrt(len(phi[28]))) if len(phi[28]) > 1 else float("nan"), "games_short_day28": float(short),
 				"city_hall_by_day29": float(np.mean(halls)) if halls else float("nan"), "recruits_per_seat": recruits / seats, "force_buys_per_seat": force_n / seats, "worth_lost_in_trades": lost / seats}
+			n28, days = max(len(alive28), 1), max(sum(lived.values()), 1)
+			values.update({"force_buys_d28": w_force / n28, "worth_lost_d28": w_lost / n28, "worth_lost_full_d28": w_full / n28, "worth_lost_discounted_d28": (w_lost - w_full) / n28, "recruits_d28": w_recruits / n28,
+				"force_buys_per_seat_day": force_n / days, "worth_lost_per_seat_day": lost / days, "worth_lost_full_per_seat_day": a_full / days, "recruits_per_seat_day": recruits / days, "seats_alive_day28": float(len(alive28))})
 			for name, value in values.items():
 				if value == value:
 					self.writer.add_scalar(f"progress/{name}", value, self.version)
+			print(f"campaign progress, the fixed window (the {len(alive28)} seats alive at day 28, days 1-28; a seat's mean): force buys {values['force_buys_d28']:.2f}, Φ lost in their trades {values['worth_lost_d28']:.0f} (on full-value stock {values['worth_lost_full_d28']:.0f}, the rest {values['worth_lost_discounted_d28']:.0f}), recruits {values['recruits_d28']:.1f}; "
+				f"per seat-day over whole games ({days} seat-days): force buys {values['force_buys_per_seat_day']:.3f}, Φ lost {values['worth_lost_per_seat_day']:.0f} (full-value {values['worth_lost_full_per_seat_day']:.0f}), recruits {values['recruits_per_seat_day']:.2f}", flush=True)
 			print(f"campaign progress (the update's {len(games)} games, {seats_n} seats): empire at day 28 {values['empire_day28']:.0f} (se {values['empire_day28_se']:.0f}, {len(phi[28])} seats; {short} games short of day 28), at day 14 {values['empire_day14']:.0f}; "
 				f"City Hall by day 29 {values['city_hall_by_day29']:.3f}; recruits a seat {values['recruits_per_seat']:.1f}; force buys a seat {values['force_buys_per_seat']:.2f}, Φ lost in their trades a seat {values['worth_lost_in_trades']:.0f}", flush=True)
 		except Exception as error:  # noqa: BLE001 (a reading)

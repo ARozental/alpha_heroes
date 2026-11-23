@@ -294,6 +294,7 @@ class CampaignConfig:
 	# share of micro-batches that held one of their labels to keep the weight they trained at (the battle outcome 0.526,
 	# the answers 0.735, the answer's score 0.058; their designed weight, 1, is the user's call)
 	foresight_minibatch_counts: bool = False
+	term_grads_every: int = 0  # (heads-only: each loss term's gradient on the trained set on a step's first micro-batch every this many steps, summed over the update, saved to run/campaign/term_grads/v<version>.pt; 0 off)
 	foresight_outcome_factor: float = 1.0
 	foresight_answer_factor: float = 1.0
 	foresight_answer_score_factor: float = 1.0

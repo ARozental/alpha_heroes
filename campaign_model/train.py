@@ -2698,6 +2698,10 @@ def ppo_update(
 		model.nkp_outputs = False
 	foresight_config = ForesightConfig(weight=getattr(config, "foresight_weight", ForesightConfig.weight), outcome_factor=getattr(config, "foresight_outcome_factor", 1.0), answer_factor=getattr(config, "foresight_answer_factor", 1.0), answer_score_factor=getattr(config, "foresight_answer_score_factor", 1.0))
 	foresight_sums, foresight_sum, checked = Counter(), None, {}  # (foresight_sum: its parts, PART_NAMES' order, on the device)
+	term_every = int(getattr(config, "term_grads_every", 0) or 0) if getattr(model, "heads_only_frozen", None) else 0  # (e5 for the user, 2026-11-23: which loss term the policy's drift follows; heads-only: the trained set alone, ~1M numbers)
+	term_names = [name for name, p in model.named_parameters() if p.requires_grad] if term_every else []
+	term_params = [p for _, p in model.named_parameters() if p.requires_grad] if term_every else []
+	term_sums, term_n, term_seconds = {}, 0, 0.0
 	# On CUDA the bytes as sent go to the device and are cut and converted there (half the copy, none of the CPU's dtype copies)
 	convert = inputs_on_device if decode is None and converts_on_device(device) else None
 	decode = decode or ((lambda rows: wire_for([decisions[r] for r in rows], device)) if convert else (lambda rows: decode_inputs([decisions[r] for r in rows])))
@@ -3404,6 +3408,28 @@ def ppo_update(
 						checked = gradient_check(model, check[0] - check[3], check[3], check[4], prefix="grad_raw_", watch=WATCHED)
 					del check
 					gc.collect()
+				if term_every and steps % term_every == 0 and part is parts_of_rows[0]:
+					# (each loss term's gradient on the trained set, on a step's first micro-batch every term_every steps, after its own
+					# step's work as the gradient check above; summed over the update, the learner saves them: learner._save_term_grads)
+					mark = time.perf_counter()
+					try:
+						check = micro_loss(forward(model_inputs(raw)), batch, config, foresight_config, split=True, privileged=privileged_module)
+						named = {"total": check[0], **check[4]}
+						for name, term in named.items():
+							if not term.requires_grad:
+								continue
+							grads = torch.autograd.grad(term, term_params, retain_graph=True, allow_unused=True)
+							acc = term_sums.setdefault(name, [torch.zeros_like(p, dtype=torch.float32) for p in term_params])
+							for a_, g_ in zip(acc, grads):
+								if g_ is not None:
+									a_.add_(g_.detach().float())
+						term_n += 1
+						del check, named
+					except Exception as error:  # noqa: BLE001 (a reading: never the update's end)
+						print(f"campaign: the per-term gradients failed ({type(error).__name__}: {str(error)[:160]})", flush=True)
+						term_every = 0
+					gc.collect()
+					term_seconds += time.perf_counter() - mark
 				if horizon_final is not None and "credit_grad_share_2" not in horizon_stats:
 					try:  # (a reading on the check micro-batch, never the step's path: each point's share of the policy term's gradient)
 						horizon_stats.update(horizon_gradient_shares(model, forward(model_inputs(raw)), batch, horizon_final[sub], config.clip))
@@ -3580,6 +3606,8 @@ def ppo_update(
 			metrics[name] = float(np.mean(values)) if values else float("nan")
 	if hasattr(model, "nkp_outputs"):
 		model.nkp_outputs = False  # (the learner's other forwards: no blind pass)
+	if term_sums:  # (on the CPU: the learner saves them, never in the metrics' readings)
+		metrics["term_grads"] = {"names": term_names, "sums": {k: [t.cpu() for t in v] for k, v in term_sums.items()}, "micro_batches": term_n, "seconds": term_seconds, "update_seconds": time.time() - started}
 	return metrics, lr_scale
 
 
