@@ -2379,6 +2379,9 @@ class CampaignLearner:
 			self.server.set_model("scorer", self.version, state)
 			if float(getattr(self.config, "scorer_entropy", 0.0) or 0.0) > 0:  # (restart 2: the argmax "scorer" for the S arm and D days, the sampled policy "scorer_sampled" for E days; served from the start, a vanishing gain (the prior) until the first bisection: an E day asking an unserved name aborted, 9 games at 22:01, 2026-11-22)
 				state["gain"] = torch.as_tensor(float(gain) if gain > 0 else 1e-6, dtype=torch.float32)
+				switches = {s_.strip() for s_ in str(getattr(self.config, "scorer_e_switches", "") or "").split(",") if s_.strip()}
+				for name in ("recruit_offer", "move_plain_group", "travel_other_group"):  # (the E days' player with the start-policy fixes the evals proved: config.scorer_e_switches)
+					state[name] = torch.as_tensor(name in switches, dtype=torch.bool)
 				if (str(getattr(self.config, "scorer_tilt", "types") or "types") == "move_entries"):  # (restart 6: the prior's type, MOVE's entries at the fixed entry gain)
 					state["gain"] = torch.as_tensor(float(getattr(self.config, "scorer_entry_gain", 500.0)), dtype=torch.float32)
 					state["tilt"] = torch.as_tensor(1, dtype=torch.long)

@@ -379,3 +379,18 @@ def test_x2_order_skips_played(monkeypatch, tmp_path):
 		CampaignLearner._maybe_scorer_eval(me)
 		me.evaluation.join(5)
 	assert ran == [("X2", 0), ("X2", 1), ("P", 2), ("X", 2), ("X2", 2)], ran
+
+
+def test_e_switches_only_on_the_sampled_state(monkeypatch):
+	"""(e5 2026-11-23 06:2x) scorer_e_switches: the served "scorer_sampled" carries the named switches, "scorer" (D days,
+	the S arm) none."""
+	served = {}
+	monkeypatch.setattr(S, "allowed_types", lambda counts: np.ones(14, bool))
+	monkeypatch.setattr(S, "served_state", lambda model, scorer, scales, allowed, gain=0.0, end_zero=False, **k: {"gain": torch.as_tensor(float(gain)), "recruit_offer": torch.as_tensor(False), "move_plain_group": torch.as_tensor(False), "travel_other_group": torch.as_tensor(False)})
+	cfg = SimpleNamespace(scorer_entropy=0.5, scorer_tilt="move_entries", scorer_entry_gain=500.0, scorer_target_rule="merit", scorer_e_switches="recruit_offer, move_plain_group")
+	me = SimpleNamespace(config=cfg, scorer_type_counts={}, scorer_gain=500.0, scorer_ema=None, model=None, scorer=None, scorer_scales=None, version=7,
+		server=SimpleNamespace(set_model=lambda name, v, state: served.__setitem__(name, {k: bool(t) for k, t in state.items() if k != "gain"})))
+	CampaignLearner._serve_scorer(me)
+	pick = lambda d: {k: d[k] for k in ("recruit_offer", "move_plain_group", "travel_other_group")}  # noqa: E731
+	assert pick(served["scorer_sampled"]) == {"recruit_offer": True, "move_plain_group": True, "travel_other_group": False}
+	assert pick(served["scorer"]) == {"recruit_offer": False, "move_plain_group": False, "travel_other_group": False}
