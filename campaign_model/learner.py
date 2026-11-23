@@ -2349,7 +2349,9 @@ class CampaignLearner:
 		if every <= 0 or self.evaluating():
 			return
 		st = self.scorer_eval_state = getattr(self, "scorer_eval_state", None) or {"prior_ok": False, "last": None}
-		if not st.get("prior_ok") and int(st.get("prior_tries", 0) or 0) < 2:  # (the baseline until it has run, two tries at most)
+		if not st.get("scorer_ok"):  # (e5 2026-11-22 19:3x: the served scorer's eval FIRST, the user waits for it; the baseline frames it after)
+			which = "scorer"
+		elif not st.get("prior_ok") and int(st.get("prior_tries", 0) or 0) < 2:  # (the baseline until it has run, two tries at most)
 			which = "prior"
 		elif st.get("last") is None or self.scorer_updates - int(st["last"]) >= every:
 			which = "scorer"
@@ -2375,6 +2377,7 @@ class CampaignLearner:
 					st["prior_tries"] = int(st.get("prior_tries", 0) or 0) + int(failed)  # (two failures at most; a stop's cut costs none)
 					st["prior_ok"] = st.get("prior_ok") or ok
 				else:
+					st["scorer_ok"] = st.get("scorer_ok") or ok or failed  # (a failed one is not retried at once: the schedule's next)
 					st["last"] = int(self.scorer_updates)
 
 		print(f"campaign scorer eval: starting the {'prior-only start policy (the path baseline)' if which == 'prior' else 'served scorer'} at scorer update {self.scorer_updates}", flush=True)

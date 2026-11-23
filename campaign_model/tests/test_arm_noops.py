@@ -72,7 +72,7 @@ def test_scorer_eval_schedule(monkeypatch):
 		me.scorer_updates = u
 		CampaignLearner._maybe_scorer_eval(me)
 		me.evaluation.join() if me.evaluation is not None else None
-	assert calls == ["prior", "scorer", "scorer", "scorer"], calls  # (70 prior, 70 scorer (at once), 90, 110)
+	assert calls == ["scorer", "prior", "scorer", "scorer"], calls  # (70 the scorer first, 70 the baseline, 90, 110)
 
 
 def test_failed_baseline_tried_again(monkeypatch):
@@ -92,7 +92,7 @@ def test_failed_baseline_tried_again(monkeypatch):
 		me.scorer_updates = u
 		CampaignLearner._maybe_scorer_eval(me)
 		me.evaluation.join() if me.evaluation is not None else None
-	assert calls == ["prior", "prior", "scorer", "scorer"], calls
+	assert calls == ["scorer", "prior", "prior", "scorer"], calls  # (the scorer first; the baseline's two failing tries; 23 >= 1 + 20)
 
 
 def test_arms_recomputed_after_a_targets_change(tmp_path, monkeypatch, capsys):
