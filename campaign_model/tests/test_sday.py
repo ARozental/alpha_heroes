@@ -56,3 +56,32 @@ def test_day_kinds_line(monkeypatch):
 	day = next(x for x in line.split("\n") if "day kinds" in x)
 	assert "D: 1 days, TURN steps a day 3.0, the day's total +0.0200" in day and "M: 1 days, TURN steps a day 1.0, the day's total +0.0050" in day
 	assert "D's step mean by type ARMY +0.0000 (2) MOVE +0.0200 (1)" in day
+
+
+def test_phase21_ramp_and_guard(monkeypatch):
+	"""The play share: +0.01 an update to 0.25 whatever the loop; past it only while the S-days' steps a day (5-update mean)
+	are under 64; the guard (the never-seen held-out's same-day fit 5-update mean > its first-five level + 0.05) halves the
+	own share once and holds the ramp; the share handed to the supply's shared value."""
+	from battle_model import supply as supply_module
+
+	import campaign_model.heads_only as H
+
+	shared = SimpleNamespace(sday_share=SimpleNamespace(value=-1.0))
+	monkeypatch.setattr(supply_module, "SHARED", shared)
+	monkeypatch.setattr(S, "critic_hash", lambda critic: "h")
+	monkeypatch.setattr(H, "tensors_hash", lambda state, names: "f")
+	cfg = SimpleNamespace(scorer_sday_share=0.10, scorer_sday_step=0.01, scorer_sday_free=0.25, scorer_sday_loop=64.0, scorer_guard_rise=0.05)
+	day_rows = lambda steps: [(0.0, ARMY, False, ("m", "RED", day, i), False, i, 1) for day in range(3) for i in range(steps)]  # noqa: E731
+	me = SimpleNamespace(config=cfg, scorer_arm={"D": day_rows(256), "M": []}, writer=W(), version=1, critic=None, scorer_critic_hash="h", model=SimpleNamespace(state_dict=lambda: {}), scorer_frozen_names=[], scorer_frozen_hash="f")
+	for _ in range(20):
+		CampaignLearner._phase21(me, {"sameday_unexplained": 0.70})
+	assert abs(me.scorer_phase["share"] - 0.25) < 1e-9 and abs(shared.sday_share.value - 0.25) < 1e-9  # (to the free cap, held: 256 steps a day)
+	me.scorer_arm["D"] = day_rows(40)
+	for _ in range(6):
+		CampaignLearner._phase21(me, {"sameday_unexplained": 0.70})
+	assert me.scorer_phase["share"] > 0.25  # (under 64 steps a day: past the cap)
+	held = me.scorer_phase["share"]
+	for _ in range(5):
+		CampaignLearner._phase21(me, {"sameday_unexplained": 0.80})  # (the fit worse by 0.10: the guard)
+	assert me.scorer_phase["guard_on"] and me.scorer_phase["own_factor"] == 0.5
+	assert me.scorer_phase["share"] <= held + 0.04  # (held once the guard is on)

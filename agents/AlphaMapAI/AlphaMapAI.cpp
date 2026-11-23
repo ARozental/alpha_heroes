@@ -265,7 +265,7 @@ void AlphaMapAI::makeTurn()
 			std::optional<PlanTargets> plan; // (and its plan there: labels both, never inputs)
 			std::vector<std::pair<int, int>> accept; // (and our other entries that follow it)
 			adviceFallback = false;
-			if(nk2Inputs || adviceDrawn()) // (its view as inputs: its plan at every turn decision, before our forward)
+			if(!sdayStep() && (nk2Inputs || adviceDrawn())) // (its view as inputs: its plan at every turn decision, before our forward; an S-day step asks none: phase 2.1)
 				advice = advise(decision, plan, accept);
 			if(nk2Inputs)
 			{
@@ -586,6 +586,52 @@ void AlphaMapAI::connectInference(bool waiting)
 	}
 }
 
+void AlphaMapAI::refreshArmDay()
+{
+	if(armEvery <= 0)
+		return;
+	const int today = cb->getDate(Date::DAY);
+	if(today == armDay)
+		return;
+	armDay = today;
+	const bool dayKinds = armArms.find('D') != std::string::npos || armArms.find('M') != std::string::npos;
+	const bool armToday = (today + playerID.getNum()) % armEvery == 0;
+	if(dayKinds && armToday) // (the kind first, among the mask's letters: a day kind from the day's first decision on)
+	{
+		char kind = armArms[std::uniform_int_distribution<size_t>(0, armArms.size() - 1)(armRng)];
+		if(armSdayShare >= 0 && armArms.find('D') != std::string::npos) // (phase 2.1's play share: an S-day at that chance, else the others alike)
+		{
+			std::string rest;
+			for(const char k : armArms)
+				if(k != 'D')
+					rest += k;
+			const bool sday = std::uniform_real_distribution<double>(0.0, 1.0)(armRng) < armSdayShare;
+			kind = sday || rest.empty() ? 'D' : rest[std::uniform_int_distribution<size_t>(0, rest.size() - 1)(armRng)];
+		}
+		if(kind == 'D' || kind == 'M')
+		{
+			dayKind = kind == 'D' ? 3 : 4;
+			dayKindDate = today;
+			armAt = -1;
+		}
+		else
+		{
+			dayArm = std::string("SRN").find(kind);
+			armAt = std::uniform_int_distribution<int>(0, armSpan - 1)(armRng);
+		}
+	}
+	else
+		armAt = armToday ? std::uniform_int_distribution<int>(0, armSpan - 1)(armRng) : -1;
+}
+
+bool AlphaMapAI::sdayStep()
+{
+	if(armEvery <= 0)
+		return false;
+	refreshArmDay();
+	return dayKind == 3 && dayKindDate == cb->getDate(Date::DAY);
+}
+
 Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & advice, const std::optional<PlanTargets> & plan, const std::vector<std::pair<int, int>> & accept)
 {
 	Choice choice;
@@ -594,28 +640,7 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 	{
 		const int today = cb->getDate(Date::DAY);
 		const bool dayKinds = armArms.find('D') != std::string::npos || armArms.find('M') != std::string::npos;
-		if(today != armDay)
-		{
-			armDay = today;
-			const bool armToday = (today + playerID.getNum()) % armEvery == 0;
-			if(dayKinds && armToday) // (the kind first, among the mask's letters: a day kind from the day's first decision on)
-			{
-				const char kind = armArms[std::uniform_int_distribution<size_t>(0, armArms.size() - 1)(armRng)];
-				if(kind == 'D' || kind == 'M')
-				{
-					dayKind = kind == 'D' ? 3 : 4;
-					dayKindDate = today;
-					armAt = -1;
-				}
-				else
-				{
-					dayArm = std::string("SRN").find(kind);
-					armAt = std::uniform_int_distribution<int>(0, armSpan - 1)(armRng);
-				}
-			}
-			else
-				armAt = armToday ? std::uniform_int_distribution<int>(0, armSpan - 1)(armRng) : -1;
-		}
+		refreshArmDay();
 		if(dayKindDate == today && dayKind >= 3)
 			arm = dayKind == 4 && !advice ? -1 : dayKind; // (an M step without the advice in this state: not one)
 		else if(dayKinds && armAt >= 0 && decisionsToday == armAt)

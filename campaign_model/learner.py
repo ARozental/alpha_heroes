@@ -2168,6 +2168,14 @@ class CampaignLearner:
 		self.scorer_arm = {arm: [tuple(r) for r in (saved.get("scorer_arm") or {}).get(arm, [])] for arm in ("S", "R", "N", "D", "M")}  # (each arm's (critic mix change, the played type, overnight), the newest ARM_KEEP; kept over restarts)
 		self.scorer_arm_games_seen = dict(saved.get("scorer_arm_games_seen") or {"clean": 0, "crashed": 0})
 		self.scorer_arm_fallback = int(saved.get("scorer_arm_fallback", 0) or 0)
+		self.scorer_phase = saved.get("scorer_phase")  # (phase 2.1's ramp and guard: kept over restarts; the guard's level is this start's own)
+		if self.scorer_phase:
+			self.scorer_phase = {**self.scorer_phase, "fits": [], "level": None, "guard_on": False}
+		regime = str(getattr(config, "scorer_arm_regime", "") or "")
+		if regime != str(saved.get("scorer_arm_regime", "") or ""):  # (another input regime: the window's rows never pooled with this one's)
+			print(f"campaign: stage scorer: the arm window's regime {saved.get('scorer_arm_regime', '') or 'none'} -> {regime or 'none'}: the window emptied ({sum(len(v) for v in self.scorer_arm.values())} rows of the old regime set aside; arm_pairs/ kept)", flush=True)
+			self.scorer_arm = {a: [] for a in "SRNDM"}
+			self.scorer_arm_seen = None
 		self.scorer_eval_state = dict(saved.get("scorer_eval_state") or {"prior_ok": False, "last": None})  # (prior_done, before 2026-11-22 18:3x, marked a failed baseline done: prior_ok is set only by one that ran)  # (config.scorer_eval_every: the evals' schedule, kept over restarts)
 		self.scorer_critic_hash = critic_hash(self.critic)
 		self.scorer_frozen_hash = heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names)
@@ -2260,6 +2268,7 @@ class CampaignLearner:
 		self.scorer_type_counts.update(int(d.action_type) for d in pair_decisions(pool))
 		CampaignLearner._serve_scorer(self)
 		arm_line = CampaignLearner._read_arms(self)
+		CampaignLearner._phase21(self, avg)
 		with self.model_lock:
 			self._save(self.out / "checkpoint_latest.pt")  # (the scorer: no per-step charts)
 			if self.version % CRITIC_KEEP_EVERY == 0:
@@ -2285,6 +2294,8 @@ class CampaignLearner:
 		for attr, label, tag in (("scorer_heldout2", "the old ruler", "old"), ("scorer_heldout3", "seen seeds", "seen"), ("scorer_own_heldout", "own steps", "own")):
 			if getattr(self, attr, None):
 				old_r = read_heldout(self.model, self.scorer, self.scorer_tap, getattr(self, attr), self.scorer_scales, self.device, self.config)
+				if tag == "own":
+					self.scorer_own_last_read = old_r
 				print(f"campaign scorer held-out ({label}, {len(getattr(self, attr)['decisions'])} pairs): unexplained {old_r.get('unexplained', float('nan')):.4f} same-day {old_r.get('sameday_unexplained', float('nan')):.4f} next-day {old_r.get('nextday_unexplained', float('nan')):.4f}", flush=True)
 				for n in ("unexplained", "sameday_unexplained", "nextday_unexplained"):
 					if old_r.get(n, float("nan")) == old_r.get(n, float("nan")):
@@ -2562,6 +2573,80 @@ class CampaignLearner:
 		except Exception as error:  # noqa: BLE001 (one game: never the run's end)
 			print(f"campaign: FAILURE: a measurement game's arm pairs ({type(error).__name__}: {str(error)[:200]})", flush=True)
 
+	def _day_stats(self, kind):
+		"""(the day kinds) over the arm window's same-day rows of a kind ("D" or "M"): {days, steps_a_day, total, army}:
+		TURN steps a player-day, the day's mean total mix change, the ARMY share of its steps; None with none."""
+		rs = [r for r in (self.scorer_arm.get(kind) or []) if len(r) >= 4 and not r[2]]
+		if not rs:
+			return None
+		days = {}
+		for r in rs:
+			days.setdefault(tuple(r[3][:3]), []).append(r)
+		return {"days": len(days), "steps_a_day": float(np.mean([len(v) for v in days.values()])), "total": float(np.mean([sum(r[0] for r in v) for v in days.values()])),
+			"army": sum(1 for r in rs if r[1] == int(c.ActionType.ARMY)) / len(rs)}
+
+	def _phase21(self, avg):
+		"""(phase 2.1, the user 2026-11-22 21:06) each update: the play share's ramp (config.scorer_sday_share, +step an update;
+		past scorer_sday_free only while the S-days' TURN decisions a day, a 5-update mean, are under scorer_sday_loop; held
+		otherwise, never lowered), handed to the measurement games' supply; the guard (the averaged weights' same-day fit on
+		the never-seen held-out: a 5-update mean worse than its level at this start, the first five updates' mean, by more
+		than scorer_guard_rise halves the own share once and holds the ramp until it recovers); the phase line. A reading:
+		never the update's end."""
+		try:
+			start = float(getattr(self.config, "scorer_sday_share", -1.0))
+			if start < 0:
+				return
+			from battle_model import supply as supply_module
+
+			from . import heads_only
+			from .scorer import critic_hash
+
+			ph = self.scorer_phase = getattr(self, "scorer_phase", None) or {"share": start, "fits": [], "level": None, "steps": [], "own_factor": 1.0, "guard_on": False}
+			fit = float(avg.get("sameday_unexplained", float("nan"))) if avg else float("nan")
+			if fit == fit:
+				ph["fits"] = (ph["fits"] + [fit])[-50:]
+			start_fits = getattr(self, "scorer_phase_start_fits", None)
+			if start_fits is None:
+				start_fits = self.scorer_phase_start_fits = []
+			if len(start_fits) < 5 and fit == fit:
+				start_fits.append(fit)
+				if len(start_fits) == 5:
+					ph["level"] = float(np.mean(start_fits))
+			mean5 = float(np.mean(ph["fits"][-5:])) if len(ph["fits"]) >= 5 else float("nan")
+			was = ph["guard_on"]
+			ph["guard_on"] = ph["level"] is not None and mean5 == mean5 and mean5 - ph["level"] > float(getattr(self.config, "scorer_guard_rise", 0.05))
+			if ph["guard_on"] and not was:
+				ph["own_factor"] *= 0.5
+				print(f"campaign scorer phase 2.1: GUARD: the never-seen held-out's same-day fit (averaged weights) 5-update mean {mean5:.4f} against its level {ph['level']:.4f} at this start (+{mean5 - ph['level']:.4f} > {getattr(self.config, 'scorer_guard_rise', 0.05)}): the own share halved (factor {ph['own_factor']:.3f}), the play ramp held", flush=True)
+			d, mday = CampaignLearner._day_stats(self, "D"), CampaignLearner._day_stats(self, "M")
+			if d is not None:
+				ph["steps"] = (ph["steps"] + [d["steps_a_day"]])[-50:]
+			steps5 = float(np.mean(ph["steps"][-5:])) if ph["steps"] else float("nan")
+			free, loop = float(getattr(self.config, "scorer_sday_free", 0.25)), float(getattr(self.config, "scorer_sday_loop", 64.0))
+			before = ph["share"]
+			if not ph["guard_on"] and (ph["share"] < free or (steps5 == steps5 and steps5 < loop)):
+				ph["share"] = min(1.0, ph["share"] + float(getattr(self.config, "scorer_sday_step", 0.01)))
+				if before < free <= ph["share"] and not (steps5 == steps5 and steps5 < loop):
+					ph["share"] = max(before, free)  # (to the free cap, no further while the loop holds)
+			shared = getattr(supply_module.SHARED, "sday_share", None)
+			if shared is not None:
+				shared.value = float(ph["share"])
+			ring = getattr(self, "scorer_own", None) or []
+			st = getattr(self, "scorer_own_stats", None) or {}
+			own_r = getattr(self, "scorer_own_last_read", {}) or {}
+			fmt = lambda x: "none yet" if x is None else f"{x['days']} days, {x['steps_a_day']:.1f} TURN steps a day, ARMY {x['army']:.3f}, the day's total {x['total']:+.4f}"  # noqa: E731
+			print(f"campaign scorer phase 2.1: S-day {fmt(d)} | M-day {fmt(mday)}; the play share {before:.3f} -> {ph['share']:.3f} (S-day steps a day, 5-update mean {steps5:.1f}; free to {free}, past it under {loop:.0f}); "
+				f"the own share supplied {getattr(self, 'scorer_own_last', 0)} pairs this update (factor {ph['own_factor']:.3f}), the ring {len(ring)} (held out {len(getattr(self, 'scorer_own_held', []) or [])}), distinct army states {st.get('distinct', 0) / max(st.get('steps', 0), 1):.2f}; "
+				f"the own-step ruler unexplained {own_r.get('unexplained', float('nan')):.4f} same-day {own_r.get('sameday_unexplained', float('nan')):.4f}; "
+				f"the guard: same-day fit (averaged) {fit:.4f}, 5-update mean {mean5:.4f}, level {ph['level'] if ph['level'] is not None else float('nan'):.4f}{' GUARD ON' if ph['guard_on'] else ''}; the critic's hash {critic_hash(self.critic) == self.scorer_critic_hash}, the frozen set unchanged {heads_only.tensors_hash(self.model.state_dict(), self.scorer_frozen_names) == self.scorer_frozen_hash}", flush=True)
+			w = self.writer
+			w.add_scalar("scorer/phase_play_share", float(ph["share"]), self.version)
+			if d is not None:
+				w.add_scalar("scorer/sday_steps_a_day", d["steps_a_day"], self.version)
+				w.add_scalar("scorer/sday_army_share", d["army"], self.version)
+		except Exception as error:  # noqa: BLE001 (a reading)
+			print(f"campaign: FAILURE: the phase 2.1 step ({type(error).__name__}: {str(error)[:200]})", flush=True)
+
 	def _own_steps_in(self, groups):
 		"""(the S-day arm, PREPARED) a measurement game's S-day pairs: every 10th S-day (by its map, colour and day) to the
 		own-step ruler (its first 3,000 pairs: fixed), the rest to the ring of the newest config.scorer_own_ring pairs, each
@@ -2599,7 +2684,7 @@ class CampaignLearner:
 
 	def _own_take(self, pairs):
 		"""(config.scorer_own_share) the update's own steps: min(share x pairs, the ring's), the newest first, each taken once."""
-		share = float(getattr(self.config, "scorer_own_share", 0.0) or 0.0)
+		share = float(getattr(self.config, "scorer_own_share", 0.0) or 0.0) * float((getattr(self, "scorer_phase", None) or {}).get("own_factor", 1.0))  # (the guard's factor)
 		ring = getattr(self, "scorer_own", None) or []
 		n = min(int(share * pairs), len(ring)) if share > 0 else 0
 		if n <= 0:
@@ -3079,7 +3164,7 @@ class CampaignLearner:
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
 		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "policy_updates": int(getattr(self, "policy_updates", 0)), "optimizers_reset": str(getattr(self, "optimizers_reset", "")), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "belly_pool": getattr(self, "belly_pool", None), "belly_ev": getattr(self, "belly_ev", None), "belly_trust_ema": getattr(self, "belly_trust_ema", None), "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {})),
 			"belly_rule": self.belly_rule.state() if getattr(self, "belly_rule", None) is not None else None} if getattr(self, "critic", None) is not None else {}),
-			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates), "scorer_type_counts": dict(getattr(self, "scorer_type_counts", {})), "scorer_ema": self.scorer_ema.state() if getattr(self, "scorer_ema", None) is not None else getattr(self, "scorer_ema_state", None), "scorer_arm": getattr(self, "scorer_arm", None), "scorer_arm_games_seen": getattr(self, "scorer_arm_games_seen", None), "scorer_arm_fallback": getattr(self, "scorer_arm_fallback", 0), "scorer_eval_state": getattr(self, "scorer_eval_state", None), "scorer_targets_version": __import__("campaign_model.scorer", fromlist=["TARGETS_VERSION"]).TARGETS_VERSION} if getattr(self, "scorer", None) is not None else {})}, path)
+			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates), "scorer_type_counts": dict(getattr(self, "scorer_type_counts", {})), "scorer_ema": self.scorer_ema.state() if getattr(self, "scorer_ema", None) is not None else getattr(self, "scorer_ema_state", None), "scorer_arm": getattr(self, "scorer_arm", None), "scorer_arm_games_seen": getattr(self, "scorer_arm_games_seen", None), "scorer_arm_fallback": getattr(self, "scorer_arm_fallback", 0), "scorer_eval_state": getattr(self, "scorer_eval_state", None), "scorer_phase": getattr(self, "scorer_phase", None), "scorer_arm_regime": str(getattr(self.config, "scorer_arm_regime", "") or ""), "scorer_targets_version": __import__("campaign_model.scorer", fromlist=["TARGETS_VERSION"]).TARGETS_VERSION} if getattr(self, "scorer", None) is not None else {})}, path)
 
 	# ---- the loss shares (config.loss_shares) ----
 

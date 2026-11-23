@@ -403,6 +403,9 @@ class AlphaMapAI : public CAdventureAI
 	// the old one, its stream unchanged)
 	int dayKind = -1; // (3 D, 4 M; -1 none)
 	size_t dayArm = 0; // (with the day kinds: the S, R or N kind drawn for the day's one arm decision)
+	double armSdayShare = -1; // (ALPHA_MAP_ARM_SDAY_SHARE, phase 2.1: an arm day is an S-day at this chance, else one of the mask's other letters uniformly; < 0: every letter alike)
+	void refreshArmDay(); // (the day's arm draw, once a day: before the advice is asked, so an S-day step asks no advisor)
+	bool sdayStep(); // (this TURN decision is an S-day's: no advisor call, the served scorer's top)
 	int dayKindDate = -1;
 	std::vector<int> armTypes; // (ALPHA_MAP_ARM_TYPES, comma-separated ActionTypes: R draws its type among these legal ones, the scorer arm's own option set; empty: every type)
 	// Its first request matching nothing of ours (a teleport's move, a boat, a disband): the advice is the first task of its

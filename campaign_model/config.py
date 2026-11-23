@@ -492,6 +492,21 @@ class CampaignConfig:
 	# held out for the own-step ruler; an update takes min(scorer_own_share x its pairs, the ring's) of them, each once
 	scorer_own_share: float = 0.0
 	scorer_own_ring: int = 20000
+	# (phase 2.1, the user 2026-11-22 21:06: "start phase 2.1 now, raise the play by policy %, the policy and scorer are
+	# trainable, the critic is not") the measurement games: NK2's view off at the model's inputs (ALPHA_MAP_NK2_INPUTS 0,
+	# as the NK2 stream's rows have it; the advice still asked for N, M and the followed days); the share of arm days that
+	# are S-days from scorer_sday_share, +scorer_sday_step an update, past scorer_sday_free only while the S-days' TURN
+	# decisions a day (a 5-update mean) are under scorer_sday_loop, held (never lowered) otherwise; the arm window's regime
+	# (a change empties it: rows of another input regime never pooled); the guard: the averaged weights' same-day fit on
+	# the never-seen held-out, a 5-update mean worse than its level at the start by more than scorer_guard_rise: the own
+	# share halved and the ramp held
+	scorer_view_off: bool = False
+	scorer_sday_share: float = -1.0
+	scorer_sday_step: float = 0.01
+	scorer_sday_free: float = 0.25
+	scorer_sday_loop: float = 64.0
+	scorer_arm_regime: str = ""
+	scorer_guard_rise: float = 0.05
 	scorer_eval_hold_arms: bool = True  # (no new measurement game starts while a scorer eval plays: the PC's cores)
 	# The credit of four points (e5 for the user, 2026-11-19: "we want to at the very least ensure an average effect for
 	# each 2/5/7/end day points"): each horizon's credit (the share's real change less its baseline, mixed with the log

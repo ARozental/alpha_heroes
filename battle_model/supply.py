@@ -475,6 +475,7 @@ class Shared:
 		# (the move scorer's evals, e5 2026-11-22: the PC short of cores while one plays) no new campaign (measurement) game
 		# starts while it is set; the NK2 generators and the games playing go on
 		self.hold_campaign = ctx.Value("i", 0, lock=False)
+		self.sday_share = ctx.Value("d", -1.0, lock=False)  # (phase 2.1: the share of the measurement games' arm days that are S-days; the learner's ramp sets it)
 		self.ceilings = dict(ceilings)  # kind -> games of it at once on this machine
 		self.local = {kind: ctx.Value("i", 0, lock=False) for kind in ceilings}  # playing here now
 		# (campaign.nk2_client_cpus) which of the list's CPUs a local NK2 game holds now: claimed when a game is placed here,
@@ -625,6 +626,7 @@ class Games(IterableDataset):
 		nonce = int(getattr(self, "start_nonce", 0)) if self.kind == "nk2" or (self.kind == "campaign" and getattr(self.config.campaign, "stage", "joint") == "scorer") else 0
 		rng = random.Random(1_000_003 * (self.config.seed + 1) + 7919 * index + (104_729 * self.config.campaign.seed if self.kind == "campaign" else 32_452_843 * (self.config.campaign.seed + 1) if self.kind == "nk2" else 0) + 15_485_863 * self.shared.version.value + 2_654_435_761 * nonce)
 		runner = Runner(self.config, self.run_dir, self.battle_sockets[index % len(self.battle_sockets)], self.campaign_sockets[index % len(self.campaign_sockets)] if self.campaign_sockets else None, self.link, f"w{index}", self.shared.version, self.shared.credit)
+		runner.sday_share = getattr(self.shared, "sday_share", None)  # (phase 2.1: the S-day share the learner's ramp sets, read at each measurement game's start)
 		stop = self.shared.stop
 		n = 0
 		unreachable = 0.0  # (when this worker last said its campaign inference was unreachable)
@@ -917,6 +919,11 @@ class Runner:
 			settings["ALPHA_MAP_ARM_SEED"] = str(int(seed) * 104729 + 7)
 			settings["ALPHA_MAP_ARM_ARMS"] = str(getattr(self.config.campaign, "scorer_arm_arms", "SRN"))
 			settings["ALPHA_MAP_ARM_TYPES"] = str(getattr(self.config.campaign, "scorer_arm_types", ""))
+			if getattr(self.config.campaign, "scorer_view_off", False):  # (phase 2.1: NK2's view off at the inputs, as the training rows have it; the advice still asked)
+				settings["ALPHA_MAP_NK2_INPUTS"] = "0"
+			share = getattr(self, "sday_share", None)  # (the trainer's value, handed to this worker's runner: Games.__iter__)
+			if "D" in str(getattr(self.config.campaign, "scorer_arm_arms", "")) and share is not None and share.value >= 0:
+				settings["ALPHA_MAP_ARM_SDAY_SHARE"] = f"{share.value:.4f}"
 		return tuple(settings.items())
 
 	def campaign(self, spec, stop=None):
