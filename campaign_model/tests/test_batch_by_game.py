@@ -32,20 +32,21 @@ def test_game_order_puts_every_game_in_one_step_and_every_decision_once():
 	np.random.seed(1)
 	order, bounds, splits, weight, stats = game_order(stream, position, 8, 2, 512, 4, equal_weight=True)
 	game = stream // 8
-	assert len(set(order.tolist())) == len(order)  # (every decision at most once)
+	live = weight > 0  # (the pads: copies at weight 0)
+	assert len(set(order[live].tolist())) == int(live.sum()) and set(order[~live].tolist()) <= set(order[live].tolist())  # (every decision at most once; a pad a copy)
 	runs = len(np.unique(stream))
-	assert len(stream) - len(order) == stats["left_out"] <= runs  # (left out: at most a run's one odd last row)
+	assert len(stream) - int(live.sum()) == stats["left_out"] <= runs and stats["pads"] == int((~live).sum())  # (left out: at most a run's one odd last row)
 	seen = {}
 	for j, (a, b) in enumerate(bounds):
 		for g in set(game[order[a:b]].tolist()):
 			assert seen.setdefault(g, j) == j  # (a game in one step only)
-		assert splits[j][0][0] == 0 and splits[j][-1][1] == b - a and all(e - s <= 512 for s, e in splits[j])
+		assert splits[j][0][0] == 0 and splits[j][-1][1] == b - a and all(e - s == 512 for s, e in splits[j])  # (every micro-batch full)
 		for s, e in splits[j]:  # (each micro-batch step-major: step 1 of a sequence is the next record of the same player)
 			rows = order[a + s : a + e].reshape(2, -1)
 			assert (stream[rows[0]] == stream[rows[1]]).all() and (position[rows[1]] == position[rows[0]] + 1).all()
 		w, gg = weight[a:b], game[order[a:b]]
 		totals = [float(w[gg == g].sum()) for g in set(gg.tolist())]
-		assert max(totals) - min(totals) < 1e-3 and abs(float(w.mean()) - 1.0) < 1e-5
+		assert max(totals) - min(totals) < 1e-3 and abs(float(w[w > 0].mean()) - 1.0) < 1e-5
 	assert len(seen) == len(set(game.tolist()))
 
 
@@ -87,9 +88,9 @@ def test_one_pass_one_step_a_group_and_every_decision_decoded_once():
 	kept, metrics, decoded = run(16, x, streams, start, decisions, targets, advantages)
 	n = len(decisions)
 	assert len(kept) == max(1, round(n / 16)) == metrics["steps"]  # (one pass: K steps, not 3 x)
-	stepped = np.concatenate(decoded[-sum(1 for _ in decoded) :])
-	in_steps = stepped[len(stepped) - n :] if len(stepped) >= n else stepped  # (the prepass decodes every row first)
-	assert sorted(in_steps.tolist()) == list(range(n))  # (every decision once: 4 games of 12 rows, even runs, none left out)
+	stepped = np.concatenate(decoded)
+	in_steps = stepped[len(stepped) - (n + metrics.get("pads", 8)) :]  # (the prepass decodes every row first; the steps' rows then, pads among them)
+	assert set(in_steps.tolist()) == set(range(n))  # (every decision stepped: 4 games of 12 rows, even runs, none left out)
 
 
 def test_at_rate_0_the_steps_sum_to_one_step_over_every_game():
@@ -138,3 +139,56 @@ def test_a_policy_mark_resets_the_policys_adam_alone():
 	learner = SimpleNamespace(model=model, config=CampaignConfig(model_architecture="v2"), critic=object(), critic_optimizer=critic_opt, optimizer=None, lr_scale=0.5, optimizers_reset="")
 	reset_optimizers(learner, "policy:bygame1")
 	assert learner.critic_optimizer is critic_opt and learner.optimizer is not None and learner.lr_scale == 1.0 and learner.optimizers_reset == "policy:bygame1"
+
+
+def run_with_labels(x, streams, start, decisions, targets, advantages, pad, monkeypatch, anomaly=False, minibatch_counts=False):
+	"""One by_game update (game_equal_weight, the foresight's labels and the auxiliary head's on) with train.PAD_PARTIAL = pad."""
+	from campaign_model import train as train_mod
+	from campaign_model.tests.test_aux_head import fake_foresight
+
+	monkeypatch.setattr(train_mod, "PAD_PARTIAL", pad)
+	m = copy.deepcopy(start)
+	m.aux_optimizer = torch.optim.SGD(m.aux_head.parameters(), lr=0.0)
+	optimizer = _KeptGradient([p for n, p in m.named_parameters() if not n.startswith("aux_head.")])
+	n = len(decisions)
+	label = np.zeros((n, 4), np.float32)
+	label[:, 0] = np.linspace(-0.5, 0.5, n)
+	fore = {**fake_foresight(decisions, x), "aux": label}
+	np.random.seed(3)
+	torch.manual_seed(0)
+	config = CampaignConfig(batch_size=16, micro_batches=2, passes=1, memory_steps=2, model_architecture="v2", target_kl=0.0, grad_clip=1e9, batch_by_game=True, game_equal_weight=True, foresight_weight=0.01, foresight_minibatch_counts=minibatch_counts)
+	with torch.autograd.set_detect_anomaly(anomaly):
+		metrics, _ = ppo_update(m, optimizer, decisions, targets, None, config, decode=lambda rows: {k: v[rows] for k, v in x.items()}, advantages=advantages, streams=streams, foresight=fore)
+	aux_grad = [p.grad.detach().clone() for p in m.aux_head.parameters()]
+	return optimizer.kept, metrics, aux_grad
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("minibatch_counts", [False, True])
+def test_the_padded_last_micro_batch_is_the_unpadded_step_exactly(monkeypatch, minibatch_counts):
+	x, streams, start, decisions, targets, advantages = fixture()
+	np.random.seed(1)
+	order, bounds, splits, weight, stats = game_order(np.asarray(streams[0]), np.asarray(streams[1]), 8, 2, 8, 3, equal_weight=True)
+	assert stats["pads"] > 0 and all(e - s == 8 for parts in splits for s, e in parts)  # (every micro-batch full: no eager step by its shape)
+	padded, m_pad, aux_pad = run_with_labels(x, streams, start, decisions, targets, advantages, True, monkeypatch, minibatch_counts=minibatch_counts)
+	plain, m_plain, aux_plain = run_with_labels(x, streams, start, decisions, targets, advantages, False, monkeypatch, minibatch_counts=minibatch_counts)
+	assert len(padded) == len(plain) == 3
+	for a_step, b_step in zip(padded, plain):
+		a = torch.cat([g.reshape(-1) for g in a_step]); b = torch.cat([g.reshape(-1) for g in b_step])
+		assert float(b.norm()) > 0 and float((a - b).norm() / b.norm()) < 1e-6
+	a = torch.cat([g.reshape(-1) for g in aux_pad]); b = torch.cat([g.reshape(-1) for g in aux_plain])
+	assert float((a - b).norm() / b.norm().clamp(min=1e-12)) < 1e-6  # (the auxiliary head's last step's gradient too)
+	for key in ("policy", "value", "entropy", "kl", "foresight", "clip_fraction"):
+		if key in m_plain and isinstance(m_plain[key], float):
+			assert abs(m_pad[key] - m_plain[key]) <= 1e-6 * max(1.0, abs(m_plain[key])), (key, m_pad[key], m_plain[key])
+	for key in [k for k in m_plain if k.startswith("aux_ev_") or k.startswith("aux_mean_")]:
+		assert (m_pad[key] != m_pad[key] and m_plain[key] != m_plain[key]) or abs(m_pad[key] - m_plain[key]) < 1e-6, key
+
+
+def test_the_padded_step_has_no_nan_or_inf_under_anomaly_detection(monkeypatch):
+	x, streams, start, decisions, targets, advantages = fixture()
+	kept, metrics, aux = run_with_labels(x, streams, start, decisions, targets, advantages, True, monkeypatch, anomaly=True)
+	assert all(torch.isfinite(g).all() for step in kept for g in step) and all(torch.isfinite(g).all() for g in aux)
+	assert all(np.isfinite(v) for k, v in metrics.items() if k in ("policy", "value", "entropy", "kl", "foresight") and isinstance(v, float))

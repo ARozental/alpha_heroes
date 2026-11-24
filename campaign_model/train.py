@@ -402,6 +402,10 @@ def grad_split_probe(model, model_inputs, decode, device, fed, threads, choice, 
 	return out
 
 
+FS_MASKS = ("move_mask", "answer_mask", "hero_mask", "hero_alive", "turn_mask", "plan_mask", "move_battle", "answer_battle", "move_offer")  # (the foresight's row masks: a pad's 0)
+PAD_PARTIAL = True  # (batch_by_game: a group's last micro-batch padded to full at weight 0; False: stepped eager, as built first)
+
+
 def game_groups(game, rows, k):
 	"""(config.batch_by_game) the update's games in k groups of whole games, balanced by their rows (the largest game first
 	into the group with the fewest rows; ties: the first): [arrays of the games' ids], one a group, no group empty while
@@ -443,31 +447,42 @@ def game_order(stream, position, players, steps, micro_rows, k, equal_weight=Fal
 			left_out += (b - a) - usable
 			seqs += [by[i : i + steps] for i in range(a, a + usable, steps)]
 		seqs = [seqs[i] for i in np.random.permutation(len(seqs))]
-		rows = []
+		flags = [1.0] * len(seqs)
+		if PAD_PARTIAL and seqs and len(seqs) % per:  # (the last micro-batch full: whole sequences of the group copied, at weight 0; no eager step, the recorded graph's shape)
+			extra = per - len(seqs) % per
+			seqs = seqs + [seqs[i % len(seqs)] for i in range(extra)]
+			flags = flags + [0.0] * extra
+		rows, live_rows = [], []
 		for m in range(0, len(seqs), per):
 			block = np.stack(seqs[m : m + per])  # [sequences, steps]
 			rows.append(block.T.reshape(-1))  # (step-major)
+			live_rows.append(np.repeat(np.array(flags[m : m + per])[None, :], steps, axis=0).reshape(-1))
 		group = np.concatenate(rows) if rows else np.zeros(0, dtype=np.int64)
+		live_group = np.concatenate(live_rows) if live_rows else np.zeros(0)
 		full = (len(group) // micro_rows) * micro_rows
-		if windows is not None and budget is not None and full >= 2 * micro_rows:
+		if windows is not None and budget is not None and full >= 2 * micro_rows and live_group.all():  # (padded groups as dealt: the pads' places kept)
 			group[:full] = balance_order(group[:full], windows, steps, full, full // micro_rows, budget)[0]
 		parts = [(a, min(a + micro_rows, len(group))) for a in range(0, len(group), micro_rows)]
-		if equal_weight and len(group):
+		real = live_group > 0
+		if equal_weight and real.any():
 			g_rows = game[group]
-			ids, inverse, counts = np.unique(g_rows, return_inverse=True, return_counts=True)
-			weight.append(len(group) / len(ids) / counts[inverse])
+			ids, inverse, counts = np.unique(g_rows[real], return_inverse=True, return_counts=True)
+			w = np.zeros(len(group))
+			w[real] = real.sum() / len(ids) / counts[inverse]
+			weight.append(w)
 		else:
-			weight.append(np.ones(len(group)))
+			weight.append(live_group.astype(np.float64))
 		order.append(group)
 		bounds.append((start, start + len(group)))
 		splits.append(parts)
 		start += len(group)
 	order = np.concatenate(order) if order else np.zeros(0, dtype=np.int64)
 	weight = np.concatenate(weight).astype(np.float32) if weight else np.zeros(0, dtype=np.float32)
-	ids, counts = np.unique(game[order], return_counts=True) if len(order) else (np.zeros(0), np.zeros(0, dtype=np.int64))
-	stats = {"groups": len(bounds), "left_out": int(left_out), "rows": [b - a for a, b in bounds], "games": len(ids),
+	live = weight > 0
+	ids, counts = np.unique(game[order][live], return_counts=True) if len(order) else (np.zeros(0), np.zeros(0, dtype=np.int64))
+	stats = {"groups": len(bounds), "left_out": int(left_out), "rows": [b - a for a, b in bounds], "games": len(ids), "pads": int((~live).sum()),
 		"game_rows_min": int(counts.min()) if len(counts) else 0, "game_rows_max": int(counts.max()) if len(counts) else 0,
-		"weight_min": float(weight.min()) if len(weight) else float("nan"), "weight_max": float(weight.max()) if len(weight) else float("nan")}
+		"weight_min": float(weight[live].min()) if live.any() else float("nan"), "weight_max": float(weight[live].max()) if live.any() else float("nan")}
 	return order, bounds, splits, weight, stats
 
 
@@ -3491,22 +3506,25 @@ def ppo_update(
 		for first, (rows, parts_of_rows) in zip(firsts, zip(minibatches, splits)):
 			index = order_t[first : first + len(rows)]
 			whole = (~unsound[index]).float()
-			if by_game:  # (config.game_equal_weight: each game the same total weight in its step; 1 a row otherwise)
+			live_m = None
+			if by_game:  # (config.game_equal_weight: each game the same total weight in its step; 1 a row otherwise; a pad 0)
 				whole = whole * game_weight_t[first : first + len(rows)]
+				live_m = (game_weight_t[first : first + len(rows)] > 0).float()  # (the pads (game_order's PAD_PARTIAL) out of every count and mask)
+			lv = (lambda t: t * live_m.reshape((-1,) + (1,) * (t.dim() - 1)).to(t.dtype)) if live_m is not None else (lambda t: t)  # noqa: E731
 			# The minibatch's counts: each micro-batch's losses are its sums over these, so the micro-batches' gradients add
 			# up to the whole minibatch's, at 1 / micro_batches of its peak memory (2026-10-28: the update's ~8 GB on
 			# Apple's GPU next to the battle learner's sent the machine into swap)
-			counts = {"credit": (whole * credited[index].float()).sum().clamp(min=1), "keep": whole.sum().clamp(min=1), "share": share_valid[index].sum(dim=0)}
+			counts = {"credit": (whole * credited[index].float()).sum().clamp(min=1), "keep": whole.sum().clamp(min=1), "share": lv(share_valid[index]).sum(dim=0)}
 			if crit is not None:  # (the link loss: a mean over the minibatch's critic rows)
-				counts["link"] = link_valid[index].sum().clamp(min=1)
+				counts["link"] = lv(link_valid[index]).sum().clamp(min=1)
 			if advice_t is not None:
 				counts["advised"] = (whole * advice_t["advised"][index]).sum().clamp(min=1)
 			if growth is not None:
-				counts["growth"] = growth_valid[index].sum(dim=0)
+				counts["growth"] = lv(growth_valid[index]).sum(dim=0)
 			if end is not None:
-				counts["end"] = end_valid[index].sum(dim=0)
+				counts["end"] = lv(end_valid[index]).sum(dim=0)
 			if fs_rows is not None:  # (config.foresight_minibatch_counts: each foresight mask's count over the minibatch)
-				counts.update({f"fs:{name}": fs_rows[name][index].sum() for name in COUNT_NAMES if name in fs_rows})
+				counts.update({f"fs:{name}": lv(fs_rows[name][index]).sum() for name in COUNT_NAMES if name in fs_rows})
 			optimizer.zero_grad(set_to_none=False)  # (in place: a recorded step adds into these .grad tensors)
 			if getattr(model, "aux_outputs", False):
 				model.aux_optimizer.zero_grad(set_to_none=False)
@@ -3522,30 +3540,34 @@ def ppo_update(
 				# A step over budget while budgets work is stepped eagerly, never recorded: a graph over every slot holds its
 				# pool for the rest of the run (~6 GB of the GPU, 2026-11-03: recorded for one such step in hours, the card
 				# then 7.6 GB from full and the loss noise out of memory)
-				eager = (over and steps_graph.budget_ok is not False) or (by_game and len(part) != micro_rows)  # (batch_by_game: a group's short last micro-batch, no graph of its own shape)
-				share = len(part) / len(rows)
+				eager = (over and steps_graph.budget_ok is not False) or (by_game and len(part) != micro_rows)  # (batch_by_game without PAD_PARTIAL: a group's short last micro-batch, no graph of its own shape)
+				lp = live_m[part[0] : part[-1] + 1] if live_m is not None else None  # (the pads of this micro-batch: 0)
+				lvp = (lambda t: t * lp.reshape((-1,) + (1,) * (t.dim() - 1)).to(t.dtype) if t.dtype != torch.bool else t & lp.reshape((-1,) + (1,) * (t.dim() - 1)).bool()) if lp is not None else (lambda t: t)  # noqa: E731
+				share = len(part) / len(rows) if lp is None else float(lp.sum()) / max(float(live_m.sum()), 1.0)  # (batch_by_game: the real rows' share; the pads none)
 				batch = {
 					**{k: choice[k][sub] for k in ("kind", "action", "index", "cell", "old_logp")},
-					"keep": keep, "advantage": advantage[sub], **({"adv_target": adv_target[sub]} if adv_target is not None else {}), "credited": credited_f[sub], "targets": targets_t[sub], "share_valid": share_valid[sub], "anchor": anchor_safe[sub],
+					"keep": keep, "advantage": advantage[sub], **({"adv_target": adv_target[sub]} if adv_target is not None else {}), "credited": lvp(credited_f[sub]), "targets": targets_t[sub], "share_valid": lvp(share_valid[sub]), "anchor": anchor_safe[sub],
 					"count_credit": counts["credit"], "count_keep": counts["keep"], "count_share": counts["share"], "share": shares.setdefault(share, torch.full((), share, device=device)),
 				}
-				if by_game and getattr(config, "game_equal_weight", False) and foresight_t is not None and "aux" in foresight_t:
-					batch["game_w"] = game_weight_t[first + part[0] : first + part[-1] + 1]  # (the auxiliary head's loss at each game's equal weight too)
+				if by_game and foresight_t is not None and "aux" in foresight_t:
+					batch["game_w"] = game_weight_t[first + part[0] : first + part[-1] + 1]  # (the auxiliary head's loss at each game's equal weight too; a pad 0)
 				if growth is not None:
-					batch.update(growth=growth_t[sub], growth_valid=growth_valid[sub], count_growth=counts["growth"])
+					batch.update(growth=growth_t[sub], growth_valid=lvp(growth_valid[sub]), count_growth=counts["growth"])
 				if end is not None:
-					batch.update(end=end_t[sub], end_valid=end_valid[sub], count_end=counts["end"])
+					batch.update(end=end_t[sub], end_valid=lvp(end_valid[sub]), count_end=counts["end"])
 				if head_w is not None:  # (config.head_scale: each value head's weight, the update's)
 					batch.update(head_w)
 				if priv_t is not None:  # (the privileged critic's rivals: their states as the update started)
 					batch.update(priv_rivals=state_all[priv_t["rivals"][sub]], priv_mask=priv_t["mask"][sub], priv_share=priv_t["share_logit"][sub])
 				if crit is not None:  # (the link loss's targets: the critic's state as the update started, its rows alone)
-					batch.update(link_target=c_link_all[sub], link_valid=link_valid[sub], count_link=counts["link"])
+					batch.update(link_target=c_link_all[sub], link_valid=lvp(link_valid[sub]), count_link=counts["link"])
 				batch.update(weights_t)
 				if advice_t is not None:  # Nullkiller2's advice, at the teacher's weight
 					batch.update({name: value[sub] for name, value in advice_t.items()}, count_advised=counts["advised"], teacher_weight=teacher_weight_t)
 				if foresight_t is not None:
-					batch.update({"fs:" + name: value[sub] for name, value in foresight_t.items()})
+					batch.update({"fs:" + name: (lvp(value[sub]) if name in FS_MASKS else value[sub]) for name, value in foresight_t.items()})
+					if lp is not None:
+						batch["fs:live"] = lp.bool()  # (foresight.tile_masks: the pads' tiles out)
 					if fs_rows is not None:
 						batch.update({f"count_fs:{name}": counts[f"fs:{name}"] for name in COUNT_NAMES if f"fs:{name}" in counts})
 				if teacher is not None:  # the teacher's distributions on the same inputs

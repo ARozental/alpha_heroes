@@ -310,6 +310,8 @@ def tile_masks(legal, stack, labels, every, at):
 	chosen = torch.zeros_like(legal)
 	chosen[every, at[:, 0], at[:, 1], at[:, 2]] = move  # (a row with no MOVE: its at is 0s, nothing set)
 	rest = legal & ~chosen
+	if "live" in labels:  # (train.game_order's pads: copies at weight 0, no tile of theirs counted)
+		rest = rest & labels["live"].bool().reshape((-1,) + (1,) * (rest.dim() - 1))
 	stack_at = stack[every, at[:, 0], at[:, 1], at[:, 2]]
 	zero = torch.zeros_like(at[:, 0])
 	offer, battle = labels["move_offer"], labels["move_battle"]
