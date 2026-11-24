@@ -52,6 +52,11 @@ BATCH_WAIT = float(os.environ.get("ALPHA_INFERENCE_BATCH_WAIT_MS", "0")) / 1000
 # requests left waiting at the cut, a request's wait)
 DRAIN = float(os.environ.get("ALPHA_INFERENCE_DRAIN_MS", "0")) / 1000
 STATS_EVERY = float(os.environ.get("ALPHA_INFERENCE_STATS_S", "300"))
+# (e5 2026-11-24 16:20) the server gives way while the trainer updates: while the file ALPHA_INFERENCE_YIELD_FILE exists (the
+# trainer's flag), a batch waits up to YIELD_WAIT seconds for more requests (fewer, fuller replays: less of the card's time
+# sliced from the trainer); "" or no file: as before
+YIELD_FILE = os.environ.get("ALPHA_INFERENCE_YIELD_FILE", "")
+YIELD_WAIT = float(os.environ.get("ALPHA_INFERENCE_YIELD_MS", "50")) / 1000
 # Seconds a request waits for its reply before the server says so in the run's log, with what its worker is at (then
 # again every so many). 2026-11-10: of the games their stall watchdog killed (no log output for 60 s), 26 kept on the
 # PC had their AI waiting in the socket read for a reply (a client's wait has no limit), and nothing here said why
@@ -338,6 +343,13 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 		return replies
 
 	stats = {"cuts": 0, "left": 0, "since": time.monotonic(), "models": {}}
+	seen = [0.0, False]  # (the yield file looked at, at most twice a second)
+
+	def yielding():
+		now = time.monotonic()
+		if now - seen[0] >= 0.5:
+			seen[0], seen[1] = now, os.path.exists(YIELD_FILE)
+		return seen[1]
 
 	def note(key, decisions, seconds, waits):
 		"""A batch run for the server's line: its size, its ms (by size), its requests' waits; the line every STATS_EVERY s."""
@@ -355,8 +367,8 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 				sizes = " ".join(f"{size}:{np.mean(ms):.0f}" for size, ms in sorted(v["ms"].items()) if len(ms) >= 3)
 				say(f"{family_name}/{name} in {span:.0f} s: {v['batches']} batches, {v['decisions']} decisions ({v['decisions'] / span:.1f} a second), a batch {v['decisions'] / max(v['batches'], 1):.1f} on average, at most {v['max']}; "
 					+ f"requests left waiting at a cut {stats['left'] / max(stats['cuts'], 1):.2f} on average; a request's wait {np.mean(w) * 1000:.0f} ms mean, {w[int(0.95 * (len(w) - 1))] * 1000:.0f} ms p95; "
-					+ f"graph replays {v['graph']}, eager forwards {v['eager']}; ms a batch by its decisions {sizes}")
-			stats.update(cuts=0, left=0, since=now, models={})
+					+ f"graph replays {v['graph']}, eager forwards {v['eager']}; ms a batch by its decisions {sizes}" + (f"; batches held for the trainer {stats.get('yielded', 0)}" if YIELD_FILE else ""))
+			stats.update(cuts=0, left=0, since=now, models={}, yielded=0)
 
 	def worker():
 		parked = []  # (deadline, request): those for a model not served yet (MODEL_WAIT); they hold no other back
@@ -373,6 +385,14 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 					pending.append(requests.get(timeout=max(0.0, deadline - time.monotonic())) if BATCH_WAIT else requests.get_nowait())
 				except queue.Empty:
 					break
+			if YIELD_FILE and pending and yielding():  # (the trainer's update: the batch held for more requests, up to YIELD_WAIT)
+				until = time.monotonic() + YIELD_WAIT
+				while len(pending) < MAX_BATCH:
+					try:
+						pending.append(requests.get(timeout=max(0.0, until - time.monotonic())))
+					except queue.Empty:
+						break
+				stats["yielded"] = stats.get("yielded", 0) + 1
 			while DRAIN and pending and len(pending) < MAX_BATCH:  # (the drain rule: on until the queue stays empty DRAIN seconds)
 				try:
 					pending.append(requests.get(timeout=DRAIN))

@@ -4353,16 +4353,42 @@ class CampaignLearner:
 		running average its credit), which keeps a share of those games for the critic; then the critic's update on the NK2
 		take and them (as critic_mix) when the take is in. The share's schedule after the policy's update."""
 		CampaignLearner._joint_memory_line(self, "before the policy's update", empty=True)
-		ran = CampaignLearner._step(self, epoch, half="policy")
+		if self.ready():  # (the update's games are in: the server gives way while its steps run, ALPHA_INFERENCE_YIELD_FILE)
+			with CampaignLearner._yield_flag(self):
+				ran = CampaignLearner._step(self, epoch, half="policy")
+		else:
+			ran = CampaignLearner._step(self, epoch, half="policy")
 		if ran:
 			CampaignLearner._joint_memory_line(self, "after the policy's update")
 			CampaignLearner._joint_schedule(self)
 		if getattr(self, "joint_stash_groups", None) and CampaignLearner.critic_ready(self) and not getattr(self.config, "joint_critic_off", False):
 			CampaignLearner._joint_release_policy_graphs(self)
 			CampaignLearner._joint_memory_line(self, "before the critic's update")
-			if CampaignLearner._critic_step(self, epoch):
+			with CampaignLearner._yield_flag(self):
+				critic_ran = CampaignLearner._critic_step(self, epoch)
+			if critic_ran:
 				CampaignLearner._joint_memory_line(self, "after the critic's update")
 		return ran
+
+	def _yield_flag(self):
+		"""(e5 2026-11-24 16:20) the inference server's yield file present while this block runs (an update's work), when
+		ALPHA_INFERENCE_YIELD_FILE names one; nothing otherwise."""
+		import contextlib
+
+		path = os.environ.get("ALPHA_INFERENCE_YIELD_FILE", "")
+
+		@contextlib.contextmanager
+		def flag():
+			if not path:
+				yield
+				return
+			try:
+				Path(path).touch()
+				yield
+			finally:
+				Path(path).unlink(missing_ok=True)
+
+		return flag()
 
 	def _joint_memory_line(self, when, empty=False):
 		"""(joint_mix, e5 2026-11-24 12:00) the card's memory at a hand-over between the two updates: this process's
