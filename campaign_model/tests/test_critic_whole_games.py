@@ -5,6 +5,7 @@ import copy
 import dataclasses
 
 import numpy as np
+import pytest
 import torch
 
 from campaign_model.config import CampaignConfig
@@ -68,13 +69,13 @@ def run(cfg, pool, critic):
 	return opt.kept, metrics
 
 
-def test_whole_game_steps_sum_to_one_step_over_every_game():
+def test_equal_games_steps_sum_to_one_step_over_every_game():
 	from campaign_model.critic_store import assemble
 
 	groups = groups_of(games=4)
 	pool = assemble(groups, rng=np.random.default_rng(0))
 	trained = len(pool["train"])
-	base = dict(**SMALL, critic_net=True, critic_batch=4, critic_days=DAYS, grad_clip=1e9, critic_whole_games=True)
+	base = dict(**SMALL, critic_net=True, critic_batch=4, critic_days=DAYS, grad_clip=1e9, critic_whole_games=True, critic_game_equal_weight=True)
 	torch.manual_seed(2)
 	critic = Critic(**critic_kwargs(CampaignConfig(**base), model_kwargs(CampaignConfig(**base))))
 	split, m_split = run(CampaignConfig(**base, critic_step_rows=max(1, trained // 2)), pool, critic)
@@ -102,14 +103,15 @@ def test_a_critic_mark_resets_the_critics_adam_alone():
 	assert learner.optimizer is policy_opt and learner.lr_scale == 0.5 and learner.critic_optimizer is not critic_opt and learner.optimizers_reset == "critic:whole1"
 
 
-def test_an_out_of_memory_chunk_is_halved_by_games_and_the_step_is_the_same(monkeypatch):
+@pytest.mark.parametrize("equal", [False, True])
+def test_an_out_of_memory_chunk_is_halved_and_the_step_is_the_same(monkeypatch, equal):
 	"""(e5 16:38, item 3) a chunk out of the GPU's memory is retried as two halves of whole games inside the same step:
 	the step's gradient as without the fault."""
 	from campaign_model import train as train_mod
 	from campaign_model.critic_store import assemble
 
 	pool = assemble(groups_of(games=4), rng=np.random.default_rng(0))
-	base = dict(**SMALL, critic_net=True, critic_batch=10**6, critic_days=DAYS, grad_clip=1e9, critic_whole_games=True, critic_step_rows=10**6)
+	base = dict(**SMALL, critic_net=True, critic_batch=10**6, critic_days=DAYS, grad_clip=1e9, critic_whole_games=True, critic_step_rows=10**6, critic_game_equal_weight=equal)
 	torch.manual_seed(2)
 	critic = Critic(**critic_kwargs(CampaignConfig(**base), model_kwargs(CampaignConfig(**base))))
 	clean, _ = run(CampaignConfig(**base), pool, critic)
@@ -126,3 +128,56 @@ def test_an_out_of_memory_chunk_is_halved_by_games_and_the_step_is_the_same(monk
 	faulted, m = run(CampaignConfig(**base), pool, critic)
 	assert m["test_oom_retries"] == 1
 	assert len(faulted) == len(clean) == 1 and float((faulted[0] - clean[0]).norm() / clean[0].norm()) < 1e-5
+
+
+def test_rows_weighted_a_step_in_chunks_is_the_step_at_once_and_every_row_once():
+	"""(e5 16:54: whole games a step, each row as today) a step's chunks, each at the step's known counts, accumulate to the
+	gradient of the step's loss on all its rows at once; every row once, every game in one step; the row weights 1.0."""
+	from campaign_model.critic_store import assemble
+
+	pool = assemble(groups_of(games=4), rng=np.random.default_rng(0))
+	trained = len(pool["train"])
+	base = dict(**SMALL, critic_net=True, critic_days=DAYS, grad_clip=1e9, critic_whole_games=True, critic_step_rows=10**6)
+	torch.manual_seed(2)
+	critic = Critic(**critic_kwargs(CampaignConfig(**base), model_kwargs(CampaignConfig(**base))))
+	chunked, m_chunked = run(CampaignConfig(**base, critic_batch=5), pool, critic)
+	once, m_once = run(CampaignConfig(**base, critic_batch=10**6), pool, critic)
+	assert len(chunked) == len(once) == 1 and m_chunked["critic_whole_row_weight_max"] == 1.0
+	assert m_chunked["critic_rows_pool"] == m_once["critic_rows_pool"] == trained
+	assert float((chunked[0] - once[0]).norm() / once[0].norm()) < 1e-5
+	split, m_split = run(CampaignConfig(**{**base, "critic_step_rows": max(1, trained // 2)}, critic_batch=5), pool, critic)
+	assert len(split) == 2 and sum(m_split["critic_whole_games_steps"]) == 4 and m_split["critic_rows_pool"] == trained
+	shares = [rows / trained for rows in (trained // 2, trained - trained // 2)]  # (this fixture: every head known on the same share of each step's rows, so exact)
+	total = sum(w * g for w, g in zip(shares, split))
+	assert float((total - once[0]).norm() / once[0].norm()) < 1e-5
+
+
+def test_off_the_take_is_todays_bit_for_bit():
+	"""critic_whole_games off: train_critic's steps as before the switch existed (the same seeds, the same gradients)."""
+	from campaign_model.critic_store import assemble
+
+	pool = assemble(groups_of(games=3), rng=np.random.default_rng(0))
+	base = dict(**SMALL, critic_net=True, critic_batch=4, critic_days=DAYS, grad_clip=1e9)
+	torch.manual_seed(2)
+	critic = Critic(**critic_kwargs(CampaignConfig(**base), model_kwargs(CampaignConfig(**base))))
+	a, _ = run(CampaignConfig(**base), pool, critic)
+	b, _ = run(CampaignConfig(**base, critic_whole_games=False, critic_game_equal_weight=True, critic_step_rows=7), pool, critic)
+	assert len(a) == len(b) > 1 and all(torch.equal(x, y) for x, y in zip(a, b))
+
+
+def test_no_game_in_two_takes_and_a_carried_buffer_holds_only_untaken_games(tmp_path):
+	"""(e5 16:54) a game take_games took is gone from the buffer for good: a second take and a buffer carried over a
+	restart (save_buffer, load_buffer) never hand it out again."""
+	from campaign_model.nk2_stream import NK2Stream
+
+	stream = NK2Stream(heldout_games=0, heldout_rows=0, floor_games=0)
+	groups = groups_of(games=6)
+	for key in sorted({g["game"] for g in groups}):
+		stream.put(key, [g for g in groups if g["game"] == key])
+	first = {g["game"] for g in stream.take_games(40)}
+	stream.save_buffer(tmp_path / "carry.pkl", 1)
+	again = NK2Stream(heldout_games=0, heldout_rows=0, floor_games=0)
+	again.load_buffer(tmp_path / "carry.pkl")
+	second = {g["game"] for g in again.take_games(10**9)}
+	assert first and second and not first & second and first | second == {g["game"] for g in groups}
+	assert not again.buffer and not again.in_buffer and again.buffer_rows == 0
