@@ -1742,6 +1742,9 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 	daily_heldout = crit.get("pool_heldout_daily")
 	if daily_heldout is not None and len(daily_heldout["decisions"]) and getattr(cm, "days", 0):  # (config.critic_days: the second held-out, every daily head)
 		read_heldout(daily_heldout, "_daily", "heldout_daily")
+	for key, own_held in (crit.get("pool_heldout_own") or {}).items():  # (stage critic_mix: each served policy's own held-out, e5 2026-11-23)
+		if own_held is not None and len(own_held["decisions"]):
+			read_heldout(own_held, f"_own_{key}", f"heldout_own_{key}")
 	if marks is not None:
 		marks("heldout")
 	cm.train()

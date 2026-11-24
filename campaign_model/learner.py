@@ -809,6 +809,16 @@ class CampaignLearner:
 			self.head_ev = state.get("head_ev", {})
 			self.value_pool, self.head_pool = state.get("value_pool"), state.get("head_pool", {})
 			self.head_var, self.head_scale_updates = state.get("head_var"), state.get("head_scale_updates", 0)
+			mix = state.get("critic_mix") or {}  # (stage 3's state: the baselines, the share, the hold crossings, the frozen policy's hash, the own held-outs)
+			self.mix_baselines, self.mix_crossings, self.mix_policy_hash = dict(mix.get("baselines", {})), int(mix.get("crossings", 0)), mix.get("policy_hash")
+			self.own_heldouts = {}
+			for key_, name_ in (mix.get("own_heldouts") or {}).items():  # (the files the held-outs were written to: the same games after a restart)
+				import pickle as _pickle
+
+				with open(self.out / name_, "rb") as f_:
+					self.own_heldouts[key_] = _pickle.load(f_)
+			if mix.get("own_share") is not None:
+				self.own_share_now = float(mix["own_share"])
 			self.policy_updates = int(state.get("policy_updates", 0))  # (the policy's own updates: the credit gate's first)
 			self.optimizers_reset = str(state.get("optimizers_reset", ""))
 			self.loss_scale, self.teacher_share = state.get("loss_scale"), state.get("teacher_share")
@@ -930,7 +940,7 @@ class CampaignLearner:
 		mark = str(getattr(config, "reset_optimizers", "") or "")
 		if mark and self.optimizers_reset != mark:  # (stage D: once a mark; the checkpoint carries it)
 			reset_optimizers(self, mark)
-		if getattr(self, "critic", None) is not None and getattr(config, "stage", "joint") == "policy" and getattr(config, "policy_body_from_critic", False) and self.policy_updates == 0:
+		if getattr(self, "critic", None) is not None and getattr(config, "stage", "joint") in ("policy", "critic_mix") and getattr(config, "policy_body_from_critic", False) and self.policy_updates == 0 and not (getattr(config, "stage", "joint") == "critic_mix" and resume and getattr(self, "mix_policy_hash", None)):
 			# (stage B, e5 for the user 2026-11-19: the policy's shared layers set to the trained critic's, link_map at the
 			# identity so the link reads 0; at the stage's start, before its first game is played and served, so the first
 			# update's old log-probabilities are the copied policy's own)
@@ -983,10 +993,10 @@ class CampaignLearner:
 		port = battle.config.remote_port  # (workers on other machines: remote.py)
 		self.own_server = server is None
 		self.server = server or InferenceServer(battle_play.SOCKET_DIR / f"campaign-{os.getpid()}.sock", device=inference_device(config.inference_device), family="campaign", model_kwargs=self.kwargs, threads=config.inference_threads, processes=config.inference_processes, tcp_port=port + remote.CAMPAIGN_PORT if port else 0)
-		if getattr(config, "stage", "joint") == "policy" and getattr(self, "policy_updates", 0) == 0 and str(getattr(config, "policy_start_record", "") or ""):
+		if getattr(config, "stage", "joint") in ("policy", "critic_mix") and getattr(self, "policy_updates", 0) == 0 and str(getattr(config, "policy_start_record", "") or "") and not getattr(self, "mix_policy_hash", None):
 			CampaignLearner._start_record_gate(self)  # (GATE R: the model as it will be served against the adopted arm's own record)
 		self.server.set_model("current", self.version, self.model)
-		if getattr(config, "stage", "joint") == "policy" and getattr(self, "policy_updates", 0) == 0:
+		if getattr(config, "stage", "joint") in ("policy", "critic_mix") and getattr(self, "policy_updates", 0) == 0:
 			CampaignLearner._served_buffers_line(self, "at the first publish")
 		if getattr(config, "stage", "joint") == "scorer":  # (the scorer served once the server is here; phase 2's arm S asks for it from the first game)
 			CampaignLearner._serve_scorer(self)
@@ -1208,17 +1218,28 @@ class CampaignLearner:
 	def waiting_decisions(self):
 		"""Decisions of the finished games no update has taken (the supply's permits keep them under `ahead` updates' worth)."""
 		with self.lock:
-			return sum(len(g.decisions) for g, _ in self.finished)
+			return sum(len(g.decisions) for g, _ in self.finished[CampaignLearner._mix_reserved(self):])
 
 	def waiting_games(self):
 		"""Finished games no update has taken (the supply's permits keep at least min_games_per_update coming)."""
 		with self.lock:
-			return len(self.finished)
+			return max(0, len(self.finished) - CampaignLearner._mix_reserved(self))
+
+	def _mix_reserved(self):
+		"""(stage critic_mix) the finished games kept for the served preset's own held-out while it is not built: not
+		waiting for an update, so the permits keep games coming (the Mac dry run of 2026-11-24 00:20: two games in, the
+		held-out wanting three, no permit). 0 in every other stage."""
+		if getattr(self.config, "stage", "joint") != "critic_mix":
+			return 0
+		key = str(getattr(self.config, "prior_preset", "") or "")
+		return int(getattr(self.config, "critic_own_heldout_games", 12)) if key not in getattr(self, "own_heldouts", {}) else 0
 
 	def ready(self):
 		"""Whether an update's games are in (what _take would take); campaign.stage "critic": the NK2 stream's take."""
 		if bool(getattr(self.config, "scorer_eval_only", False)):  # (the eval-only line: no take; its tick (_eval_only_tick) waits by itself)
 			return True
+		if getattr(self.config, "stage", "joint") == "critic_mix":  # (stage 3: the NK2 take and our own games)
+			return CampaignLearner._mix_ready(self)
 		if nk2_only(self.config):  # (stage "scorer" too: the same take)
 			return CampaignLearner.critic_ready(self)
 		with self.lock:
@@ -1333,7 +1354,7 @@ class CampaignLearner:
 
 	def _step(self, epoch):
 		"""One update if its games are in (the battle learner calls this between its updates); True if it ran."""
-		if getattr(self.config, "stage", "joint") == "critic":  # (the critic alone on the NK2 stream: _critic_step)
+		if getattr(self.config, "stage", "joint") in ("critic", "critic_mix"):  # (the critic alone on the NK2 stream: _critic_step; critic_mix: + our own games)
 			return CampaignLearner._critic_step(self, epoch)
 		if getattr(self.config, "stage", "joint") == "scorer":  # (the move scorer on the NK2 stream's pairs: _scorer_step)
 			return CampaignLearner._scorer_step(self, epoch)
@@ -3453,7 +3474,17 @@ class CampaignLearner:
 		CampaignLearner._unit_rule(self)
 		set_advice_prior(self.critic.body, self.config, self.version)
 		mirror_empire(self.critic.body, self.model)
+		if getattr(self.config, "stage", "joint") == "critic_mix" and not CampaignLearner._mix_ready(self):
+			return False
 		groups = self.nk2_stream.take(int(self.config.nk2_rows), keep_floor=True)
+		mix_line = None
+		if getattr(self.config, "stage", "joint") == "critic_mix" and groups:  # (stage 3: our own games' groups beside the NK2 take, sized by it)
+			CampaignLearner._policy_frozen_check(self)
+			own, mix_line = CampaignLearner._mix_own_take(self, groups)
+			from .scorer import critic_hash
+
+			self.mix_hash_before = critic_hash(self.critic)  # (the critic's hash before this update's steps, its floor buffer as the run's: the readings' check that it moved)
+			groups = groups + own
 		pool = assemble(groups) if groups else None
 		if pool is None:
 			return False
@@ -3461,11 +3492,14 @@ class CampaignLearner:
 			self.nk2_heldout_batch = assemble(self.nk2_stream.heldout, rng=np.random.default_rng(0))
 		self.critic_oom = getattr(self, "critic_oom", None) or {"retries": 0}
 		due = CampaignLearner.heldout_due(self)  # (config.critic_heldout_old_every: the OLD held-out read every Nth update; the daily one, the rule's, every update)
+		if getattr(self.config, "stage", "joint") == "critic_mix" and "nk2" not in getattr(self, "mix_baselines", {}):  # (stage 3: the hold rule's baseline is the first update's reading, before its steps: read then whatever the cadence)
+			due = True
 		pace = CampaignLearner.pacer(self)  # (config.critic_pace: None, or a short sleep after each read chunk and each step)
 		every = max(1, int(getattr(self.config, "critic_stream_reading_every", 1) or 1))
 		crit = {"pace": pace, "stream_reading": (self.version + 1) % every == 0,  # (config.critic_stream_reading_every: the stream's before-step reading this update)
 			"module": self.critic, "optimizer": self.critic_optimizer, "pool": pool, "pool_heldout": self.nk2_heldout_batch if due else None,
-			"pool_heldout_daily": CampaignLearner.daily_heldout_batch(self), "oom": self.critic_oom, **CampaignLearner.belly_inputs(self)}
+			"pool_heldout_daily": CampaignLearner.daily_heldout_batch(self), "oom": self.critic_oom, **CampaignLearner.belly_inputs(self),
+			"pool_heldout_own": getattr(self, "own_heldout_batches", None) if getattr(self.config, "stage", "joint") == "critic_mix" else None}
 		updates = getattr(self, "head_scale_updates", 0)
 		scale = None
 		if getattr(self.config, "head_scale", False):
@@ -3485,6 +3519,9 @@ class CampaignLearner:
 
 		try:
 			metrics = train_critic(self.critic, crit, self.config, none, *([None] * 12), lambda chunks: iter(()), None, self.device, head_scale=scale, marks=mark)
+			if mix_line is not None:  # (stage 3: the take's line, the held-outs against their baselines, the hold rule)
+				print(f"campaign: stage critic_mix take (version {self.version + 1}): {mix_line}", flush=True)
+				CampaignLearner._mix_readings(self, metrics)
 		except torch.OutOfMemoryError as error:  # (its rows were taken: used once, never again)
 			card.stop()
 			torch.cuda.empty_cache()
@@ -3697,14 +3734,14 @@ class CampaignLearner:
 			return False
 		if stream.heldout is None or stream.buffer_size() < float(getattr(self.config, "nk2_buffer_cap_games", 300)) or (getattr(self.config, "nk2_heldout_fresh", False) and stream.daily_heldout is None):  # (the fresh held-out fills from new games over the cap)
 			return True
-		return nk2_only(self.config) and not CampaignLearner.critic_ready(self)
+		return (nk2_only(self.config) or getattr(self.config, "stage", "joint") == "critic_mix") and not CampaignLearner.critic_ready(self)  # (stage 3 too: the same take; the Mac dry run of 2026-11-24 00:50 parked at the cap below a take)
 
 	def _save(self, path):
 		from battle_model.train import save_atomically  # (whole or not at all: the run resumes from it)
 
 		state = {key: value.detach().cpu() for key, value in self.model.state_dict().items()}
 		optimizer = {} if self.worker else {"optimizer": self.optimizer.state_dict()}  # (the process's is in checkpoint_latest.pt)
-		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "policy_updates": int(getattr(self, "policy_updates", 0)), "optimizers_reset": str(getattr(self, "optimizers_reset", "")), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "belly_pool": getattr(self, "belly_pool", None), "belly_ev": getattr(self, "belly_ev", None), "belly_trust_ema": getattr(self, "belly_trust_ema", None), "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {})),
+		save_atomically({"model": state, **optimizer, "version": self.version, "lr_scale": self.lr_scale, "teacher_weight": self.teacher_weight, "games_used": self.games_used, "value_ev": self.value_ev, "credit_evidence": self.credit_evidence, "end_evidence": getattr(self, "end_evidence", {}), "segment_evidence": getattr(self, "segment_evidence", [{}, {}, {}]), "type_evidence": getattr(self, "type_evidence", {}), "segment_k": getattr(self, "segment_k", (0.0, 0.0)), "head_ev": self.head_ev, "value_pool": self.value_pool, "head_pool": self.head_pool, "head_var": getattr(self, "head_var", None), "head_scale_updates": getattr(self, "head_scale_updates", 0), "critic_mix": {"baselines": getattr(self, "mix_baselines", {}), "crossings": getattr(self, "mix_crossings", 0), "policy_hash": getattr(self, "mix_policy_hash", None), "own_heldouts": {k: f"own_heldout_{k or 'none'}.pkl" for k in getattr(self, "own_heldouts", {})}, "own_share": getattr(self, "own_share_now", None)}, "policy_updates": int(getattr(self, "policy_updates", 0)), "optimizers_reset": str(getattr(self, "optimizers_reset", "")), "loss_scale": getattr(self, "loss_scale", None), "teacher_share": getattr(self, "teacher_share", None), "trust_ema": self.trust_ema, "belly_pool": getattr(self, "belly_pool", None), "belly_ev": getattr(self, "belly_ev", None), "belly_trust_ema": getattr(self, "belly_trust_ema", None), "head_residual": self.head_residual, "head_var_slow": self.head_var_slow, "head_residual_updates": self.head_residual_updates, "head_weights_frozen": getattr(self, "head_weights_frozen", None), "grad_clips": self.grad_clips, "clip_samples": self.clip_samples, "gather_ramp_start": self.gather_ramp_start, "valve": self.valve, "model_kwargs": self.kwargs, **({"critic": {k: v.detach().cpu() for k, v in self.critic.state_dict().items()}, "critic_optimizer": self.critic_optimizer.state_dict(), "critic_kwargs": self.critic_kwargs, "critic_own_weight": float(getattr(self, "critic_own_weight", 1.0)), "step_counts": dict(getattr(self, "step_counts", {})),
 			"belly_rule": self.belly_rule.state() if getattr(self, "belly_rule", None) is not None else None} if getattr(self, "critic", None) is not None else {}),
 			**({"scorer": {k: v.detach().cpu() for k, v in self.scorer.state_dict().items()}, "scorer_optimizer": self.scorer_optimizer.state_dict(), "scorer_entry_optimizer": self.scorer_entry_optimizer.state_dict() if getattr(self, "scorer_entry_optimizer", None) is not None else None, "scorer_scales": self.scorer_scales.state(), "scorer_updates": int(self.scorer_updates), "scorer_type_counts": dict(getattr(self, "scorer_type_counts", {})), "scorer_ema": self.scorer_ema.state() if getattr(self, "scorer_ema", None) is not None else getattr(self, "scorer_ema_state", None), "scorer_arm": getattr(self, "scorer_arm", None), "scorer_arm_games_seen": getattr(self, "scorer_arm_games_seen", None), "scorer_arm_fallback": getattr(self, "scorer_arm_fallback", 0), "scorer_eval_state": getattr(self, "scorer_eval_state", None), "scorer_phase": getattr(self, "scorer_phase", None), "scorer_arm_regime": str(getattr(self.config, "scorer_arm_regime", "") or ""), "scorer_targets_version": __import__("campaign_model.scorer", fromlist=["TARGETS_VERSION"]).TARGETS_VERSION} if getattr(self, "scorer", None) is not None else {})}, path)
 
@@ -3847,6 +3884,144 @@ class CampaignLearner:
 
 			print(f"campaign: FAILURE: the progress tab's reading ({type(error).__name__}: {str(error)[:200]}; at {traceback.format_exc().strip().splitlines()[-3].strip()[:160]})", flush=True)
 
+	def _mix_ready(self):
+		"""(stage critic_mix) an update's inputs in: the NK2 stream's take (critic_ready) and our own finished games for the
+		own held-out (while it is not built) plus at least one game for the update."""
+		if not CampaignLearner.critic_ready(self):
+			return False
+		need = CampaignLearner._mix_want(self) + CampaignLearner._mix_reserved(self)
+		with self.lock:
+			return len(self.finished) >= need
+
+	def _mix_want(self):
+		"""(stage critic_mix) our games the next update wants: max(1, round(G x share / (1 - share))), G the NK2 games of a
+		take estimated from the stream's buffer (config.nk2_rows over its mean trained rows a game): the update waits for
+		them (the Mac dry run of 2026-11-24: v1915 took 1 of 2 wanted, the share by games fell to 0.05)."""
+		stream = self.nk2_stream
+		with stream.lock:
+			per_game = float(np.mean(stream.group_counts)) * stream.buffer_rows / len(stream.buffer) if stream.buffer and stream.group_counts else 0.0
+		share = float(getattr(self, "own_share_now", getattr(self.config, "critic_own_game_share", 0.10)))
+		games = int(self.config.nk2_rows) / per_game if per_game > 0 else 0.0
+		return max(1, int(round(games * share / max(1e-6, 1.0 - share))))
+
+	def _mix_own_groups(self, games, seed):
+		"""Our own finished games as the critic store's groups (critic_store.game_groups: one a game-day, one decision a
+		player-day), their inputs restored from the spool; the games unspooled."""
+		from .critic_store import game_groups
+
+		rng = np.random.default_rng(seed)
+		out = []
+		for i, (game, _) in enumerate(games):
+			getattr(self, "label_futures", {}).pop(id(game), None)
+			if not restore_inputs(game):
+				continue
+			game.decisions = usable(game.decisions)
+			out.append(game_groups(game, f"own{self.version}-{i}", self.config, self.empire, rng=rng))
+		unspool(game for game, _ in games)
+		return out
+
+	def _mix_own_take(self, nk2_groups):
+		"""(stage critic_mix, e5 for the user 2026-11-23 21:28-21:42) our own games for this update, sized by the NK2 take:
+		G = the NK2 games in it (nk2_rows trained rows, stage A's step), own = max(1, round(G x share / (1 - share)))
+		(config.critic_own_game_share; 0.10: one game in ten), the oldest finished first; each own game's trained rows
+		capped at the NK2 take's mean a game (its groups drawn down at random), so a long self-play game cannot weigh more
+		than an NK2 one. The own held-out first: the served policy's first critic_own_heldout_games games, never trained
+		on, kept a preset (own_heldouts: a new policy, a new held-out; the old ones still read). Returns (groups, line)."""
+		import pickle
+
+		from .critic_store import assemble
+
+		key = str(getattr(self.config, "prior_preset", "") or "")
+		heldouts = self.own_heldouts = getattr(self, "own_heldouts", {})
+		if key not in heldouts:
+			k = int(getattr(self.config, "critic_own_heldout_games", 12))
+			with self.lock:
+				games, self.finished = self.finished[:k], self.finished[k:]
+			groups = [g for per in CampaignLearner._mix_own_groups(self, games, seed=12345) for g in per]
+			heldouts[key] = {"groups": groups, "games": len(games)}
+			with open(self.out / f"own_heldout_{key or 'none'}.pkl", "wb") as f:
+				pickle.dump(heldouts[key], f, protocol=pickle.HIGHEST_PROTOCOL)
+			print(f"campaign: stage critic_mix: the own held-out of preset {key or 'none'}: {len(games)} games, {len(groups)} groups, {sum(g['trained'] for g in groups)} rows; never trained on (own_heldout_{key or 'none'}.pkl)", flush=True)
+		self.own_heldout_batches = {p: assemble(h["groups"], rng=np.random.default_rng(0)) for p, h in heldouts.items() if h["groups"]}
+		touched = len({g["game"] for g in nk2_groups})
+		nk2_rows = sum(g["trained"] for g in nk2_groups)
+		with self.nk2_stream.lock:  # (a whole NK2 game's trained rows: its groups, the stream's mean a game, at the take's mean rows a group)
+			groups_a_game = float(np.mean(self.nk2_stream.group_counts)) if self.nk2_stream.group_counts else 1.0
+		rows_a_game = groups_a_game * nk2_rows / max(1, len(nk2_groups))
+		nk2_games = nk2_rows / max(1e-6, rows_a_game)  # (G in whole games: a take draws groups across partly taken games, so the games it touches overstate it; the Mac dry run of 2026-11-24 01:15: 200 rows, 12 games' worth, 19 touched)
+		share = float(getattr(self, "own_share_now", getattr(self.config, "critic_own_game_share", 0.10)))
+		want = max(1, int(round(nk2_games * share / max(1e-6, 1.0 - share))))
+		with self.lock:
+			games, self.finished = self.finished[:want], self.finished[want:]
+		cap = rows_a_game
+		rng = np.random.default_rng(self.version)
+		own, capped = [], 0
+		for per in CampaignLearner._mix_own_groups(self, games, seed=self.version):
+			rows = sum(g["trained"] for g in per)
+			if rows > cap:
+				capped += 1
+				keep = []
+				for i in rng.permutation(len(per)):
+					if sum(g["trained"] for g in keep) + per[i]["trained"] > cap:
+						continue
+					keep.append(per[i])
+				per = keep
+			own += per
+		own_rows = sum(g["trained"] for g in own)
+		line = f"G {nk2_games:.1f} NK2 games' worth ({nk2_rows} rows, {rows_a_game:.0f} a game; {touched} games touched), own {len(games)} games of {want} wanted at share {share:.2f} ({own_rows} rows, {capped} capped at {cap:.0f} a game); our games' weight share {own_rows / max(1, own_rows + nk2_rows):.3f}"
+		return own, line
+
+	def _mix_readings(self, metrics):
+		"""(stage critic_mix) the held-outs' seven-output unexplained against their baselines (the first update's reading,
+		taken before its steps: the critic as it stood), and the hold rule (e5, 2026-11-23 21:28): the NK2 held-out 0.02
+		over its baseline halves our games' share; a second crossing stops the stage. The baselines are kept in the
+		checkpoint; a preset's own held-out gets its baseline at its first reading."""
+		base = self.mix_baselines = getattr(self, "mix_baselines", {})
+		nk2 = metrics.get("critic_unexplained_pool_heldout", float("nan"))
+		if "nk2" not in base and nk2 == nk2:
+			base["nk2"] = nk2
+		daily = metrics.get("critic_unexplained_pool_heldout_daily", float("nan"))
+		if "nk2_daily" not in base and daily == daily:
+			base["nk2_daily"] = daily
+		parts = [f"NK2 held-out {nk2:.4f} (baseline {base.get('nk2', float('nan')):.4f}, {nk2 - base.get('nk2', float('nan')):+.4f})" if nk2 == nk2 else "NK2 held-out not read this update (critic_heldout_old_every): the hold rule not judged",
+			f"NK2 daily held-out {daily:.4f} (baseline {base.get('nk2_daily', float('nan')):.4f}, {daily - base.get('nk2_daily', float('nan')):+.4f}; a reading, not the rule's)"]
+		for key, value in sorted((k[len("critic_unexplained_pool_heldout_own_"):], v) for k, v in metrics.items() if k.startswith("critic_unexplained_pool_heldout_own_")):
+			if f"own_{key}" not in base and value == value:
+				base[f"own_{key}"] = value
+			parts.append(f"own held-out {key} {value:.4f} (baseline {base.get(f'own_{key}', float('nan')):.4f}, {value - base.get(f'own_{key}', float('nan')):+.4f})")
+		crossings = self.mix_crossings = getattr(self, "mix_crossings", 0)
+		share = float(getattr(self, "own_share_now", getattr(self.config, "critic_own_game_share", 0.10)))
+		if nk2 == nk2 and nk2 > base.get("nk2", float("inf")) + 0.02 + 0.02 * crossings:
+			self.mix_crossings = crossings + 1
+			if self.mix_crossings >= 2:
+				print("campaign: stage critic_mix: " + "; ".join(parts) + f": the NK2 held-out crossed its hold line a second time: the stage stops", flush=True)
+				raise SystemExit("campaign: stage critic_mix: the hold rule's second crossing (the NK2 held-out over its baseline)")
+			self.own_share_now = share / 2
+			parts.append(f"HOLD: the NK2 held-out over its baseline + 0.02: our games' share halved to {self.own_share_now:.3f}")
+		from .scorer import critic_hash
+
+		if not getattr(self, "mix_buffers_shown", False):  # (GATE: both models' floors after the stage's first update)
+			self.mix_buffers_shown = True
+			CampaignLearner._served_buffers_line(self, f"after stage critic_mix's first update (version {self.version + 1})")
+		print("campaign: stage critic_mix readings: " + "; ".join(parts) + f"; share {float(getattr(self, 'own_share_now', share)):.3f}, hold crossings {self.mix_crossings}; the critic's hash before the update {getattr(self, 'mix_hash_before', None)}, after {critic_hash(self.critic)}", flush=True)
+		for k, v in base.items():
+			self.writer.add_scalar(f"critic_mix/baseline_{k}", v, self.version)
+		self.writer.add_scalar("critic_mix/own_share", float(getattr(self, "own_share_now", share)), self.version)
+
+	def _policy_frozen_check(self):
+		"""(stage critic_mix) the served policy must not move: its whole state's hash, taken at the first update, asserted at
+		every later one."""
+		from . import heads_only
+
+		names = [n for n, _ in self.model.named_parameters()]
+		h = heads_only.tensors_hash(self.model.state_dict(), names)
+		first = getattr(self, "mix_policy_hash", None)
+		if first is None:
+			self.mix_policy_hash = h
+			print(f"campaign: stage critic_mix: the frozen policy's hash {h} ({len(names)} tensors)", flush=True)
+		elif h != first:
+			raise SystemExit(f"campaign: stage critic_mix: the frozen policy moved (hash {h} against {first})")
+
 	def _served_model(self):
 		"""A fresh CPU model loaded from the policy's state, as an inference server loads it (GATE R's, the buffers' line)."""
 		from .model import build_model
@@ -3866,7 +4041,9 @@ class CampaignLearner:
 			bufs = {n: b for n, b in f.named_buffers() if b.numel() == 1}
 			order = sorted(bufs, key=lambda n: (n != "phi_stock_floor", n))
 			on = [n for n, v in zip(SWITCHES, f.switches.tolist()) if v] if hasattr(f, "switches") else []
-			print(f"campaign: the served model's buffers {when}: " + ", ".join(f"{n} {float(bufs[n]):.4g}" for n in order) + f"; config's stock floor {getattr(self.config, 'phi_stock_floor', float('nan'))}; switches on: {', '.join(on) or 'none'}", flush=True)
+			critic_floor = getattr(getattr(getattr(getattr(self, "critic", None), "body", None), "features", None), "phi_stock_floor", None)
+			critic_part = f"; the critic's stock floor {float(critic_floor):.4g}" if critic_floor is not None else ""
+			print(f"campaign: the served model's buffers {when}: " + ", ".join(f"{n} {float(bufs[n]):.4g}" for n in order) + f"; config's stock floor {getattr(self.config, 'phi_stock_floor', float('nan'))}{critic_part}; switches on: {', '.join(on) or 'none'}", flush=True)
 		except Exception as error:  # noqa: BLE001 (a reading)
 			print(f"campaign: FAILURE: the served buffers' line ({type(error).__name__}: {str(error)[:200]})", flush=True)
 

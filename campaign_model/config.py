@@ -460,6 +460,11 @@ class CampaignConfig:
 	# critic frozen; "critic_own", the critic alone on our policy's games (the policy plays, frozen: no policy step);
 	# "joint", today's update
 	stage: str = "joint"
+	# Stage 3, "critic_mix" (e5 for the user, 2026-11-23 21:28-21:42): the critic alone on stage A's NK2 take (nk2_rows a
+	# step) plus our frozen policy's own games, one game in ten by games (critic_own_game_share, rising only on e5's word),
+	# each capped at the NK2 take's rows a game; the served policy's first critic_own_heldout_games games its own held-out
+	critic_own_game_share: float = 0.10
+	critic_own_heldout_games: int = 12
 	# The move scorer, step 1.2 (campaign.stage "scorer", scorer.py; the user via e5, 2026-11-22 13:19): its own Adam at
 	# scorer_lr over the scorer and the policy-side tensors its loss reaches (the critic's body as copied, frozen),
 	# scorer_passes over each update's pairs in minibatches of critic_batch pairs, scorer_micro pairs a backward
