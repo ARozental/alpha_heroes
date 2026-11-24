@@ -4321,8 +4321,26 @@ class CampaignLearner:
 		if ran:
 			CampaignLearner._joint_schedule(self)
 		if getattr(self, "joint_stash_groups", None) and CampaignLearner.critic_ready(self):
+			CampaignLearner._joint_release_policy_graphs(self)
 			CampaignLearner._critic_step(self, epoch)
 		return ran
+
+	def _joint_release_policy_graphs(self):
+		"""(joint_mix) the policy update's recorded CUDA graphs let go before the critic's update (its next update records
+		them again): both halves' graphs together are over cuda_memory_fraction's cap (joint10m's first critic update,
+		2026-11-24 11:57: out of memory, 14.19 GiB of 22.06 in the graphs' private pools); each alone fits as in stages 2 and 3."""
+		names = [n for n in list(self.model.__dict__) if n == "_graphs" or n == "_nkp_graph" or n.startswith("_step_graph")]
+		if not names or getattr(getattr(self, "device", None), "type", None) != "cuda":
+			return
+		with self.model_lock:
+			torch.cuda.synchronize()
+			for n in names:
+				self.model.__dict__.pop(n, None)
+			import gc
+
+			gc.collect()
+			torch.cuda.empty_cache()
+		print(f"campaign: stage joint_mix: the policy's graphs released before the critic's update ({', '.join(names)}); the card's reserve now {torch.cuda.memory_reserved() / 2**30:.2f} GiB", flush=True)
 
 	def _joint_schedule(self):
 		"""Our games' share +critic_own_share_step every critic_own_share_every policy updates while the NK2 held-out's last
