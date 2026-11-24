@@ -476,6 +476,7 @@ class CampaignConfig:
 	critic_own_share_max: float = 0.50
 	critic_ema_decay: float = 0.98
 	critic_own_heldout_roll_every: int = 100
+	mix_readings_shift: str = ""  # (dry runs only: comma-separated shifts added to the NK2 held-out's successive readings, the hold rule's test; "": none)
 	# The day-1 opening (the user 2026-11-24 09:4x, e5's design; arm NCO): our clients offer HIRE with our hero visiting the
 	# town (the swap into the garrison, the hire, every level 1-2 creature the gold pays for into the new hero, the exchange
 	# loop on the pair) and a garrison hero's MOVE / TRAVEL (the swap first): ALPHA_MAP_OPENING (play.window_settings).

@@ -4023,6 +4023,13 @@ class CampaignLearner:
 		checkpoint; a preset's own held-out gets its baseline at its first reading."""
 		base = self.mix_baselines = getattr(self, "mix_baselines", {})
 		nk2 = metrics.get("critic_unexplained_pool_heldout", float("nan"))
+		shifts = [float(v) for v in str(getattr(self.config, "mix_readings_shift", "") or "").split(",") if v.strip()]
+		if shifts and nk2 == nk2:  # (config.mix_readings_shift, dry runs only: made-up readings for the hold rule, one a reading of this process)
+			i = self.mix_shift_index = getattr(self, "mix_shift_index", 0)
+			self.mix_shift_index = i + 1
+			if i < len(shifts):
+				nk2 = nk2 + shifts[i]
+				print(f"campaign: DRY RUN: the NK2 held-out's reading shifted by {shifts[i]:+.3f} (config.mix_readings_shift, reading {i})", flush=True)
 		if "nk2" not in base and nk2 == nk2:
 			base["nk2"] = nk2
 		daily = metrics.get("critic_unexplained_pool_heldout_daily", float("nan"))
