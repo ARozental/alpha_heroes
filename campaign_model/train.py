@@ -1105,7 +1105,7 @@ def micro_loss(out, batch, config, foresight_config=None, split=False, privilege
 	if "aux_type" in out and "fs:aux" in batch:
 		from .aux_head import aux_of
 
-		answered = (batch["action"] >= 0).float()
+		answered = (batch["action"] >= 0).float() * batch["game_w"] if "game_w" in batch else (batch["action"] >= 0).float()  # (config.game_equal_weight: each game equal)
 		error = ((aux_of(out, batch["action"], batch["index"]).float() - batch["fs:aux"].float()) ** 2).sum(dim=-1)
 		loss = loss + batch["share"] * (error * answered).sum() / answered.sum().clamp(min=1.0)
 	# nk_predict's head (config.nk_predict_weight; stage 1: nothing reads it): its loss on the blind pass's rows (model_v2.
@@ -3529,6 +3529,8 @@ def ppo_update(
 					"keep": keep, "advantage": advantage[sub], **({"adv_target": adv_target[sub]} if adv_target is not None else {}), "credited": credited_f[sub], "targets": targets_t[sub], "share_valid": share_valid[sub], "anchor": anchor_safe[sub],
 					"count_credit": counts["credit"], "count_keep": counts["keep"], "count_share": counts["share"], "share": shares.setdefault(share, torch.full((), share, device=device)),
 				}
+				if by_game and getattr(config, "game_equal_weight", False) and foresight_t is not None and "aux" in foresight_t:
+					batch["game_w"] = game_weight_t[first + part[0] : first + part[-1] + 1]  # (the auxiliary head's loss at each game's equal weight too)
 				if growth is not None:
 					batch.update(growth=growth_t[sub], growth_valid=growth_valid[sub], count_growth=counts["growth"])
 				if end is not None:

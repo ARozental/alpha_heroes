@@ -333,13 +333,14 @@ def reset_optimizers(learner, mark):
 	from .train import make_optimizer
 
 	learner.optimizer = make_optimizer(learner.model, learner.config)
-	if getattr(learner, "critic", None) is not None:
+	policy_only = mark.startswith("policy:")  # (e5 for the user, 2026-11-24 12:54: the policy's alone at the batch-by-game switch; the critic's and the auxiliary head's carried)
+	if getattr(learner, "critic", None) is not None and not policy_only:
 		from .critic import critic_optimizer
 
 		learner.critic_optimizer = critic_optimizer(learner.critic, learner.config)
 	learner.lr_scale = 1.0
 	learner.optimizers_reset = mark
-	print(f"campaign: the optimizers reset ({mark}): both networks' Adam moments fresh, lr_scale 1", flush=True)
+	print(f"campaign: the optimizers reset ({mark}): " + ("the policy's Adam moments fresh (the critic's and the auxiliary head's carried)" if policy_only else "both networks' Adam moments fresh") + ", lr_scale 1", flush=True)
 
 
 def body_from_policy(critic, policy):

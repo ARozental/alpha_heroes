@@ -126,3 +126,15 @@ def test_the_grad_split_probe_reads_two_cosines():
 	x, streams, start, decisions, targets, advantages = fixture()
 	_, metrics, _ = run(16, x, streams, start, decisions, targets, advantages, grad_split_probe=True)
 	assert metrics["steps"] == 3
+
+
+def test_a_policy_mark_resets_the_policys_adam_alone():
+	from types import SimpleNamespace
+
+	from campaign_model.learner import reset_optimizers
+
+	model = CampaignModelV2(dim=32, cell_dim=8, layers=1)
+	critic_opt = object()
+	learner = SimpleNamespace(model=model, config=CampaignConfig(model_architecture="v2"), critic=object(), critic_optimizer=critic_opt, optimizer=None, lr_scale=0.5, optimizers_reset="")
+	reset_optimizers(learner, "policy:bygame1")
+	assert learner.critic_optimizer is critic_opt and learner.optimizer is not None and learner.lr_scale == 1.0 and learner.optimizers_reset == "policy:bygame1"
