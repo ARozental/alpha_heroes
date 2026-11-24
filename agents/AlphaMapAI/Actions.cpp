@@ -650,9 +650,9 @@ void AlphaMapAI::openingHire(const Entry & e)
 {
 	// (ALPHA_MAP_OPENING, the user 2026-11-24: "move first hero to garrison if it is in the castle, buy a second hero, choose
 	// a main hero, hire all creatures, give all creatures to main") as one action, every step fixed by it: our visiting hero
-	// into the garrison slot, the tavern's hero e.a hired (it arrives visiting), every level 1 and 2 creature on offer the
-	// gold left pays for into it (RECRUIT_ALL's loop, those two levels), then the exchange loop on the pair, which the model
-	// plays as a meeting (GIVE_ALL / TAKE_BEST / ARMY / ARTIFACT / END, the same cap). A failed step after the swap swaps
+	// into the garrison slot, the tavern's hero e.a hired (it arrives visiting), then the exchange loop on the pair, which the
+	// model plays as a meeting (GIVE_ALL / TAKE_BEST / ARMY / ARTIFACT / END, the same cap). Nothing bought inside it
+	// (version 2): RECRUIT_ALL_HERO buys into the hero left visiting. A failed step after the swap swaps
 	// back: no hero is ever left in the slot by a failed opening (counted, logged)
 	const auto * town = cb->getTown(e.first);
 	if(!town || !town->getVisitingHero() || town->getGarrisonHero())
@@ -683,15 +683,8 @@ void AlphaMapAI::openingHire(const Entry & e)
 			cb->swapGarrisonHero(town);
 		return;
 	}
-	for(int level = std::min<int>(std::min<int>(town->creatures.size(), N_LEVELS), 2) - 1; level >= 0; --level) // (levels 2 then 1)
-	{
-		const auto & [count, ids] = town->creatures[level];
-		if(ids.empty() || count <= 0 || !hired->getSlotFor(ids.back()).validSlot())
-			continue;
-		const int amount = std::min<int>(count, cb->getResourceAmount() / ids.back().toCreature()->getFullRecruitCost());
-		if(amount > 0)
-			cb->recruitCreatures(town, hired, ids.back(), amount, level);
-	}
+	// (version 2, the user 2026-11-24 10:0x: nothing bought inside the hire: "a buy all to the hero as the first action of
+	// the game is fine", RECRUIT_ALL_HERO into the hero the exchange leaves visiting, the main one)
 	++openingsMade;
 	exchange(first, hired->id, QueryID(-1));
 	openingExchangeDecisions += exchangeDecisionsLast;
