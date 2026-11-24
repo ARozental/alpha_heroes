@@ -251,39 +251,54 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 	graph_inputs = {}  # (family, size) -> (pinned host bytes, device bytes)
 	graph_pool = [None]  # one memory pool for all, likewise
 
+	def record(key, model, data, size):
+		"""key's CUDA graph at size (graphs[(key, size)] = (flat outputs, graph)), recorded on data padded to size."""
+		family_name, in_bytes = key[0], served[key[0]][3]
+		total = data.shape[0]
+		if (family_name, size) not in graph_inputs:
+			host = torch.empty((size, in_bytes), dtype=torch.uint8).pin_memory()
+			graph_inputs[(family_name, size)] = (host, torch.empty((size, in_bytes), dtype=torch.uint8, device=device))
+		host, on_device = graph_inputs[(family_name, size)]
+		host[:total] = torch.from_numpy(data)
+		host[total:] = host[:1]  # (the padding rows a real decision: their outputs are dropped)
+		on_device.copy_(host)
+		side = torch.cuda.Stream()
+		side.wait_stream(torch.cuda.current_stream())
+		with torch.cuda.stream(side), torch.inference_mode():
+			for _ in range(2):
+				forward_flat(family_name, model, decode_on_device(family_name, on_device), size)
+		torch.cuda.current_stream().wait_stream(side)
+		graph = torch.cuda.CUDAGraph()
+		with torch.inference_mode(), torch.cuda.graph(graph, pool=graph_pool[0]):
+			flat = forward_flat(family_name, model, decode_on_device(family_name, on_device), size)
+		graph_pool[0] = graph.pool()
+		graphs[(key, size)] = (flat, graph)
+
 	def graphed(key, model, data):
 		"""flat [N, out] on the host for the bytes data [N, in_bytes] of model key = (family, name), through its graph at
 		the next size up (recorded on first use), or None when there is none (too big, or its capture failed)."""
 		family_name, in_bytes = key[0], served[key[0]][3]
 		total = data.shape[0]
-		size = next((size for size in GRAPH_SIZES if size >= total), None)
-		graph_key = (key, size)
-		if size is None or (graph_key in graphs and graphs[graph_key] is None):
+		# (e5 2026-11-24 15:32) the size rule: a size whose recording fails is tried once more; one that still fails is
+		# served by the next larger recorded size, padded (its rows past total a real decision's), never eager
+		for size in (size for size in GRAPH_SIZES if size >= total):
+			graph_key = (key, size)
+			if graph_key not in graphs:
+				for attempt in (1, 2):
+					try:
+						record(key, model, data, size)
+						print(f"inference: the CUDA graph for {key} at {size} recorded" + (" (the second try)" if attempt == 2 else ""), flush=True)
+						break
+					except Exception as error:  # (that try's graph dropped; the second try, then the next size up)
+						graphs.pop(graph_key, None)
+						print(f"inference: no CUDA graph for {key} at {size}, try {attempt} ({type(error).__name__}: {str(error)[:200]})", flush=True)
+						torch.cuda.synchronize()
+				else:
+					graphs[graph_key] = None
+			if graphs.get(graph_key) is not None:
+				break
+		else:
 			return None
-		if graph_key not in graphs:
-			try:
-				if (family_name, size) not in graph_inputs:
-					host = torch.empty((size, in_bytes), dtype=torch.uint8).pin_memory()
-					graph_inputs[(family_name, size)] = (host, torch.empty((size, in_bytes), dtype=torch.uint8, device=device))
-				host, on_device = graph_inputs[(family_name, size)]
-				host[:total] = torch.from_numpy(data)
-				host[total:] = host[:1]  # (the padding rows a real decision: their outputs are dropped)
-				on_device.copy_(host)
-				side = torch.cuda.Stream()
-				side.wait_stream(torch.cuda.current_stream())
-				with torch.cuda.stream(side), torch.inference_mode():
-					for _ in range(2):
-						forward_flat(family_name, model, decode_on_device(family_name, on_device), size)
-				torch.cuda.current_stream().wait_stream(side)
-				graph = torch.cuda.CUDAGraph()
-				with torch.inference_mode(), torch.cuda.graph(graph, pool=graph_pool[0]):
-					flat = forward_flat(family_name, model, decode_on_device(family_name, on_device), size)
-				graph_pool[0] = graph.pool()
-				graphs[graph_key] = (flat, graph)
-			except Exception as error:  # (eager from then on, for this model and size)
-				graphs[graph_key] = None
-				print(f"inference: no CUDA graph for {key} at {size} ({type(error).__name__}: {str(error)[:200]}): eager", flush=True)
-				return None
 		flat, graph = graphs[graph_key]
 		host, on_device = graph_inputs[(family_name, size)]
 		host[:total] = torch.from_numpy(data)  # (the rows past total: an earlier batch's, real decisions)
