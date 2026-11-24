@@ -47,6 +47,11 @@ PARK_POLL = 0.02
 # Windows GPU (WSL) every submission to the GPU is a context switch away from the trainer's (2026-10-30: a server
 # answering one-decision requests as they came cost the trainer 54% of its step rate)
 BATCH_WAIT = float(os.environ.get("ALPHA_INFERENCE_BATCH_WAIT_MS", "0")) / 1000
+# (e5 for the user, 2026-11-24 14:28) the drain rule: after a batch's wait, keep taking requests until the queue has been empty
+# this long (0: off, the batch as before); and the server's own line every STATS_EVERY seconds (batches, sizes, replay ms,
+# requests left waiting at the cut, a request's wait)
+DRAIN = float(os.environ.get("ALPHA_INFERENCE_DRAIN_MS", "0")) / 1000
+STATS_EVERY = float(os.environ.get("ALPHA_INFERENCE_STATS_S", "300"))
 # Seconds a request waits for its reply before the server says so in the run's log, with what its worker is at (then
 # again every so many). 2026-11-10: of the games their stall watchdog killed (no log output for 60 s), 26 kept on the
 # PC had their AI waiting in the socket read for a reply (a client's wait has no limit), and nothing here said why
@@ -180,7 +185,7 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 				if len(payload) != decisions * in_bytes:
 					reply = struct.pack("<I", ERROR) + f"{decisions} decisions need {decisions * in_bytes} bytes, got {len(payload)}".encode()
 				else:
-					box = [None, threading.Event()]
+					box = [None, threading.Event(), time.monotonic()]  # (its arrival: the stats' wait)
 					asked = time.monotonic()
 					requests.put((family_name, name, decisions, payload, box))
 					# one request at a time per connection: the reply goes out before the next is read. A request still
@@ -293,7 +298,13 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 		model, version = models[key]
 		total = sum(decisions for _, decisions, _, _ in batch)
 		data = np.concatenate([np.frombuffer(payload, dtype=np.uint8).reshape(decisions, in_bytes) for _, decisions, payload, _ in batch])
-		outputs = graphed(key, model, data) if device.type == "cuda" else None
+		if device.type == "cuda" and total > GRAPH_SIZES[-1]:  # (e5 2026-11-24 14:31: a drained batch above the largest graph split, never eager by accident)
+			parts = [graphed(key, model, data[i : i + GRAPH_SIZES[-1]]) for i in range(0, total, GRAPH_SIZES[-1])]
+			outputs = np.concatenate(parts) if all(part is not None for part in parts) else None
+		else:
+			outputs = graphed(key, model, data) if device.type == "cuda" else None
+		m_ = stats["models"].setdefault(key, {"batches": 0, "decisions": 0, "max": 0, "ms": {}, "waits": [], "graph": 0, "eager": 0})
+		m_["graph" if outputs is not None else "eager"] += 1
 		if outputs is None:
 			inputs = {}
 			if device.type == "cpu":
@@ -311,6 +322,27 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 			first += decisions
 		return replies
 
+	stats = {"cuts": 0, "left": 0, "since": time.monotonic(), "models": {}}
+
+	def note(key, decisions, seconds, waits):
+		"""A batch run for the server's line: its size, its ms (by size), its requests' waits; the line every STATS_EVERY s."""
+		m = stats["models"].setdefault(key, {"batches": 0, "decisions": 0, "max": 0, "ms": {}, "waits": [], "graph": 0, "eager": 0})
+		m["batches"] += 1
+		m["decisions"] += decisions
+		m["max"] = max(m["max"], decisions)
+		m["ms"].setdefault(decisions, []).append(seconds * 1000)
+		m["waits"] += waits
+		now = time.monotonic()
+		if STATS_EVERY and now - stats["since"] >= STATS_EVERY:
+			span = now - stats["since"]
+			for (family_name, name), v in stats["models"].items():
+				w = sorted(v["waits"]) or [float("nan")]
+				sizes = " ".join(f"{size}:{np.mean(ms):.0f}" for size, ms in sorted(v["ms"].items()) if len(ms) >= 3)
+				say(f"{family_name}/{name} in {span:.0f} s: {v['batches']} batches, {v['decisions']} decisions ({v['decisions'] / span:.1f} a second), a batch {v['decisions'] / max(v['batches'], 1):.1f} on average, at most {v['max']}; "
+					+ f"requests left waiting at a cut {stats['left'] / max(stats['cuts'], 1):.2f} on average; a request's wait {np.mean(w) * 1000:.0f} ms mean, {w[int(0.95 * (len(w) - 1))] * 1000:.0f} ms p95; "
+					+ f"graph replays {v['graph']}, eager forwards {v['eager']}; ms a batch by its decisions {sizes}")
+			stats.update(cuts=0, left=0, since=now, models={})
+
 	def worker():
 		parked = []  # (deadline, request): those for a model not served yet (MODEL_WAIT); they hold no other back
 		while True:
@@ -326,6 +358,13 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 					pending.append(requests.get(timeout=max(0.0, deadline - time.monotonic())) if BATCH_WAIT else requests.get_nowait())
 				except queue.Empty:
 					break
+			while DRAIN and pending and len(pending) < MAX_BATCH:  # (the drain rule: on until the queue stays empty DRAIN seconds)
+				try:
+					pending.append(requests.get(timeout=DRAIN))
+				except queue.Empty:
+					break
+			stats["left"] += requests.qsize() if pending else 0
+			stats["cuts"] += 1 if pending else 0
 			doing[:] = ["the trainer's commands", time.monotonic()]
 			try:
 				apply_control()
@@ -356,7 +395,10 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 				try:
 					replies = [(box, struct.pack("<I", models[key][1])) for _, decisions, _, box in batch if decisions == 0]
 					work = [item for item in batch if item[1] > 0]
+					started = time.monotonic()
 					replies += run(key, work) if work else []
+					if work:
+						note(key, sum(d for _, d, _, _ in work), time.monotonic() - started, [started - box[2] for _, _, _, box in work if len(box) > 2])
 				except Exception as error:
 					replies = [(box, struct.pack("<I", ERROR) + str(error).encode()) for _, _, _, box in batch]
 				for box, payload in replies:  # (the connections' threads send them)
