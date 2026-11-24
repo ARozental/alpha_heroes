@@ -2059,7 +2059,7 @@ class CampaignLearner:
 				with self.lock:
 					nk2, self.nk2_phi_new = (getattr(self, "nk2_phi_new", None) or {7: [], 14: []}), {7: [], 14: []}
 				mean = lambda v: float(np.mean(v)) if v else float("nan")  # noqa: E731
-				print(f"campaign phi days (version {self.version + 1}): ours d7 {row.get('phi_d7', float('nan')):.0f} ({row.get('phi_d7_players', 0)}) d14 {row.get('phi_d14', float('nan')):.0f} ({row.get('phi_d14_players', 0)}); "
+				print(f"campaign phi days (version {self.version}): ours d7 {row.get('phi_d7', float('nan')):.0f} ({row.get('phi_d7_players', 0)}) d14 {row.get('phi_d14', float('nan')):.0f} ({row.get('phi_d14_players', 0)}); "
 					+ f"NK2's d7 {mean(nk2[7]):.0f} ({len(nk2[7])}) d14 {mean(nk2[14]):.0f} ({len(nk2[14])})", flush=True)
 		except Exception as error:  # noqa: BLE001
 			print(f"campaign: FAILURE: phi at days 7-28 not read ({type(error).__name__}: {str(error)[:200]})", flush=True)
