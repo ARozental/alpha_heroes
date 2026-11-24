@@ -180,6 +180,8 @@ def score(game, color, players, days, empire=EVAL_EMPIRE):
 	return {
 		"score": share * players,
 		"score_d28": share_at(table, color, min(28, days), last) * players,
+		"score_d7": share_at(table, color, min(7, days), last) * players,  # (e5 for the user, 2026-11-24 13:28: the standing at days 7 and 14 as at 28)
+		"score_d14": share_at(table, color, min(14, days), last) * players,
 		"players": players,
 		"share": share,
 		"phi": empire_value(ours[0], empire)["total"] if ours else 0.0,
@@ -423,6 +425,7 @@ def split_row(played):
 	for arm, name in (("own", "own"), ("shown", "follow")):
 		games = [r for r in played if r["arm"] == arm]
 		scores = [r["score"] for r in games]
+		out.update({f"score_{name}_d{d}": mean([r[f"score_d{d}"] for r in games if f"score_d{d}" in r]) for d in (7, 14)})  # (not in COLUMNS: eval.csv's header as it was; charted apart)
 		out.update({f"games_{name}": len(games), f"score_{name}": mean(scores), f"score_{name}_se": se(scores), f"score_{name}_d28": mean([r["score_d28"] for r in games]),
 			f"eliminated_{name}": sum(r["eliminated"] for r in games), f"won_{name}": sum(r["won"] for r in games)})
 		idle = [r["failures"]["idle_movement"] for r in games if "failures" in r]
@@ -460,6 +463,9 @@ def set_charts(games, chosen):
 	scores = [float(g["score"]) for g in picked]
 	out = {"score_own": float(np.mean(scores)), "score_own_se": float(np.std(scores, ddof=1) / np.sqrt(len(scores))),
 		"score_own_d28": float(np.mean([g["score_d28"] for g in picked])), "eliminated_own": sum(bool(g["eliminated"]) for g in picked), "won_own": sum(bool(g["won"]) for g in picked)}
+	for d in (7, 14):  # (games played before 2026-11-24 have none: no point)
+		if all(f"score_d{d}" in g for g in picked):
+			out[f"score_own_d{d}"] = float(np.mean([g[f"score_d{d}"] for g in picked]))
 	for key in ("max_level_ours", "max_level_theirs", "major_won"):
 		values = [float(g[key]) for g in picked if isinstance(g.get(key), (int, float, bool)) and g.get(key) == g.get(key)]
 		if values:
@@ -537,6 +543,9 @@ def log(row, path, writer=None):
 		csv.writer(f).writerow([round(row[k], 5) if isinstance(row.get(k, ""), float) else row.get(k, "") for k in COLUMNS])
 	if writer is not None:
 		on_set = write_set_charts(writer, row, evals)  # (a named set's: its own charts, the old ones without its points)
+		for key in ("score_own_d7", "score_own_d14"):  # (outside COLUMNS: the csv's header unchanged)
+			if isinstance(row.get(key), float) and row[key] == row[key]:
+				writer.add_scalar(f"campaign_eval/{key}", row[key], row["version"])
 		for key in COLUMNS[2:]:
 			if not on_set and isinstance(row.get(key), (int, float)) and row[key] == row[key]:
 				writer.add_scalar(f"campaign_eval/{key}", row[key], row["version"])
@@ -553,7 +562,7 @@ def log(row, path, writer=None):
 		writer.flush()
 	if split:
 		print(
-			f"campaign eval {row['version']:4d}  OWN (its choice hidden) {row['score_own']:.3f} ± {row['score_own_se']:.3f} on {row['games_own']} games (day 28: {row['score_own_d28']:.3f}), eliminated {row['eliminated_own']}, won {row['won_own']}"
+			f"campaign eval {row['version']:4d}  OWN (its choice hidden) {row['score_own']:.3f} ± {row['score_own_se']:.3f} on {row['games_own']} games (day 7: {row.get('score_own_d7', float('nan')):.3f}, day 14: {row.get('score_own_d14', float('nan')):.3f}, day 28: {row['score_own_d28']:.3f}), eliminated {row['eliminated_own']}, won {row['won_own']}"
 			f"  FOLLOW (shown) {row['score_follow']:.3f} ± {row['score_follow_se']:.3f} on {row['games_follow']}, eliminated {row['eliminated_follow']}, won {row['won_follow']}"
 			f"  follow - own on the same setups {row['follow_minus_own']:+.3f} ± {row['follow_minus_own_se']:.3f}  OWN vs the previous OWN {row['own_vs_previous']:+.3f} ± {row['own_vs_previous_se']:.3f}"
 			f"  short {row['short']}  failed {row['failed']}  {row['seconds']:.0f}s",

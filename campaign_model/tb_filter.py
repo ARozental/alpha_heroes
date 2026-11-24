@@ -6,7 +6,7 @@ run writer)."""
 WHITELIST = {
 	**{f"progress/{name}": f"progress/{name}" for name in ("empire_day28", "empire_day14", "empire_day28_se", "games_short_day28", "city_hall_by_day29", "city_hall_built_by_day29", "capitol_by_day29", "unbought_stock_day28", "recruits_per_seat", "force_buys_per_seat", "worth_lost_in_trades", "policy_shift_type", "policy_shift_move", "policy_shift_max_type_logp", "force_buys_d28", "worth_lost_d28", "worth_lost_full_d28", "worth_lost_discounted_d28", "recruits_d28", "seats_alive_day28", "force_buys_per_seat_day", "worth_lost_per_seat_day", "worth_lost_full_per_seat_day", "recruits_per_seat_day", "term_grads_time_share")},  # (the policy stage's live numbers on its training games, e5 for the user 2026-11-23)
 	# eval/ (evaluate.py's campaign_eval/*, our own policy's)
-	"campaign_eval/score_own": "eval/score", "campaign_eval/score_own_se": "eval/score_se", "campaign_eval/score_own_d28": "eval/score_d28",
+	"campaign_eval/score_own": "eval/score", "campaign_eval/score_own_se": "eval/score_se", "campaign_eval/score_own_d28": "eval/score_d28", "campaign_eval/score_own_d7": "eval/score_d7", "campaign_eval/score_own_d14": "eval/score_d14",
 	"campaign_eval/eliminated_own": "eval/eliminated", "campaign_eval/won_own": "eval/won", "campaign_eval/short": "eval/short",
 	"campaign_eval/max_level_ours": "eval/max_level_ours", "campaign_eval/max_level_theirs": "eval/max_level_theirs", "campaign_eval/major_won": "eval/major_won",
 	# the critic's (the learner's critic/ writes; the user via e5, 2026-11-18: "the only things I want there are the losses
@@ -43,7 +43,7 @@ WHITELIST = {
 }
 PREFIXES = {"campaign_actions/": "actions/", "critic_heads/": "critic_heads/", "critic_days/": "critic_days/", "critic_steps/": "critic_steps/", "policy_steps/": "policy_steps/", "nk2_stream/": "nk2/", "credit/": "credit/"}  # (the action-type shares, their names kept; the critic's per-head fits)
 # A named eval set's charts (evaluate.write_set_charts' campaign_eval_<set>/<key>, served as eval_<set>/<name>)
-SET_CHARTS = {"score_own": "score", "score_own_se": "score_se", "score_own_d28": "score_d28", "eliminated_own": "eliminated", "won_own": "won",
+SET_CHARTS = {"score_own": "score", "score_own_se": "score_se", "score_own_d28": "score_d28", "score_own_d7": "score_d7", "score_own_d14": "score_d14", "eliminated_own": "eliminated", "won_own": "won",
 	"max_level_ours": "max_level_ours", "max_level_theirs": "max_level_theirs", "major_won": "major_won"}
 DROPPED = {"campaign_actions/dismiss"}  # (constant 0 in joint9: the user via e5, 2026-11-18)
 

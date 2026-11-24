@@ -128,6 +128,9 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 	import torch
 
 	torch.set_num_threads(threads)
+	if device_name.startswith("cuda") and os.environ.get("ALPHA_INFERENCE_TF32", "") == "0":  # (the served policy against the CPU's to ~1e-5: no TF32 in this process's matmuls and convolutions; e5 2026-11-24 13:33)
+		torch.backends.cuda.matmul.allow_tf32 = False
+		torch.backends.cudnn.allow_tf32 = False
 	torch_dtype = {np.dtype(t): getattr(torch, name) for t, name in ((np.uint8, "uint8"), (np.int32, "int32"), (np.float32, "float32"), (np.bool_, "bool"), (np.int64, "int64"))}
 	device = torch.device(device_name)
 	all_families = families()

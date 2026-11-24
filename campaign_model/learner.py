@@ -2055,6 +2055,12 @@ class CampaignLearner:
 		row.update({name: metrics.get(name, float("nan")) if isinstance(metrics, dict) else float("nan") for name in GAP_METRICS})
 		try:  # (a reading: never the update's end)
 			row.update(phi_days_row(games, self.empire))
+			if getattr(self, "nk2_stream", None) is not None:  # (ours beside NK2's games since the last update: tb_mix_m's nk2/phi_d7, phi_d14 and the ratios)
+				with self.lock:
+					nk2, self.nk2_phi_new = (getattr(self, "nk2_phi_new", None) or {7: [], 14: []}), {7: [], 14: []}
+				mean = lambda v: float(np.mean(v)) if v else float("nan")  # noqa: E731
+				print(f"campaign phi days (version {self.version + 1}): ours d7 {row.get('phi_d7', float('nan')):.0f} ({row.get('phi_d7_players', 0)}) d14 {row.get('phi_d14', float('nan')):.0f} ({row.get('phi_d14_players', 0)}); "
+					+ f"NK2's d7 {mean(nk2[7]):.0f} ({len(nk2[7])}) d14 {mean(nk2[14]):.0f} ({len(nk2[14])})", flush=True)
 		except Exception as error:  # noqa: BLE001
 			print(f"campaign: FAILURE: phi at days 7-28 not read ({type(error).__name__}: {str(error)[:200]})", flush=True)
 			row.update({name: float("nan") for name in GAP_COLUMNS if name.startswith("phi_d")})
@@ -2219,6 +2225,18 @@ class CampaignLearner:
 		except Exception as error:  # noqa: BLE001 (one game: never the run's end)
 			print(f"campaign: FAILURE: the NK2 game {item.get('key')} did not label ({type(error).__name__}: {str(error)[:200]})", flush=True)
 			return
+		try:  # (e5 for the user, 2026-11-24 13:28: NK2's own value at days 7 and 14 beside ours: progress/phi_d7's rule, the players still in)
+			from .labels import tables
+
+			_, values, last, _ = tables(item["game"], self.empire)
+			with self.lock:
+				acc = self.nk2_phi_new = getattr(self, "nk2_phi_new", None) or {7: [], 14: []}
+				for by_day in values.values():
+					for d in acc:
+						if d <= last and by_day.get(d, 0.0) > 0:
+							acc[d].append(by_day[d])
+		except Exception as error:  # noqa: BLE001 (a reading)
+			print(f"campaign: FAILURE: NK2's phi at days 7 and 14 ({type(error).__name__}: {str(error)[:160]})", flush=True)
 		stream = self.nk2_stream
 		fresh = bool(getattr(self.config, "nk2_heldout_fresh", False))
 		filling = lambda: stream.daily_heldout is None if fresh else stream.heldout is None  # noqa: E731 (the recorded held-out still filling)
