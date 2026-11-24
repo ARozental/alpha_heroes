@@ -291,7 +291,7 @@ def legacy_optimizer_state(model, optimizer):
 	the model's order, then the corrections in prior_corrections' order."""
 	saved = optimizer.state_dict()
 	ids = {id(p) for p in model.prior_corrections()}
-	order = [p for p in model.parameters() if id(p) not in ids] + list(model.prior_corrections())
+	order = [p for n, p in model.named_parameters() if id(p) not in ids and not n.startswith("aux_head.")] + list(model.prior_corrections())  # (the auxiliary head: its own optimizer)
 	index = {id(p): i for i, p in enumerate(p for g in optimizer.param_groups for p in g["params"])}
 	state = {new: saved["state"][index[id(p)]] for new, p in enumerate(order) if index[id(p)] in saved["state"]}
 	rest = len(order) - len(ids)
@@ -336,6 +336,8 @@ def test_adams_moments_carry_over_to_a_model_that_gained_a_parameter():
 		load_optimizer(fresh_optimizer, fresh, old, keys)
 		trained = dict(model.named_parameters())
 		for name, p in fresh.named_parameters():
+			if name.startswith("aux_head."):  # (the auxiliary head: its own optimizer)
+				continue
 			state = fresh_optimizer.state.get(p, {})
 			if name == "features.move_discount":
 				assert not state
@@ -1466,7 +1468,7 @@ def test_adams_moments_survive_a_model_that_lost_parameters():
 	saved = legacy_optimizer_state(model, optimizer)  # (a checkpoint of before 2026-11-06: two unnamed groups)
 	keys = list(model.state_dict())
 	ids = {id(p) for p in model.prior_corrections()}
-	rest = [p for p in model.parameters() if id(p) not in ids]
+	rest = [p for n, p in model.named_parameters() if id(p) not in ids and not n.startswith("aux_head.")]  # (the auxiliary head: its own optimizer)
 	names = {id(p): n for n, p in model.named_parameters()}
 	at = [names[id(p)] for p in rest].index("option_flags.weight")
 	gone = {"option_q.weight": torch.randn(32, 64), "option_q.bias": torch.randn(32)}
@@ -1481,6 +1483,8 @@ def test_adams_moments_survive_a_model_that_lost_parameters():
 	load_optimizer(fresh_optimizer, fresh, {"state": old_state, "param_groups": groups}, old_keys)
 	trained = dict(model.named_parameters())
 	for name, p in fresh.named_parameters():
+		if name.startswith("aux_head."):  # (the auxiliary head: its own optimizer)
+			continue
 		assert torch.equal(fresh_optimizer.state[p]["exp_avg"], optimizer.state[trained[name]]["exp_avg"]), name
 
 

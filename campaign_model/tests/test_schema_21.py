@@ -147,7 +147,7 @@ def test_a_checkpoints_optimizer_keeps_the_grown_layers_moments_padded():
 	m = model()
 	opt = make_optimizer(m)
 	p = m.reach.mlp.up.weight
-	for q in m.parameters():
+	for q in (q for n, q in m.named_parameters() if not n.startswith("aux_head.")):  # (the auxiliary head: its own optimizer)
 		opt.state[q]["step"] = torch.tensor(50.0)
 		opt.state[q]["exp_avg"] = torch.full_like(q, 0.25)
 		opt.state[q]["exp_avg_sq"] = torch.full_like(q, 0.5)

@@ -2149,6 +2149,7 @@ ADDED_HEADS = (  # (+ trade_option: TRADE's options' cost and unlock; option_fla
 	# (schema 19, 2026-11-11: the bounded views and Nullkiller2's candidates, model_v2.CampaignModelV2.advice: every one's output 0 at the start)
 	"time_reach", "view_pair", "view_mix", "view_move", "view_travel", "travel_view", "move_toward", "travel_toward", "plan_in", "nk_hero", "nk_town", "nk_global",
 	"advantage.",  # (2026-11-11: the advantage head, model_v2.AdvantageHead, its weights 0 at the start)
+	"aux_head.",  # (2026-11-24: the auxiliary head, model_v2.AuxHead, its weights 0 at the start)
 	"fore_fight", "fore_move", "fore_answer", "fore_hero",  # (bundle 60: forecast-out, each forecast onto its own option's logit, 0 at the start)
 	"nkp.",  # (2026-11-11: nk_predict's head, model_v2.NkPredictHead: a new model's weights, nothing reads it)
 	"encode_global.no_town_days",  # (schema 20, B2: the global token's read of our days without a town, 0 at the start)

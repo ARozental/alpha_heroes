@@ -44,6 +44,7 @@ POLICY_ONLY = (
 	"cast_cell_out", "travel_out", "act_move", "act_travel", "build_identity", "build_q", "nk2_build", "nk2_upgrade",
 	"nk2_trade", "trade_option", "value_heads", "growth_heads", "end_head", "privileged", "end_out", "pair_today",
 	"pair_hero", "pair_tile", "pair_reach", "pair_fight", "pair_strength", "pair_rate", "link_map",
+	"aux_head",  # (2026-11-24: the auxiliary head; policy-only, trained by its own optimizer, never frozen)
 )
 
 

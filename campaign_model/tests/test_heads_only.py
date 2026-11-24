@@ -52,7 +52,7 @@ def test_the_optimizer_leaves_the_frozen_set_out():
 	assert f == len(names) and t == sum(1 for _ in policy.parameters()) - f and fp + tp == sum(p.numel() for p in policy.parameters())
 	assert all(not p.requires_grad for n, p in policy.named_parameters() if n in names)
 	grouped = {n for group in parameter_groups(policy).values() for n, _ in group}
-	assert not grouped & names and len(grouped) == t
+	assert not grouped & names and len(grouped) == t - sum(1 for n, _ in policy.named_parameters() if n.startswith("aux_head."))  # (the auxiliary head: its own optimizer)
 	opt = make_optimizer(policy, cfg)
 	held = {id(p) for g in opt.param_groups for p in g["params"]}
 	assert all(id(p) not in held for n, p in policy.named_parameters() if n in names)
@@ -126,7 +126,7 @@ def test_a_heads_only_resume_loads_the_trained_sets_moments_and_leaves_the_froze
 	names = set(heads_only.frozen_names(b))
 	ids = {id(p): n for n, p in b.named_parameters()}
 	held = {ids[id(p)] for g in opt_b.param_groups for p in g["params"]}
-	assert not held & names and held == {n for n, p in b.named_parameters() if n not in names}
+	assert not held & names and held == {n for n, p in b.named_parameters() if n not in names and not n.startswith("aux_head.")}  # (the auxiliary head: its own optimizer)
 	moments_a = {n: opt.state[p]["exp_avg"] for n, p in a.named_parameters() if p in opt.state}
 	moments_b = {ids[id(p)]: opt_b.state[p]["exp_avg"] for g in opt_b.param_groups for p in g["params"] if p in opt_b.state}
 	assert moments_a and set(moments_a) == set(moments_b) and all(torch.equal(moments_a[n], moments_b[n]) for n in moments_a)

@@ -462,7 +462,7 @@ def parameter_groups(model):
 	groups = {name: [] for name in GRAD_GROUPS}
 	frozen = getattr(model, "heads_only_frozen", ())  # (config.policy_heads_only's shared layers: never in the optimizer)
 	for name, p in model.named_parameters():
-		if name in frozen:
+		if name in frozen or name.startswith("aux_head."):  # (the auxiliary head: its own optimizer, model.aux_optimizer)
 			continue
 		group = "corrections" if id(p) in corrections else "privileged" if id(p) in privileged else "value" if id(p) in value else "embeddings" if id(p) in embeddings else "type" if name == "type_bias" else "trunk"
 		groups[group].append((name, p))
@@ -509,7 +509,7 @@ def saved_parameter_names(saved, model, saved_keys):
 	names = {id(p): name for name, p in model.named_parameters()}
 	corrections = [names[id(p)] for p in model.prior_corrections()]
 	present, buffers, skip = set(saved_keys), {name for name, _ in model.named_buffers()}, set(corrections)
-	orders = [[key for key in saved_keys if key not in buffers and key not in skip], [name for name in corrections if name in present]]
+	orders = [[key for key in saved_keys if key not in buffers and key not in skip and not key.startswith("aux_head.")], [name for name in corrections if name in present]]  # (the auxiliary head: never in this optimizer)
 	if len(saved["param_groups"]) != len(orders):
 		raise ValueError(f"the checkpoint's optimizer has {len(saved['param_groups'])} groups and no parameter names (2 expected)")
 	for order, group in zip(orders, saved["param_groups"]):
@@ -993,6 +993,15 @@ def micro_loss(out, batch, config, foresight_config=None, split=False, privilege
 		answered = credit * (batch["action"] >= 0).float()
 		adv_part = (((predicted.float() - a) ** 2) * answered).sum() / batch["count_credit"]
 		loss = loss + config.adv_weight * adv_part
+	# The auxiliary head (aux_head.py, the user 2026-11-24: it only learns, nothing reads it): squared error of its
+	# prediction for the choice taken against the shares to the END of the turn, the mean over the answered rows at the
+	# micro-batch's share of the minibatch; its inputs detached and its weights in no other optimizer: its own alone
+	if "aux_type" in out and "fs:aux" in batch:
+		from .aux_head import aux_of
+
+		answered = (batch["action"] >= 0).float()
+		error = ((aux_of(out, batch["action"], batch["index"]).float() - batch["fs:aux"].float()) ** 2).sum(dim=-1)
+		loss = loss + batch["share"] * (error * answered).sum() / answered.sum().clamp(min=1.0)
 	# nk_predict's head (config.nk_predict_weight; stage 1: nothing reads it): its loss on the blind pass's rows (model_v2.
 	# nk_blind: the targets came out with the predictions), a mean there, at the micro-batch's share of the minibatch as
 	# the foresight's; it reaches the head's own weights alone. 0: nothing computed
@@ -1745,6 +1754,13 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 	for key, own_held in (crit.get("pool_heldout_own") or {}).items():  # (stage critic_mix: each served policy's own held-out, e5 2026-11-23)
 		if own_held is not None and len(own_held["decisions"]):
 			read_heldout(own_held, f"_own_{key}", f"heldout_own_{key}")
+	if crit.get("ema") is not None:  # (joint_mix, e5 2026-11-24 10:26: the held-outs read with the critic's running average too, "_ema")
+		with crit["ema"].applied():
+			if heldout is not None and len(heldout["decisions"]):
+				read_heldout(heldout, "_ema", "heldout_ema")
+			for key, own_held in (crit.get("pool_heldout_own") or {}).items():
+				if own_held is not None and len(own_held["decisions"]):
+					read_heldout(own_held, f"_own_{key}_ema", f"heldout_own_{key}_ema")
 	if marks is not None:
 		marks("heldout")
 	cm.train()
@@ -2697,6 +2713,8 @@ def ppo_update(
 		model.plan_outputs = True
 	if hasattr(model, "adv_outputs"):  # (v2: the advantage head's outputs while it learns, config.adv_weight, in every graph recorded below)
 		model.adv_outputs = config.adv_weight > 0
+	if hasattr(model, "aux_outputs"):  # (the auxiliary head's outputs while its labels are in, in every graph recorded below)
+		model.aux_outputs = foresight_t is not None and "aux" in foresight_t and getattr(model, "aux_optimizer", None) is not None
 	if hasattr(model, "nkp_outputs"):  # (nk_predict runs as its own step below, never inside the model's forward: the main graphs as before)
 		model.nkp_outputs = False
 	foresight_config = ForesightConfig(weight=getattr(config, "foresight_weight", ForesightConfig.weight), outcome_factor=getattr(config, "foresight_outcome_factor", 1.0), answer_factor=getattr(config, "foresight_answer_factor", 1.0), answer_score_factor=getattr(config, "foresight_answer_score_factor", 1.0))
@@ -2860,6 +2878,7 @@ def ppo_update(
 	# on those that left one it had (adv_ev_followed, adv_ev_deviating)
 	nkp_chunks = [] if nkp_on else None  # (nk_predict's fit before the steps, on the first NKP_PREPASS chunks)
 	adv_before = adv_followed = adv_labelled = None
+	aux_before = torch.zeros(n, foresight_t["aux"].shape[-1], device=device) if getattr(model, "aux_outputs", False) else None  # (the auxiliary head's prediction before the steps: a held-out reading)
 	if config.adv_weight > 0 and getattr(model, "adv_outputs", False):
 		adv_before, adv_followed, adv_labelled = torch.zeros(n, device=device), torch.zeros(n, dtype=torch.bool, device=device), torch.zeros(n, dtype=torch.bool, device=device)
 		adv_kl_all, adv_read_all = torch.zeros(n, device=device), torch.zeros(n, device=device)  # (what the head's term does to our own policy: model_v2's decide)
@@ -2882,6 +2901,10 @@ def ppo_update(
 				c_pending.append((index, model_inputs(raw)))
 				if len(c_pending) >= CRITIC_PREPASS_CHUNKS:
 					critic_states(cm, c_pending, c_hidden_all, c_link_all, c_phi_all, c_oom)
+			if aux_before is not None and "aux_type" in out:
+				from .aux_head import aux_of
+
+				aux_before[index] = aux_of(out, choice["action"][index], choice["index"][index]).float()
 			if adv_before is not None:
 				predicted, named = advantage_of(out, choice["action"][index], choice["index"][index])
 				adv_before[index], adv_followed[index], adv_labelled[index] = predicted.float(), named, out["adv_label"][:, 0] >= 0
@@ -3193,6 +3216,18 @@ def ppo_update(
 		except Exception as error:
 			print(f"campaign: FAILURE: the type evidence's blend ({type(error).__name__}: {str(error)[:200]})", flush=True)
 	adv_stats = {}
+	if aux_before is not None:  # (the auxiliary head's fit before this update's steps, every row of ours answered: a held-out reading)
+		try:
+			from .aux_head import explained_by
+
+			act, kind = choice["action"].cpu(), choice["kind"].cpu()
+			turn, A_ = kind == int(c.DecisionKind.TURN), c.ActionType
+			groups = {name: turn & (act == int(a)) for name, a in (("hire", A_.HIRE), ("recruit", A_.RECRUIT), ("multi", A_.MULTI), ("move", A_.MOVE), ("build", A_.BUILD), ("end", A_.END))}
+			groups["exchange"] = kind == int(c.DecisionKind.EXCHANGE)
+			answered = act >= 0
+			adv_stats.update(explained_by(foresight_t["aux"].cpu()[answered], aux_before.cpu()[answered], {k: v[answered] for k, v in groups.items()}))
+		except Exception as error:  # noqa: BLE001 (a reading)
+			print(f"campaign: FAILURE: the auxiliary head's reading ({type(error).__name__}: {str(error)[:200]})", flush=True)
 	if adv_before is not None:  # (the advantage's spread before it is standardized: its scale in the update's own units)
 		adv_stats["adv_raw_sd"] = float(advantage[credited].std()) if int(credited.sum()) > 1 else float("nan")
 		if hidden is not None:  # (and apart for the own games and the rest: a wider kind dominates the pooled standardization)
@@ -3342,6 +3377,8 @@ def ppo_update(
 			if fs_rows is not None:  # (config.foresight_minibatch_counts: each foresight mask's count over the minibatch)
 				counts.update({f"fs:{name}": fs_rows[name][index].sum() for name in COUNT_NAMES if name in fs_rows})
 			optimizer.zero_grad(set_to_none=False)  # (in place: a recorded step adds into these .grad tensors)
+			if getattr(model, "aux_outputs", False):
+				model.aux_optimizer.zero_grad(set_to_none=False)
 			parts, micro_reads = [], []
 			for part in parts_of_rows:
 				sub, keep = index[part[0] : part[-1] + 1], whole[part[0] : part[-1] + 1]  # (array_split's parts: consecutive)
@@ -3469,6 +3506,8 @@ def ppo_update(
 			mark = time.perf_counter()
 			grad_norm, group_norms, bound = clip_gradients(optimizer, config.grad_clip, clips, GRAD_GROUPS)
 			optimizer.step()
+			if getattr(model, "aux_outputs", False):  # (the auxiliary head's own step: no clip shared with the policy's)
+				model.aux_optimizer.step()
 			stepped = time.perf_counter()
 			clock["optimizer"] += stepped - mark
 			read = torch.cat([torch.stack(parts).sum(dim=0), grad_norm.detach().float().reshape(1), group_norms, bound]).tolist()  # (a sync: the minibatch's GPU work is done here)

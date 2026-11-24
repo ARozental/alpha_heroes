@@ -465,6 +465,17 @@ class CampaignConfig:
 	# each capped at the NK2 take's rows a game; the served policy's first critic_own_heldout_games games its own held-out
 	critic_own_game_share: float = 0.10
 	critic_own_heldout_games: int = 12
+	# Stage "joint_mix" (the user 2026-11-24 10:2x: "train both the critic and the policy, the critic can have slowly
+	# increasing % of our self games"; e5's design 10:23/10:26): the policy as stage policy, then the critic as critic_mix
+	# on the NK2 take and our games kept from the policy's (the same games), the share +critic_own_share_step every
+	# critic_own_share_every policy updates while the NK2 held-out is under its baseline + 0.02, at most
+	# critic_own_share_max; the hold rule's second crossing freezes it. The credit reads the critic's running average
+	# (decay critic_ema_decay an update); a second own held-out ("rolling") renewed every critic_own_heldout_roll_every
+	critic_own_share_step: float = 0.05
+	critic_own_share_every: int = 100
+	critic_own_share_max: float = 0.50
+	critic_ema_decay: float = 0.98
+	critic_own_heldout_roll_every: int = 100
 	# The day-1 opening (the user 2026-11-24 09:4x, e5's design; arm NCO): our clients offer HIRE with our hero visiting the
 	# town (the swap into the garrison, the hire, every level 1-2 creature the gold pays for into the new hero, the exchange
 	# loop on the pair) and a garrison hero's MOVE / TRAVEL (the swap first): ALPHA_MAP_OPENING (play.window_settings).
@@ -718,6 +729,11 @@ class CampaignConfig:
 	# (1/4..2). 0: off, the model as before, bit for bit. Set into the model at every start (learner.set_advice_prior);
 	# ALPHA_ADV_GAIN for a paired test. Turned on only once adv_ev on fresh rows has held above 0 (stage 1's reading)
 	adv_gain: float = 0.0
+	# The auxiliary head (model_v2.AuxHead, aux_head.py; the user 2026-11-24 10:2x, e5's design): its labels from the
+	# labeler, its loss in the policy's micro-batches, its own Adam at aux_lr (no clip or group shared with the policy's;
+	# e5 10:26: 3e-5, the user's ceiling). It only learns: nothing reads it. False: none of it (the model as before)
+	aux_head: bool = False
+	aux_lr: float = 3e-5
 	# The update's advantage standardized within each kind of game (own games and the rest: config.nk2_choice_games), for
 	# the policy term and the advantage head alike, rather than pooled. Pooled, the own games' advantage came out at a
 	# fifth to a half of the others' spread (v3154-3157: 0.20-0.60 against 1.09-1.39), so their rows pushed our own policy

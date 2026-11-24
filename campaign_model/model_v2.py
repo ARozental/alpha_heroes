@@ -291,6 +291,36 @@ class AdvantageHead(nn.Module):
 		}
 
 
+N_AUX = 4  # the auxiliary head's outputs (aux_head.AUX_NAMES): creatures, the hero's own worth, artifacts, income
+
+
+class AuxHead(nn.Module):
+	"""The auxiliary head (the user, 2026-11-24 10:2x: "how much stronger our strongest hero is at the end of this turn than
+	it is now", by component, and the income's change; it only learns, nothing reads it: "we might want to reward it later,
+	but not yet"): for (type t, entry e), the change from this decision to the END of our turn of
+	aux_head.AUX_NAMES' N_AUX shares (aux_head.labels_of), as AdvantageHead's shape:
+
+	  aux_type[t] + aux_entry[t][e]   (aux_entry MOVE's and TRAVEL's alone, from their pair vectors; 0 for the other types)
+
+	Every input detached and every weight 0 to start: its loss reaches only these weights (its own optimizer: the learner's
+	aux_optimizer, never the policy's)."""
+
+	def __init__(self, dim, pair_dim):
+		super().__init__()
+		self.types = zero_weight(dim, len(c.ActionType) * N_AUX)
+		self.move, self.travel = zero_weight(pair_dim, N_AUX), zero_weight(pair_dim, N_AUX)
+
+	def forward(self, state, known):
+		"""{aux_type [B, types, N_AUX], aux_move [B, HO, W, W, N_AUX], aux_travel [B, HO, L, TG, TG, N_AUX]}."""
+		glob = state.glob.detach()
+		b = glob.shape[0]
+		move = glob.new_zeros(b, HO, W, W, N_AUX)
+		if known.n > 0:
+			move = dense(real_only(self.move(state.move_pairs.detach()), known), known.windows, known.n, b)
+		return {"aux_type": self.types(glob).reshape(b, len(c.ActionType), N_AUX), "aux_move": move,
+			"aux_travel": self.travel(state.travel_pairs.detach()).reshape(b, HO, L, TG, TG, N_AUX)}
+
+
 NKP_HIDDEN = 32  # nk_predict's head: its own hidden layer an entry and a hero (the trunk was never shaped for its targets)
 NKP_ROWS = 8  # nk_predict's blind pass: the first 1 / NKP_ROWS of a forward's rows (at least one)
 
@@ -412,6 +442,7 @@ class CampaignModelV2(nn.Module):
 	# foresight's second pass: the point the critic's trunk reads (critic.Critic.trunk), so identical shared layers give
 	# the critic's own link state and, at link_map's identity, a link loss of 0; its gradient reaches the shared layers
 	link_before_again = False
+	aux_outputs = False  # the auxiliary head's (AuxHead): the trainer's model with its labels (train.ppo_update); a server's never
 
 	def load_state_dict(self, state_dict, strict=True, assign=False):
 		"""A checkpoint from before a parameter was added (model.ADDED) loads with it at 0: the model as it was; one from
@@ -635,6 +666,8 @@ class CampaignModelV2(nn.Module):
 		# created last (the other parameters' initial draws as before); absent without it (the model as before)
 		if link_map:
 			self.link_map = nn.Linear(3 * d, 3 * d)
+		# The auxiliary head (the user, 2026-11-24 10:2x), made after everything: the other parameters' initial draws as before
+		self.aux_head = AuxHead(d, dp)
 
 	def prior_corrections(self):
 		"""The parameters that correct a fixed prior (model.CustomFeatures): weight decay pulls them back to it."""
@@ -671,6 +704,8 @@ class CampaignModelV2(nn.Module):
 			out["fs_plan"] = state.plan
 		if self.adv_outputs:  # (decide's: the trainer's model only, never the contract's)
 			out.update(state.adv)
+		if self.aux_outputs:  # (the trainer's model only: the auxiliary head learns, nothing reads it)
+			out.update(self.aux_head(state, known))
 		if self.nkp_outputs:  # (the trainer's model only: the blind pass, the head and its targets)
 			out.update(self.nk_blind(x))
 		return out

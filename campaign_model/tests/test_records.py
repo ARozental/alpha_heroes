@@ -219,7 +219,7 @@ def test_the_teachers_draw_settings_come_from_the_config_and_the_games_seed():
 
 	assert teacher_keep_settings(CampaignConfig(), 5) == ()
 	on = dict(teacher_keep_settings(CampaignConfig(nk2_teacher_keep=2), 5))
-	assert on == {"ALPHA_MAP_TEACHER_KEEP": "2", "ALPHA_MAP_TEACHER_SEED": str(5 * 7919 + 23), "ALPHA_MAP_TEACHER_SHADOW": "0", "ALPHA_MAP_TEACHER_LIGHT": "0"}
+	assert on == {"ALPHA_MAP_TEACHER_KEEP": "2", "ALPHA_MAP_TEACHER_SEED": str(5 * 7919 + 23), "ALPHA_MAP_TEACHER_SHADOW": "0", "ALPHA_MAP_TEACHER_LIGHT": "0", "ALPHA_MAP_TEACHER_PAIRS": "0"}
 	assert dict(teacher_keep_settings(CampaignConfig(nk2_teacher_keep=2, nk2_teacher_light=True), 5))["ALPHA_MAP_TEACHER_LIGHT"] == "1"
 	assert dict(teacher_keep_settings(CampaignConfig(nk2_teacher_keep=2, nk2_teacher_shadow=True), 5))["ALPHA_MAP_TEACHER_SHADOW"] == "1"
 
