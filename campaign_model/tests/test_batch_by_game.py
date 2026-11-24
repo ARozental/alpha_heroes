@@ -216,3 +216,20 @@ def test_padded_groups_are_window_balanced_and_the_pads_move_with_their_rows():
 		assert max(totals) - min(totals) < 1e-3
 	over = lambda o, bnds: sum(int(windows[o[a + s : a + e]].reshape(2, -1).sum(axis=1).max() * 2 > 64 * 3) for (a, b), parts in zip(bnds, splits) for s, e in parts)  # noqa: E731
 	assert over(order, bounds) <= over(plain[0], plain[1])  # (the re-deal never adds micro-batches over the budget)
+
+
+def test_no_autograd_graph_outlives_an_update(monkeypatch):
+	"""(e5 2026-11-24 16:31, B) after a batch_by_game update on the CPU (every step eager there), with the foresight labels,
+	the auxiliary head and the per-term gradients on every step: no live tensor holds a grad_fn (a Python-visible graph
+	kept past its micro-batch would keep the parameters' AccumulateGrad nodes, and the next step graph's capture, bound
+	to the eager step's stream)."""
+	import gc
+
+	def graphs():
+		gc.collect()
+		return {id(o) for o in gc.get_objects() if isinstance(o, torch.Tensor) and o.grad_fn is not None}
+
+	x, streams, start, decisions, targets, advantages = fixture()
+	before = graphs()
+	run_with_labels(x, streams, start, decisions, targets, advantages, True, monkeypatch, minibatch_counts=True)
+	assert not graphs() - before

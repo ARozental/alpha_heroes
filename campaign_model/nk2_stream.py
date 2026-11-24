@@ -299,6 +299,35 @@ class NK2Stream:
 			self.last.update(buffer_games_before=before, buffer_games_after=round(self._size(), 1), rows_taken=taken, rows_wanted=int(rows), groups_taken=len(chosen))
 			return chosen
 
+	def take_games(self, rows, keep_floor=True):
+		"""(config.critic_whole_games, e5 for the user 2026-11-24 16:29: a game in exactly one critic step) whole GAMES drawn
+		uniformly from the buffer, every group of each, until `rows` trained rows; each removed as taken (served once).
+		keep_floor: at most what leaves floor_games games in the buffer."""
+		with self.lock:
+			before = round(self._size(), 1)
+			by_game = {}
+			for i, g in enumerate(self.buffer):
+				by_game.setdefault(g["game"], []).append(i)
+			games = list(by_game)
+			room = len(games) - (int(self.floor_games) if keep_floor else 0)
+			chosen, taken, keep = [], 0, np.ones(len(self.buffer), dtype=bool)
+			if room > 0 and rows > 0:
+				for j in self.rng.permutation(len(games)):
+					if taken >= rows or len({g["game"] for g in chosen}) >= room:
+						break
+					for i in by_game[games[j]]:
+						chosen.append(self.buffer[i])
+						keep[i] = False
+						taken += self.buffer[i]["trained"]
+			self.buffer_rows -= taken
+			for g in chosen:
+				self.in_buffer[g["game"]] -= 1
+				if self.in_buffer[g["game"]] <= 0:
+					del self.in_buffer[g["game"]]
+			self.buffer = [g for g, k in zip(self.buffer, keep) if k]
+			self.last.update(buffer_games_before=before, buffer_games_after=round(self._size(), 1), rows_taken=taken, rows_wanted=int(rows), groups_taken=len(chosen))
+			return chosen
+
 	def reading(self):
 		"""The stream since the last reading (the log line's and the charts'): games in, dropped by the history check,
 		held out, games a minute, the buffer before and after the last take, its rows taken and wanted; then reset."""

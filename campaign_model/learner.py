@@ -332,15 +332,18 @@ def reset_optimizers(learner, mark):
 	The mark saved (learner.optimizers_reset) so a restart under the same mark does not reset again."""
 	from .train import make_optimizer
 
-	learner.optimizer = make_optimizer(learner.model, learner.config)
 	policy_only = mark.startswith("policy:")  # (e5 for the user, 2026-11-24 12:54: the policy's alone at the batch-by-game switch; the critic's and the auxiliary head's carried)
+	critic_only = mark.startswith("critic:")  # (e5 2026-11-24 16:29: the critic's alone at its whole-game switch; the policy's and the auxiliary head's carried)
+	if not critic_only:
+		learner.optimizer = make_optimizer(learner.model, learner.config)
+		learner.lr_scale = 1.0
 	if getattr(learner, "critic", None) is not None and not policy_only:
 		from .critic import critic_optimizer
 
 		learner.critic_optimizer = critic_optimizer(learner.critic, learner.config)
-	learner.lr_scale = 1.0
 	learner.optimizers_reset = mark
-	print(f"campaign: the optimizers reset ({mark}): " + ("the policy's Adam moments fresh (the critic's and the auxiliary head's carried)" if policy_only else "both networks' Adam moments fresh") + ", lr_scale 1", flush=True)
+	what = "the policy's Adam moments fresh (the critic's and the auxiliary head's carried), lr_scale 1" if policy_only else "the critic's Adam moments fresh (the policy's and the auxiliary head's carried)" if critic_only else "both networks' Adam moments fresh, lr_scale 1"
+	print(f"campaign: the optimizers reset ({mark}): {what}", flush=True)
 
 
 def body_from_policy(critic, policy):
@@ -3529,7 +3532,7 @@ class CampaignLearner:
 		mirror_empire(self.critic.body, self.model)
 		if getattr(self.config, "stage", "joint") == "critic_mix" and not CampaignLearner._mix_ready(self):
 			return False
-		groups = self.nk2_stream.take(int(self.config.nk2_rows), keep_floor=True)
+		groups = (self.nk2_stream.take_games if getattr(self.config, "critic_whole_games", False) else self.nk2_stream.take)(int(self.config.nk2_rows), keep_floor=True)  # (whole games: e5 2026-11-24 16:29)
 		mix_line = None
 		if getattr(self.config, "stage", "joint") == "joint_mix" and groups:  # (joint_mix: our own games' groups kept from the policy's updates, sized by the take)
 			own, mix_line = CampaignLearner._joint_own_take(self, groups)

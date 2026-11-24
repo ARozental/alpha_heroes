@@ -1725,6 +1725,8 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 	from .critic import rival_extra
 
 	opt, size = crit["optimizer"], max(1, int(config.critic_batch))
+	whole = bool(getattr(config, "critic_whole_games", False)) and crit.get("pool") is not None
+	whole_meta = []
 	order = own_rows[torch.randperm(own_rows.numel(), device=own_rows.device)].cpu().numpy()
 	own_chunks = [order[i : i + size] for i in range(0, len(order), size)]
 	pool = crit.get("pool")
@@ -1858,6 +1860,26 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		trained = np.asarray(pool["train"], dtype=np.int64) if pool.get("train") is not None else np.arange(m)
 		perm = np.random.permutation(trained)
 		pool_chunks = [perm[i : i + size] for i in range(0, len(perm), size)]
+		if whole:  # (config.critic_whole_games: K groups of whole games, one step a group; its chunks game-aligned, about `size` rows)
+			game_of = np.asarray(pool["games"])
+			pool_chunks, whole_meta = [], []
+			k = max(1, int(round(len(trained) / max(1, int(getattr(config, "critic_step_rows", 1024))))))
+			labels = np.unique(game_of[trained], return_inverse=True)[1]
+			ids = np.zeros(len(game_of), dtype=np.int64); ids[trained] = labels
+			for gs in game_groups(ids, trained, k):
+				gs = gs[np.random.permutation(len(gs))]
+				chunks, rows_now = [], []
+				for gid in gs:
+					rows_now += [int(r) for r in trained[labels == gid]]
+					if len(rows_now) >= size:
+						chunks.append(np.asarray(rows_now)); rows_now = []
+				if rows_now:
+					chunks.append(np.asarray(rows_now))
+				for j, ch in enumerate(chunks):
+					pool_chunks.append(ch)
+					whole_meta.append((ids[ch], 1.0 / len(gs), j == 0, j == len(chunks) - 1))
+			stats["critic_whole_steps"], stats["critic_whole_games_a_step"] = len([meta for meta in whole_meta if meta[2]]), float(len(np.unique(labels)) / max(1, k))
+			stats["critic_whole_games_steps"] = [int(round(1.0 / meta[1])) for meta in whole_meta if meta[2]]
 		if pool_t.get("card_rows") is not None:  # (config.critic_card_cache: each minibatch's rows taken from the card, converted there)
 			card_rows, card_position = pool_t["card_rows"], pool_t["card_position"]
 			pool_iter = ((rows, inputs_on_device(card_rows[card_position[torch.as_tensor(np.asarray(rows), device=device)]])) for rows in pool_chunks)
@@ -1895,9 +1917,19 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		stats["critic_own_weight"] = own_weight
 	oom = crit.get("oom") if isinstance(crit.get("oom"), dict) else {"retries": 0}
 
-	def step_rows(name, idx, x):
+	def step_rows(name, idx, x, games=None, scale=1.0, first=True, last=True):
 		"""One critic step on these rows; out of the GPU's memory, the cache emptied and the rows in two halves, a step each,
-		down to 64 (e5, 2026-11-18: a size constant degrades, never drops an update)."""
+		down to 64 (e5, 2026-11-18: a size constant degrades, never drops an update). games (config.critic_whole_games): each
+		row's game; the loss the sum of each game's own (critic_loss on its rows) x scale (1 / the step's games: each game
+		equal), the gradient zeroed at a group's first chunk (first) and stepped at its last (last)."""
+		def by_games(fn):  # (each game's loss, summed, x scale; fn(sub) the loss on the rows sub)
+			total = None
+			for gid in np.unique(games):
+				sub = torch.as_tensor(np.flatnonzero(games == gid), device=idx.device)
+				part = fn(sub)
+				total = part if total is None else total + part
+			return total * scale
+
 		try:
 			_, h, p = cm.trunk(x)
 			daily = None  # (config.critic_days: the rows' daily labels, the stream's and our own (own_daily: ppo_update's daily_real))
@@ -1916,7 +1948,13 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 				if "targets_daily" in pool_t:
 					daily = tuple(pool_t[k][idx] for k in ("targets_daily", "share_daily_valid", "growth_daily", "growth_daily_valid"))
 			out_p = cm.outputs(raw.float(), sl)
-			loss = critic_loss(out_p, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, daily=daily, belly=belly if daily is not None else None)
+			cut = lambda v, sub: None if v is None else v[sub]  # noqa: E731
+			read = 1.0 if games is None else 1.0 / (scale * len(np.unique(games)))  # (whole games: a reading is the chunk's games' mean loss, not its scaled part)
+			if games is None:
+				loss = critic_loss(out_p, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, daily=daily, belly=belly if daily is not None else None)
+			else:
+				loss = by_games(lambda sub: critic_loss({k_: v_[sub] for k_, v_ in out_p.items()}, p[sub], t[sub], sv[sub], cut(g, sub), cut(gv, sub), cut(e, sub), cut(ev, sub), head_w, config.growth_weight,
+					daily=None if daily is None else tuple(d_[sub] for d_ in daily), belly=belly if daily is not None else None))
 			if daily is not None:
 				fixed[f"daily_{name}"].append(fixed_daily(out_p, p, daily, config.growth_weight))
 			six, end_ = fixed_losses(out_p, p, t, sv, g, gv, e, ev, config.growth_weight)
@@ -1926,46 +1964,66 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 				losses[f"raw_{name}"].append(float(critic_loss({k: v.detach() for k, v in out_p.items()}, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, raw=True, daily=daily, belly=belly if daily is not None else None)))
 			if hasattr(cm, "free"):  # (the visible head: the same rows, targets and weights, from the body's state alone)
 				free_out = cm.free(h, x.get("g_players"))
-				free_loss = critic_loss(free_out, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, share_now=sl, daily=daily, belly=belly if daily is not None else None)
+				if games is None:
+					free_loss = critic_loss(free_out, p, t, sv, g, gv, e, ev, head_w, config.growth_weight, share_now=sl, daily=daily, belly=belly if daily is not None else None)
+				else:
+					free_loss = by_games(lambda sub: critic_loss({k_: v_[sub] for k_, v_ in free_out.items()}, p[sub], t[sub], sv[sub], cut(g, sub), cut(gv, sub), cut(e, sub), cut(ev, sub), head_w, config.growth_weight,
+						share_now=sl[sub], daily=None if daily is None else tuple(d_[sub] for d_ in daily), belly=belly if daily is not None else None))
 				if daily is not None:
 					fixed[f"daily_visible_{name}"].append(fixed_daily(free_out, p, daily, config.growth_weight))
 				six, end_ = fixed_losses(free_out, p, t, sv, g, gv, e, ev, config.growth_weight)
 				fixed[f"six_visible_{name}"].append(six)
 				fixed[f"end_visible_{name}"].append(end_)
-				losses[f"visible_{name}"].append(float(free_loss.detach()))
-				losses[name].append(float(loss.detach()))  # (critic_loss_own / _pool: the privileged head's alone, as before)
+				losses[f"visible_{name}"].append(float(free_loss.detach()) * read)
+				losses[name].append(float(loss.detach()) * read)  # (critic_loss_own / _pool: the privileged head's alone, as before)
 				loss = loss + free_loss
 			if name == "own" and own_weight != 1.0:  # (config.critic_own_balance: our rows' share of the critic's movement)
 				loss = loss * own_weight
-			opt.zero_grad(set_to_none=True)
+			if first:
+				opt.zero_grad(set_to_none=True)
 			loss.backward()
-			norm = torch.nn.utils.clip_grad_norm_(cm.parameters(), max(float(config.grad_clip), 1e-6))  # (its return: the norm before the clip)
-			grads[name].append(float(norm))
-			opt.step()
+			if last:
+				norm = torch.nn.utils.clip_grad_norm_(cm.parameters(), max(float(config.grad_clip), 1e-6))  # (its return: the norm before the clip)
+				grads[name].append(float(norm))
+				opt.step()
 			if not hasattr(cm, "free"):
-				losses[name].append(float(loss.detach()))
+				losses[name].append(float(loss.detach()) * read)
 			sequence.append((name, losses[name][-1]))  # (the steps in order, own and pool: the learner's critic_steps/ charts)
 		except torch.OutOfMemoryError:
-			opt.zero_grad(set_to_none=True)
+			if games is None or first:
+				opt.zero_grad(set_to_none=True)
 			if torch.cuda.is_available():
 				torch.cuda.empty_cache()
-			if len(idx) <= CRITIC_OOM_FLOOR:
+			if len(idx) <= CRITIC_OOM_FLOOR or (games is not None and len(np.unique(games)) < 2):
 				raise
 			oom["retries"] = oom.get("retries", 0) + 1
-			half = len(idx) // 2
-			step_rows(name, idx[:half], {k: v[:half] for k, v in x.items()})
-			step_rows(name, idx[half:], {k: v[half:] for k, v in x.items()})
+			if games is None:
+				half = len(idx) // 2
+				step_rows(name, idx[:half], {k: v[:half] for k, v in x.items()})
+				step_rows(name, idx[half:], {k: v[half:] for k, v in x.items()})
+			else:  # (whole games: the chunk's games in two halves, each half whole games, the group's gradient still one)
+				ug = np.unique(games)
+				a_ = np.isin(games, ug[: len(ug) // 2])
+				for part_, f_, l_ in ((a_, first, False), (~a_, False, last)):
+					sel = torch.as_tensor(np.flatnonzero(part_), device=idx.device)
+					step_rows(name, idx[sel], {k: v[sel] for k, v in x.items()}, games=games[part_], scale=scale, first=f_, last=l_)
 	own_iter = prefetch(own_chunks)
 	sources = [("own", own_iter, len(own_chunks)), ("pool", pool_iter, len(pool_chunks))]
 	left = {name: count for name, _, count in sources}
+	pool_at = 0
 	while any(left.values()):
 		for name, it, _ in sources:
-			if not left[name]:
+			if not left[name] or (whole and name == "pool" and left["own"]):  # (whole games: our own rows' steps first, never inside a group's accumulation)
 				continue
 			left[name] -= 1
 			rows, inputs = next(it)
 			idx = torch.as_tensor(np.asarray(rows), device=device)
-			step_rows(name, idx, model_inputs(inputs) if name == "own" else inputs)
+			if whole and name == "pool":
+				games_, scale_, first_, last_ = whole_meta[pool_at]
+				pool_at += 1
+				step_rows(name, idx, inputs, games=games_, scale=scale_, first=first_, last=last_)
+			else:
+				step_rows(name, idx, model_inputs(inputs) if name == "own" else inputs)
 			if crit.get("pace") is not None:  # (config.critic_pace)
 				crit["pace"]()
 	cm.eval()

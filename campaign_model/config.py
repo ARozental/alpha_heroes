@@ -481,6 +481,10 @@ class CampaignConfig:
 	# the update's games in K = round(decisions / batch_size) groups of whole games, one optimizer step a group (train.
 	# game_order); game_equal_weight: each game the same total weight in its step. Off: the passes as before, bit for bit
 	batch_by_game: bool = False
+	# (e5 for the user, 2026-11-24 16:29) the critic's take by whole games (nk2_stream.take_games) and its steps of about
+	# critic_step_rows rows, each a group of whole games (train.game_groups' packing) at equal weight, one pass; False: as before
+	critic_whole_games: bool = False
+	critic_step_rows: int = 1024
 	game_equal_weight: bool = False
 	grad_split_probe: bool = False  # (a reading, e5 2026-11-24 12:36: the policy gradient's cosine between two halves of the rows and of the games, before each update's steps)
 	mix_readings_shift: str = ""  # (dry runs only: comma-separated shifts added to the NK2 held-out's successive readings, the hold rule's test; "": none)
