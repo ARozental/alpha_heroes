@@ -4390,6 +4390,7 @@ class CampaignLearner:
 				critic_ran = CampaignLearner._critic_step(self, epoch)
 			if critic_ran:
 				CampaignLearner._joint_memory_line(self, "after the critic's update")
+			CampaignLearner._joint_release_critic_graphs(self)
 		return ran
 
 	def _yield_flag(self, reuse=False):
@@ -4450,6 +4451,25 @@ class CampaignLearner:
 			gc.collect()
 			torch.cuda.empty_cache()
 		print(f"campaign: stage joint_mix: the policy's graphs released before the critic's update ({', '.join(names)}); the card's reserve now {torch.cuda.memory_reserved() / 2**30:.2f} GiB", flush=True)
+
+	def _joint_release_critic_graphs(self):
+		"""(joint_mix, e5 2026-11-24 17:18) the critic's read graphs (train.read_graphs: kept on every critic module that
+		holds them) let go after its update, as the policy's are before it: kept, their ~6 GiB of private pools sat beside
+		the policy's every-slot step graph (v1924, v1925: 21.8-22.0 GiB reserved of the 22.29 cap); its next update
+		records them again (forward only, no gradient)."""
+		if getattr(getattr(self, "device", None), "type", None) != "cuda":
+			return
+		holders = [m for m in {id(m): m for m in (getattr(self, "critic", None), getattr(self, "critic_ema", None), getattr(self, "credit_critic", None)) if m is not None}.values() if "_read_graphs" in m.__dict__]
+		if not holders:
+			return
+		torch.cuda.synchronize()
+		for m in holders:
+			m.__dict__.pop("_read_graphs", None)
+		import gc
+
+		gc.collect()
+		torch.cuda.empty_cache()
+		print(f"campaign: stage joint_mix: the critic's read graphs released after its update ({len(holders)} holder{'s' if len(holders) > 1 else ''}); the card's reserve now {torch.cuda.memory_reserved() / 2**30:.2f} GiB", flush=True)
 
 	def _joint_schedule(self):
 		"""Our games' share +critic_own_share_step every critic_own_share_every policy updates while the NK2 held-out's last

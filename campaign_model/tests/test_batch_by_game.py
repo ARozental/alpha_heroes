@@ -233,3 +233,23 @@ def test_no_autograd_graph_outlives_an_update(monkeypatch):
 	before = graphs()
 	run_with_labels(x, streams, start, decisions, targets, advantages, True, monkeypatch, minibatch_counts=True)
 	assert not graphs() - before
+
+
+def test_the_critics_read_graphs_are_let_go_after_its_update(monkeypatch, capsys):
+	"""(e5 2026-11-24 17:18) joint_mix: the critic's read graphs (its _read_graphs) dropped after the critic's update, the
+	cache emptied; nothing done off CUDA."""
+	from types import SimpleNamespace
+
+	from campaign_model.learner import CampaignLearner
+
+	critic = SimpleNamespace(_read_graphs=object())
+	learner = SimpleNamespace(device=torch.device("cpu"), critic=critic)
+	CampaignLearner._joint_release_critic_graphs(learner)
+	assert "_read_graphs" in critic.__dict__
+	learner.device = SimpleNamespace(type="cuda")
+	calls = []
+	monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: calls.append("sync"))
+	monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("empty"))
+	monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *a: 0)
+	CampaignLearner._joint_release_critic_graphs(learner)
+	assert "_read_graphs" not in critic.__dict__ and calls == ["sync", "empty"] and "read graphs released" in capsys.readouterr().out
