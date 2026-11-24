@@ -1469,6 +1469,260 @@ def recruit_worth(x, t, cannot):
 	return bought * worth.unsqueeze(-1)
 
 
+# The start policy's purchase terms (e5 for the user, 2026-11-23 18:1x-18:28, arms A and N): each a small _feature_ function
+# with its switch inside, 0 when off; one collector a place (recruit_entry_terms, build_charges, hire_charges) and hall_mark, so
+# the forward gains one call each
+
+
+def _idle_town(t, leaderless, danger):
+	"""Army put into the garrison of a safe town of ours with no hero of ours to lead it is idle: it waits for a hero that may
+	never come (the user, 2026-11-23: "this should be around 0 ... Obviously that is true only for towns not under threat").
+	The logits [B, TO]: idle_weight (features.recruit_idle, 0..12 from 6, learnable) x leaderless x (1 - the town's danger).
+	The danger gate is the point: this morning's ungated version (army_return) emptied garrisons and cost survival."""
+	return t.idle_weight() * leaderless * (1 - danger.clamp(0, 1).float())
+
+
+def _feature_idle_recruit(x, t, danger):
+	"""(A1, switch recruit_idle) a RECRUIT into the garrison of a town of ours with no hero of ours there to lead it (no
+	visitor, no garrisoned hero): _idle_town on each such entry [B, TO, 1, 1, N_RECRUIT_TARGETS] (the garrison target only),
+	0 off."""
+	if not getattr(t, "recruit_idle_on", False):
+		return 0.0
+	to = c.OWN_TOWNS
+	leaderless = ((x["t_visiting"][:, :to] < 0) & (x["t_garrison_hero"][:, :to] < 0)).float()
+	garrison = (torch.arange(c.N_RECRUIT_TARGETS, device=leaderless.device) == 0).float()
+	return _idle_town(t, leaderless, danger)[:, :, None, None, None] * garrison
+
+
+def _feature_idle_army(x, t, danger):
+	"""(GI, switch idle_moves, e5 for the user 2026-11-23 20:54) an ARMY move from a hero of ours into the garrison of a town
+	of ours with no garrisoned hero: _idle_town on each such entry [B, HD, 1, HD, 1] (never into a garrison hero, a mine's or
+	a garrison object's army: garrison_cost prices those), 0 off."""
+	if not getattr(t, "idle_moves_on", False):
+		return 0.0
+	ho, to, hd = c.OWN_HEROES, c.OWN_TOWNS, c.N_HOLDERS
+	idle = _idle_town(t, (x["t_garrison_hero"][:, :to] < 0).float(), danger[:, :to])  # [B, TO]
+	out = torch.zeros(idle.shape[0], hd, 1, hd, 1, device=idle.device)
+	out[:, :ho, 0, ho : ho + to, 0] = idle[:, None, :]
+	return out
+
+
+def _feature_idle_drop(x, t, danger):
+	"""(GI, switch idle_moves) DROP_SLOW and DROP_FOREIGN whose stacks go into the garrison of the town the hero visits
+	(h_drop_kept; a disband is not charged), the town with no garrisoned hero: _idle_town of that town on the hero's row
+	[B, HO, N_MULTI], 0 off."""
+	if not getattr(t, "idle_moves_on", False):
+		return 0.0
+	ho, to = c.OWN_HEROES, c.OWN_TOWNS
+	idle = _idle_town(t, (x["t_garrison_hero"][:, :to] < 0).float(), danger[:, :to])  # [B, TO]
+	visits = (x["t_visiting"][:, :to, None] == torch.arange(ho, device=idle.device)).float()  # [B, TO, HO]: town t visited by hero h
+	by_hero = (visits * idle[:, :, None]).sum(dim=1)  # [B, HO]
+	kept = x["h_drop_kept"][:, :ho].float()  # [B, HO, 2]: DROP_SLOW's, DROP_FOREIGN's into a garrison
+	out = torch.zeros(idle.shape[0], ho, c.N_MULTI, device=idle.device)
+	out[:, :, c.MultiKind.DROP_SLOW] = by_hero * kept[:, :, 0]
+	out[:, :, c.MultiKind.DROP_FOREIGN] = by_hero * kept[:, :, 1]
+	return out
+
+
+def _feature_take_before_leaving(x, t, danger):
+	"""(T, switch recruit_take, e5 for the user 2026-11-23 18:44) a RECRUIT into a hero of ours that is in the town, any hero
+	(a scout can carry it to the main hero), x (1 - the town's danger): the creatures go with a hero before it walks off
+	(it left without buying on 0.73 of the days it could, H5f's eval games). Under recruit_same the hero term of recruit_prior
+	is normalised away at the best legal entry; here it is added after, so it reaches the type's offer. The logits onto
+	each such entry [B, TO, 1, 1, N_RECRUIT_TARGETS] (take_weight, 0..8 from 4; the hero target only), 0 off."""
+	if not getattr(t, "recruit_take_on", False):
+		return 0.0
+	hero = (torch.arange(c.N_RECRUIT_TARGETS, device=danger.device) == 1).float()
+	return (t.take_weight() * (1 - danger.clamp(0, 1).float()))[:, :, None, None, None] * hero
+
+
+def own_heroes(x):
+	"""Our heroes present [B, OWN_HEROES]."""
+	return x["h_present"][:, : c.OWN_HEROES].bool() & (x["h_owner"][:, : c.OWN_HEROES] == c.OWNER_SELF)
+
+
+def _feature_take_stronger(x, t, stronger):
+	"""(G1, switch take_stronger, e5 for the user 2026-11-23 19:03) at an exchange, TAKE_BEST, TAKE_BEST_FAST and GIVE_ALL
+	into the stronger hero (stronger: model.stronger_receiver [B, 2]) gain gather_weight (0..8 from 4): Nullkiller2's
+	exchange, the main hero takes the best army (pickBestCreatures); a start weight on the user's word (2026-11-23: "change
+	starting weights so it would just do it"); Φ agrees weakly (the stronger hero's multiplier). The engine offers TAKE_BEST
+	only when it changes something (armies::takeBest); GIVE_ALL also for artifacts alone, so it gains only where the giver
+	hands over more than its one kept creature. The same term on the three keeps their order. [B, TO, N_MULTI] or 0 off."""
+	if not getattr(t, "take_stronger_on", False):
+		return 0.0
+	pair = (x["x_heroes"] - 1).clamp(min=0)  # [B, 2]: row r's receiver; its giver the other
+	creatures = x["h_army_count"][:, : c.OWN_HEROES].clamp(min=0).sum(dim=-1).float()  # [B, HO] (ours: exact counts)
+	gives = (creatures.gather(1, pair.flip(1)) > 1).float()
+	b = pair.shape[0]
+	out = torch.zeros(b, c.OWN_TOWNS, c.N_MULTI, device=pair.device)
+	weight = t.gather_weight() * stronger
+	out[:, :2, c.MultiKind.GIVE_ALL] = weight * gives
+	out[:, :2, c.MultiKind.TAKE_BEST] = weight
+	out[:, :2, c.MultiKind.TAKE_BEST_FAST] = weight
+	return out
+
+
+def _feature_bring_army(t, mover_gold, other_gold, reach, flags, ferry):
+	"""(G2, switch bring_army, e5 for the user 2026-11-23 19:03) a MOVE of the weaker of two heroes of ours onto the stronger
+	one's tile reached today (w_turns 0), the pair changed since its last exchange (schema 21's TILE_PAIR_UNCHANGED off):
+	bring_weight (0..2 from 1) x value_logit(the mover's army in gold), in place of the ferry pull on that tile (ferry: its
+	logits there). Hired heroes keep their own armies (~2/3 of the main's at day 7) and our meetings end empty 0.68 of the
+	time; a scout carrying its army to the main hero is the user's own picture (2026-11-23 18:43). Logits onto each tile
+	[K, W, W] or 0 off; no TRAVEL part, no pull on the stronger hero."""
+	if not getattr(t, "bring_army_on", False):
+		return 0.0
+	on = (other_gold > mover_gold[:, None, None]) & (reach == 0) & ~bit(flags, c.TILE_PAIR_UNCHANGED)
+	bring = t.bring_weight() * value_logit(mover_gold)[:, None, None]
+	return torch.where(on, bring - ferry, torch.zeros_like(ferry))
+
+
+def multi_entry_terms(x, t, stronger, danger):
+	"""The collector of MULTI's entry terms (logits onto each entry [B, TO, N_MULTI] or 0): G1's take into the stronger hero,
+	less GI's idle drops (rows: our heroes, OWN_HEROES = OWN_TOWNS)."""
+	return _feature_take_stronger(x, t, stronger) - _feature_idle_drop(x, t, danger)
+
+
+def army_entry_terms(x, t, known):
+	"""The collector of ARMY's entry terms (logits onto each entry [B, HD, A, HD, AMOUNTS] or 0): less GI's idle moves."""
+	return -_feature_idle_army(x, t, known.town_danger)
+
+
+def move_entry_terms(t, mover_gold, other_gold, reach, flags, ferry):
+	"""The collector of MOVE's prior terms (logits onto each window tile [K, W, W] or 0): G2's bring the army."""
+	return _feature_bring_army(t, mover_gold, other_gold, reach, flags, ferry)
+
+
+def _hall_need(x, t):
+	"""(R, hall_delay) the pending hall's exact quantities [B] each: need, the gold still to pay for the hall path to the NEXT
+	hall (Town Hall, else City Hall, never the Capitol; the hall's gold + its missing prerequisites' gold) in the town of ours
+	where it is smallest; daily, the gold a day that hall adds over the one below (500 a Town Hall, 1,000 a City Hall); gold
+	at hand; daily gold income (at least 1); pending, whether any town of ours has a hall to go."""
+	to = c.OWN_TOWNS
+	faction = vocab_index(x["t_faction"][:, :to], c.FACTION_VOCAB)
+	built = x["t_built"][:, :to].bool()
+	gold_cost = t.building_resources[faction][..., 6].float()  # [B, TO, NB]
+	requires = t.building_requires[faction]  # [B, TO, NB, NB]
+	def path(hall):
+		return gold_cost[:, :, hall] + ((requires[:, :, hall, :] & ~built).float() * gold_cost).sum(dim=-1)
+	no_town_hall, no_city_hall = ~built[..., TOWN_HALL], ~built[..., CITY_HALL]
+	goal = own_towns(x) & (no_town_hall | no_city_hall)
+	need = torch.where(no_town_hall, path(TOWN_HALL), path(CITY_HALL))
+	adds = torch.where(no_town_hall, torch.full_like(need, 500.0), torch.full_like(need, 1000.0))
+	need = torch.where(goal, need, torch.full_like(need, float("inf")))
+	smallest, which = need.min(dim=1)
+	pending = goal.any(dim=1)
+	need = torch.where(pending, smallest, torch.zeros_like(smallest))
+	daily = torch.where(pending, adds.gather(1, which.unsqueeze(1)).squeeze(1), torch.zeros_like(smallest))
+	return need, daily, x["g_resources"][:, 6].clamp(min=0).float(), x["g_income"][:, 6].float().clamp(min=1.0), pending
+
+
+def hall_delay(x, t, price):
+	"""(R, hall_delay, e5 for the user 2026-11-23 21:14: the alternative cost of a gold purchase while a hall is pending) for
+	purchases of gold price p (any shape [B, ...]): dip, the part of p out of the hall's need, clamp(p - max(gold - need, 0),
+	0, p); lost, the hall's income lost by the days it delays the hall, dip x daily / income; 0 with no hall pending. Linear,
+	nothing saturating. Returns (lost, dip, need, gold, income) broadcast to price."""
+	need, daily, gold, income, pending = _hall_need(x, t)
+	shape = (-1,) + (1,) * (price.dim() - 1)
+	need, daily, gold, income, pending = need.view(shape), daily.view(shape), gold.view(shape), income.view(shape), pending.view(shape)
+	dip = torch.minimum((price - (gold - need).clamp(min=0)).clamp(min=0), price) * pending.float()
+	return dip * daily / income, dip, need, gold, income
+
+
+def hall_delay_views(x, t, price):
+	"""(R) the network's bounded views of the hall delay [*price.shape, 3]: lost / p; the days of delay, dip / income over 7
+	(capped at 1 in the view only); the share of the need already at hand, min(gold / need, 1) (0 with no hall pending)."""
+	lost, dip, need, gold, income = hall_delay(x, t, price)
+	pending = need > 0
+	return torch.stack([torch.where(price > 0, lost / price.clamp(min=1.0), torch.zeros_like(lost)), (dip / income / 7).clamp(max=1.0), torch.where(pending, (gold / need.clamp(min=1.0)).clamp(max=1.0), torch.zeros_like(gold)).expand_as(lost)], dim=-1)
+
+
+def entry_prices(x, t, cannot):
+	"""(R) the gold price of each BUILD entry [B, TO, NB], RECRUIT entry [B, TO, LV, AM] (recruit_worth's count of creatures)
+	and hire [B]."""
+	to = c.OWN_TOWNS
+	faction = vocab_index(x["t_faction"][:, :to], c.FACTION_VOCAB)
+	build = t.building_resources[faction][..., 6].float()
+	creatures = x["t_available_creature"][:, :to]
+	index = vocab_index(creatures, c.CREATURE_VOCAB)
+	have = x["g_resources"].clamp(min=0).float()
+	cost = t.creature_resources[index]
+	afford = torch.where(cost > 0, torch.floor(have[:, None, None, :] / cost.clamp(min=1e-6)), torch.full_like(cost, 1e9)).amin(dim=-1)
+	available = x["t_available"][:, :to].clamp(min=0).float() * (creatures >= 0)
+	bought = torch.ceil(torch.minimum(available, afford).unsqueeze(-1) * constant(c.RECRUIT_FRACTIONS, have.device, torch.float32))
+	bought = torch.where(cannot.unsqueeze(-1), torch.minimum(available, torch.ones_like(available)).unsqueeze(-1).expand_as(bought), bought)
+	recruit = bought * (cost[..., 6] * (creatures >= 0)).unsqueeze(-1)
+	return build, recruit, torch.full_like(have[:, 0], 2500.0)
+
+
+def _feature_hall_delay_hire(x, t):
+	"""(R, switch hall_delay_charge, off) a hire's share of the pending hall's income it delays, in the start policy: delay_weight
+	(0..12 from 6, learnable) x lost / its price (2,500); no hero count anywhere (the user, 2026-11-23 21:10: "making the
+	alternative cost easily seeable ... is better" than punishing more heroes). The logits off a hire [B], 0 off."""
+	if not getattr(t, "hall_delay_charge_on", False):  # (its own switch, off: R's replay, 21:19, showed a flat charge removing day-1 hires; the user does not want hires punished)
+		return 0.0
+	price = torch.full_like(x["g_resources"][:, 6].float(), 2500.0)
+	lost = hall_delay(x, t, price)[0]
+	return t.delay_weight() * lost / price
+
+
+def _feature_spend_pause(t, pause):
+	"""(N, switch spend_pause) Nullkiller2's rule that the gold goes to the hall first: BuyArmyBehavior buys no army while
+	short of gold before a City Hall (recruit_pause: gold pressure, a town of ours without one, no threat), BuildingBehavior
+	under gold pressure builds income buildings only, RecruitHero spends free gold only. Soft on purpose (the user,
+	2026-11-23 18:25: "stronger soft penalty but still overrideable if a reward is available"): the logits off a gold
+	purchase off the hall path (BUILD's entries off it; not HIRE: hire_charges), pause_weight (0..12 from 6 under the switch, learnable) x recruit_pause [B]; 0 off. RECRUIT's
+	own pause stays where it was (its offer, model_v2), at this weight under the switch."""
+	if not getattr(t, "spend_pause_on", False):
+		return 0.0
+	return t.nk2_weights()[3] * pause
+
+
+def hall_mark(x, t):
+	"""Each town's hall chain target (x["hall_next"], AlphaMapAI::hallNext) [B, TO, NB] as a float mark; under hall_city_only
+	(H1, the user 2026-11-23: "not sure about the capitol one") through the City Hall only: a town with one marks nothing."""
+	mark = x["hall_next"][:, : c.OWN_TOWNS].float()
+	if getattr(t, "hall_city_only_on", False):
+		mark = mark * (~x["t_built"][:, : c.OWN_TOWNS, CITY_HALL].bool()).float().unsqueeze(-1)
+	return mark
+
+
+def recruit_entry_terms(x, t, known):
+	"""The collector of RECRUIT's entry terms (logits onto each entry [B, TO, LV, AM, TARGETS] or 0): T's take before
+	leaving, less A1's idle charge."""
+	return _feature_take_before_leaving(x, t, known.town_danger) - _feature_idle_recruit(x, t, known.town_danger)
+
+
+def build_charges(x, t, known):
+	"""The collector of BUILD's entry terms (logits off each entry [B, TO, NB] or 0): the spend pause on entries off the
+	hall path (hall_mark)."""
+	pause = _feature_spend_pause(t, known.recruit_pause)
+	if isinstance(pause, float):
+		return pause
+	return pause[:, None, None] * (1 - hall_mark(x, t))
+
+
+def _feature_pause_hire(x, t, pause):
+	"""(N2, switch pause_hires, e5 for the user 2026-11-23 19:03) the spend pause on a hire once we have two heroes or more:
+	Nullkiller2's RecruitHero spends free gold only (the hall's cost is locked), seen as no growth in its heroes between day 4
+	and its City Hall (2.16, 2.12, 1.99 a seat at days 4, 7, 14); a first scout is never paused. The logits off a hire [B]
+	(_feature_spend_pause's, under spend_pause), 0 off."""
+	if not getattr(t, "pause_hires_on", False):
+		return 0.0
+	paused = _feature_spend_pause(t, pause)
+	if isinstance(paused, float):
+		return 0.0
+	heroes = (x["h_present"][:, : c.OWN_HEROES] & (x["h_owner"][:, : c.OWN_HEROES] == c.OWNER_SELF)).sum(dim=1)
+	return paused * (heroes >= 2).float()
+
+
+def hire_charges(x, t, known):
+	"""The collector of HIRE's entry terms (logits off each entry [B, 1, 1] or 0): N2's pause on a hire past the first scout.
+	The plain spend pause stays off HIRE (e5 for the user, 2026-11-23 18:44): hires before a second hero equal Nullkiller2's,
+	and pausing every hire cut them from 0.14 to 0.04 a player-day."""
+	paused = _feature_pause_hire(x, t, known.recruit_pause) + _feature_hall_delay_hire(x, t)
+	return paused if isinstance(paused, float) else paused[:, None, None]
+
+
 def days_to_afford(x, t):
 	"""(batch 2's save, e5 for the user 2026-11-23) each building's days until our income pays what we lack of it
 	[B, TO, N_BUILDINGS]: the shortfall at resource prices over our daily income at resource prices (g_income), at most 28."""

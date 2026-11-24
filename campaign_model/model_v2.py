@@ -624,6 +624,11 @@ class CampaignModelV2(nn.Module):
 		# zero at the start: the outputs as before, bit for bit, until it learns. Policy-only: the critic's body drops them)
 		self.build_loss_view = nn.Sequential(nn.Linear(2, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
 		self.recruit_loss_view = nn.Sequential(nn.Linear(2, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
+		# (R, switch hall_delay, e5 for the user 2026-11-23 21:14: the hall delay's bounded views, features.hall_delay_views, seen by
+		# the learned side of HIRE, RECRUIT and BUILD: tiny layers, zero at the start; policy-only, the critic's body drops them)
+		self.hire_delay_view = nn.Sequential(nn.Linear(3, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
+		self.recruit_delay_view = nn.Sequential(nn.Linear(3, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
+		self.build_delay_view = nn.Sequential(nn.Linear(3, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
 		zero_output(self.build_situational.down)
 
 		# (config.critic_net, the user 2026-11-18) the link loss's map of the policy's state onto the separate critic's,
@@ -1139,6 +1144,10 @@ class CampaignModelV2(nn.Module):
 
 	# ---- decide: every logit a match, one softmax ----
 
+	def delay_views(self, x, known):
+		"""(R) features.hall_delay_views through the three tiny layers: (BUILD, RECRUIT, HIRE) logits, or None off."""
+		return _delay_views_impl(self, x, known)
+
 	def decide(self, state, known):
 		x = state.x
 		b, d = x["g_day"].shape[0], self.dim
@@ -1208,7 +1217,7 @@ class CampaignModelV2(nn.Module):
 		hall_on, save_on = getattr(self.features, "hall_bonus_on", False), getattr(self.features, "hall_save_on", False)
 		if hall_on or save_on:  # (batch 2, e5 for the user 2026-11-23: the hall chain's target + hall_bonus; a save entry = that + nothing traded - save_day_cost x the days to afford it)
 			bonus, day_cost = self.features.hall_weights()
-			build_known = build_known + bonus * x["hall_next"][:, :TO].to(build_known.dtype)
+			build_known = build_known + bonus * ft.hall_mark(x, self.features).to(build_known.dtype)
 			if save_on:
 				save = x["build_save"][:, :TO].bool()
 				build_known = torch.where(save, build_known - day_cost * ft.days_to_afford(x, self.features), build_known)
@@ -1216,6 +1225,7 @@ class CampaignModelV2(nn.Module):
 		learned[A_.BUILD] = self.build_scores(own_towns, x) + self.build_bias + self.build_situational(known.build_entry.to(own_towns.dtype)).squeeze(-1) * self.features.economy_on()  # (x the switch: its biases once trained are not 0 on a zero entry)
 		if hasattr(self, "build_loss_view"):  # (the force buy's cost as an input of the learned side: 0 at the start)
 			learned[A_.BUILD] = learned[A_.BUILD] + self.build_loss_view(force_views(x, self.features, "build").to(own_towns.dtype)).squeeze(-1)
+		build_charge = build_charge + ft.build_charges(x, self.features, known)  # (the collector of BUILD's entry terms: 0 with their switches off)
 		prior[A_.BUILD] = self.nk2_build(known.build_rewards).squeeze(-1) - build_charge + build_known
 		offers[A_.BUILD] = best_legal(build_known - build_charge, x["build_mask"])
 		# RECRUIT: the town and each creature level's token, the amounts; Nullkiller2's prior
@@ -1254,9 +1264,9 @@ class CampaignModelV2(nn.Module):
 		home_weight, defend_weight, ferry_weight, hire_weight, _ = self.features.pull_weights()  # (TRADE: trade_cost_weight since 2026-11-04)
 		if getattr(self.features, "recruit_same_on", False):  # (batch 1b, e5 for the user 2026-11-23: the table and the type's offer from the same numbers: the worth bought + recruit_prior - the charge)
 			worth = ft.value_logit(ft.recruit_worth(x, self.features, known.recruit_short))[..., None].expand_as(learned[A_.RECRUIT])
-			preference = self.features.recruit_prior(known.town_danger).expand_as(learned[A_.RECRUIT])
+			preference = self.features.recruit_preference(known.town_danger).expand_as(learned[A_.RECRUIT])
 			best = best_legal(preference, x["recruit_mask"]).reshape((-1,) + (1,) * (preference.dim() - 1))
-			prior[A_.RECRUIT] = worth + (preference - best) - recruit_charge  # (recruit_prior orders the entries, its best legal one at 0: the worth alone sets the type's pull, B1 2026-11-23)
+			prior[A_.RECRUIT] = worth + (preference - best) - recruit_charge + ft.recruit_entry_terms(x, self.features, known)  # (recruit_prior orders the entries, its best legal one at 0: the worth alone sets the type's pull, B1 2026-11-23; the collector of RECRUIT's entry terms after the ordering, so they reach the offer)
 			offers[A_.RECRUIT] = -pause_weight * known.recruit_pause + best_legal(prior[A_.RECRUIT], x["recruit_mask"])
 		elif getattr(self.features, "recruit_offer_on", False):  # (config.recruit_offer, e5 for the user 2026-11-23: RECRUIT's offer in BUILD's form, the worth it buys as a logit less its trades' charge; off: as before, bit for bit)
 			worth = ft.value_logit(ft.recruit_worth(x, self.features, known.recruit_short))[..., None].expand_as(learned[A_.RECRUIT])
@@ -1273,9 +1283,13 @@ class CampaignModelV2(nn.Module):
 		# HIRE: the town's query against each hero for hire (the same hero space as ours) + what the hire does to Φ
 		worth = torch.cat([scales(known.tavern_worth.clamp(min=0), (1000, 3000, 10000)), torch.tanh(known.hire_gain / 2000).unsqueeze(-1)], dim=-1)
 		learned[A_.HIRE] = torch.einsum("btd,bsd->bts", self.hire_q(own_towns), self.hire_k(state.tavern)) / math.sqrt(d) + self.hire_worth(worth).squeeze(-1).unsqueeze(1)
+		delay = self.delay_views(x, known)  # (R: the hall delay seen by the learned side, (build, recruit, hire) or None off)
+		if delay is not None:
+			learned[A_.HIRE], learned[A_.RECRUIT], learned[A_.BUILD] = learned[A_.HIRE] + delay[2], learned[A_.RECRUIT] + delay[1], learned[A_.BUILD] + delay[0]
 		prior[A_.HIRE] = ft.value_logit(known.hire_gain).unsqueeze(1).expand(b, TO, c.N_TAVERN)
 		if known.get("hire_main") is not None:  # (M: the bonus for a hero that would become our new main)
 			prior[A_.HIRE] = prior[A_.HIRE] + known.hire_main.unsqueeze(1)
+		prior[A_.HIRE] = prior[A_.HIRE] - ft.hire_charges(x, self.features, known)  # (the collector of HIRE's entry terms: 0 with their switches off)
 		offers[A_.HIRE] = best_legal(prior[A_.HIRE], x["hire_mask"]) + hire_weight * known.hire_want
 		# ARMY and UPGRADE: each stack (its holder's token with it) against each holder
 		holders = torch.cat([own_heroes, own_towns, state.other.unsqueeze(1)], dim=1)
@@ -1299,6 +1313,7 @@ class CampaignModelV2(nn.Module):
 			if getattr(self.features, "army_return_gate_on", False):  # (H6, e5 2026-11-23 11:2x, replay only: a move into a garrison that does not cover its town's danger (left_danger above ARMY_GATE_DANGER) is free)
 				covered[:, HO : HO + TO] = (known.left_danger[:, :TO] <= ft.ARMY_GATE_DANGER).to(covered.dtype)
 			prior[A_.ARMY] = prior[A_.ARMY] - self.features.army_take_value() * hero_to_town[None, :, None, :, None] * covered[:, None, None, :, None] * whole
+		prior[A_.ARMY] = prior[A_.ARMY] + ft.army_entry_terms(x, self.features, known)  # (the collector of ARMY's entry terms: 0 with their switches off)
 		if getattr(self.features, "army_group_on", False):  # (batch 1a: the legal entries the prior cannot tell apart (exactly 0) count as one option, each less log(their number))
 			zero = (prior[A_.ARMY] == 0) & x["army_mask"].bool()
 			n = zero.flatten(1).sum(dim=1).clamp(min=1).to(prior[A_.ARMY].dtype)
@@ -1511,6 +1526,16 @@ def log_sum(a, b):
 	"""log(exp(a) + exp(b)), b finite (torch.logaddexp in operators the ONNX export has; a may be -inf: then b)."""
 	top = torch.maximum(a, b)
 	return top + torch.log(torch.exp(a - top) + torch.exp(b - top))
+
+
+def _delay_views_impl(model, x, known):
+	"""(R, switch hall_delay) the learned side's logits from the hall delay's views (features.hall_delay_views) at each entry:
+	(BUILD [B, TO, NB], RECRUIT [B, TO, LV, AM, 1], HIRE [B, 1, 1]); None off."""
+	if not getattr(model.features, "hall_delay_on", False):
+		return None
+	build_p, recruit_p, hire_p = ft.entry_prices(x, model.features, known.recruit_short)
+	view = lambda layer, price: layer(ft.hall_delay_views(x, model.features, price)).squeeze(-1)  # noqa: E731
+	return view(model.build_delay_view, build_p), view(model.recruit_delay_view, recruit_p)[..., None], view(model.hire_delay_view, hire_p)[:, None, None]
 
 
 def force_views(x, t, kind):

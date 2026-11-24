@@ -694,6 +694,31 @@ ARM_SWITCHES = {
 	"Y4": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_linear": True, "hall_bonus": True, "force_loss_high": True, "hall_save": True, "save_blocks_recruit": True, "save_recruit_price": True},
 	"Y2": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True, "charge_net": True, "hall_bonus": True, "hall_save": True},
 	"G": {"recruit_offer": True, "move_plain_group": True, "army_group": True, "fight_group": True, "recruit_same": True, "army_return": True, "cast_bias": True},
+	# (e5 for the user 2026-11-23 18:1x-18:28, judged at day 7: A = h5 + A1 (a garrison buy with no hero there to lead it,
+	# charged); N = A + spend_pause (NK2's pause, stronger, on every gold purchase off the hall path) + hall_city_only (the
+	# hall bonus through the City Hall only, 0..8 from 4))
+	"A": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True},
+	# (T = N + recruit_take: a hero of ours in the town buys before it leaves, any hero, e5 for the user 2026-11-23 18:44)
+	"T": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_city_only": True, "recruit_take": True},
+	# (N2 = N + pause_hires: the spend pause on a hire once we have two heroes, e5 for the user 2026-11-23 19:03)
+	"N2": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_city_only": True, "pause_hires": True},
+	# (GA = N2 + take_stronger + bring_army, GAN = N + the same: the gather arm for the day-7 gap, e5 for the user 2026-11-23 19:03; "G" is the morning's arm)
+	"GA": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_city_only": True, "pause_hires": True, "take_stronger": True, "bring_army": True},
+	"GAN": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_city_only": True, "take_stronger": True, "bring_army": True},
+	# (GI = GA + idle_moves: army a hero puts into a safe leaderless garrison charged as recruit_idle's, e5 for the user 2026-11-23 20:54)
+	"GI": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_city_only": True, "pause_hires": True, "take_stronger": True, "bring_army": True, "idle_moves": True},
+	# (GT = GA + recruit_take, GIT = GI + recruit_take: a hero in the town buys before it leaves, the unbought stock's leak, e5 for the user 2026-11-23 20:56)
+	"GT": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_city_only": True, "pause_hires": True, "take_stronger": True, "bring_army": True, "recruit_take": True},
+	"GIT": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_city_only": True, "pause_hires": True, "take_stronger": True, "bring_army": True, "idle_moves": True, "recruit_take": True},
+	# (R = N + hall_delay: a hire's alternative cost while a hall is pending, in HIRE's prior and seen by the learned side;
+	# RG = R + take_stronger + bring_army; e5 for the user 2026-11-23 21:14)
+	"R": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_city_only": True, "hall_delay": True},
+	"RG": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_city_only": True, "hall_delay": True, "take_stronger": True, "bring_army": True},
+	# (NC = N with the hall path past the City Hall: the bonus (0..8 from 4) on hall_next's mark for every hall, the Capitol's chain
+	# included (hall_wide, not hall_city_only); NV = N + the hall delay's views alone (hall_delay; its HIRE charge off): e5 for the user 2026-11-23 21:23)
+	"NC": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True},
+	"NV": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_city_only": True, "hall_delay": True},
+	"N": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_city_only": True},
 }
 X2_ORDER = [("X", 1), ("X2", 0), ("X2", 1)] + [(arm, r) for r in range(2, 200) for arm in ("P", "X", "X2")]  # (restart 9's)
 
