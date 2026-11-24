@@ -28,6 +28,7 @@ import json
 import queue
 import random
 import threading
+import os
 import time
 import traceback
 from collections import Counter, defaultdict, deque
@@ -2094,6 +2095,14 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 	return stats
 
 
+# (e5 2026-11-24 17:03) ppo_update's parts, each timed (t_<name>): the prepass's decode wait, policy forward, critic trunk,
+# the nk_predict/foresight counts and the rest; a step's setup (its counts), a micro-batch's assembly, the padded share's
+# GPU sync, its replay (the step graph or the eager forward+loss+backward), the once-an-update readings (the gradient
+# check, the per-term gradients, the credit points' shares), the micro-batch's post (its sums, reads, nk_predict), the
+# step's end (clip, optimizer, the read sync); t_tail: from the passes' end to the metrics (the critic's readings)
+UPDATE_TIMERS = ("pre_decode", "pre_policy", "pre_critic", "pre_nkp_fs", "pre_rest", "step_setup", "assembly", "share_sync", "replay", "once", "post_micro", "step_end")
+
+
 SHARED_PREFIXES = ("encode_", "blocks.", "unet.", "read_tiles.", "sides.", "tile_sides.", "join_", "stamp_")  # (foresight.gradient_check's shared layers)
 
 
@@ -2913,7 +2922,18 @@ def ppo_update(
 	n, started = len(decisions), time.time()
 	given_decode = decode  # (night_dropped's inputs: a caller's own, else the records')
 	night_drop_share = float("nan")  # (config.nk2_night_drop: the share of the advised labels it left out)
-	clock = {"prepass": 0.0, "wait": 0.0, "steps": 0.0, "forward": 0.0, "losses": 0.0, "backward": 0.0, "optimizer": 0.0, "nkp": 0.0, "cpu": time.thread_time()}  # where the update's time goes (logged: the PC's step ran at half the GPU's pace, 2026-10-30)
+	clock = {"prepass": 0.0, "wait": 0.0, "steps": 0.0, "forward": 0.0, "losses": 0.0, "backward": 0.0, "optimizer": 0.0, "nkp": 0.0, "cpu": time.thread_time()}
+	# (e5 2026-11-24 17:03: the update's untimed parts named) t_* each part's seconds; ALPHA_UPDATE_TIMERS_SYNC=1: the GPU
+	# synchronized at each boundary so a part's GPU work is its own (a measurement: costs the overlap), else launch time
+	timers = dict.fromkeys(UPDATE_TIMERS, 0.0)
+	sync_timers = os.environ.get("ALPHA_UPDATE_TIMERS_SYNC", "") == "1" and torch.cuda.is_available()
+
+	def tick(name, since):
+		if sync_timers:
+			torch.cuda.synchronize()
+		now = time.perf_counter()
+		timers[name] += now - since
+		return now  # where the update's time goes (logged: the PC's step ran at half the GPU's pace, 2026-10-30)
 	# The foresight's labels (foresight.game_labels, v2), each decision's row: its loss joins the minibatch's, a share
 	# per micro-batch as the others'; the shared layers' gradient from it against the PPO losses', on the first one
 	from .foresight import COUNT_NAMES, PART_NAMES, WATCHED, ForesightConfig, gradient_check, row_counts
@@ -3102,7 +3122,9 @@ def ppo_update(
 		chunk = config.prepass_batch or max(1, size // max(1, config.micro_batches))  # (no gradients, but at a whole minibatch it was the update's peak: 5.2 GB)
 		chunks = [np.arange(i, i + chunk).clip(max=n - 1) for i in range(0, n, chunk)]  # the last one padded: fixed shapes
 		prepass_started = time.perf_counter()
+		t_ = prepass_started
 		for rows, raw, heroes in _prefetched(chunks, decode, device, fed, config.decode_threads, measure=heroes_in if window_balance else batch_heroes):
+			t_ = tick("pre_decode", t_)
 			if window_balance:  # (each row's windows, kept for the passes; the chunk's total as before)
 				row_windows[rows] = heroes
 				heroes = int(np.asarray(heroes).sum())
@@ -3112,10 +3134,12 @@ def ppo_update(
 			out = graphs.eval(raw, budget, prepare) if graphs else model(model_inputs(raw))
 			logp, _ = chosen_logp(out, {k: choice[k][index] for k in ("kind", "action", "index", "cell")})
 			anchor[index] = logp
+			t_ = tick("pre_policy", t_)
 			if crit is not None:  # (the critic's trunk, eager, no gradient: its state at every row, CRITIC_PREPASS_CHUNKS chunks at once)
 				c_pending.append((index, model_inputs(raw)))
 				if len(c_pending) >= CRITIC_PREPASS_CHUNKS:
 					critic_states(cm, c_pending, c_hidden_all, c_link_all, c_phi_all, c_oom)
+				t_ = tick("pre_critic", t_)
 			if aux_before is not None and "aux_type" in out:
 				from .aux_head import aux_of
 
@@ -3125,6 +3149,7 @@ def ppo_update(
 				adv_before[index], adv_followed[index], adv_labelled[index] = predicted.float(), named, out["adv_label"][:, 0] >= 0
 				if "adv_kl" in out:
 					adv_kl_all[index], adv_read_all[index] = out["adv_kl"].float(), out["adv_read"].float()
+			t_ = tick("pre_rest", t_)
 			if nkp_chunks is not None and len(nkp_chunks) < NKP_PREPASS:
 				from .nk_predict import readings as nk_readings
 
@@ -3135,6 +3160,7 @@ def ppo_update(
 				tiles = row_counts({name: foresight_t[name][index] for name in ("move_mask", "move_offer", "move_battle", "move_at", "move", "answer_mask", "answer_battle", "hero_mask", "hero_alive", "turn_mask")}, out["fs_move_legal"] > 0, out["fs_stack_tile"] > 0)
 				for name in ("tiles_plain", "tiles_met", "tiles_known"):
 					fs_rows[name][index] = tiles[name]
+			t_ = tick("pre_nkp_fs", t_)
 			end_now[index] = torch.sigmoid(out["end_logit"].float())
 			if "growth_logit" in out:
 				growth_now[index] = out["growth_logit"][:, -1].float()
@@ -3157,8 +3183,10 @@ def ppo_update(
 				state_all[index] = out["value_hidden"].float()
 				logits_all["share"][index], logits_all["end"][index] = out["value_logit"].float(), out["end_logit"].float()
 			gpu_anchor_mb = max(gpu_anchor_mb, gpu_held(device))
+			t_ = tick("pre_rest", t_)
 		if crit is not None and c_pending:
 			critic_states(cm, c_pending, c_hidden_all, c_link_all, c_phi_all, c_oom)
+			t_ = tick("pre_critic", t_)
 		if device.type == "cuda":
 			torch.cuda.synchronize(device)
 		clock["prepass"] = time.perf_counter() - prepass_started
@@ -3598,6 +3626,7 @@ def ppo_update(
 		# small index array from pageable memory waited for the GPU: five a minibatch, 2026-10-31)
 		order_t = torch.from_numpy(order).to(device)
 		for first, (rows, parts_of_rows) in zip(firsts, zip(minibatches, splits)):
+			t_ = time.perf_counter()
 			index = order_t[first : first + len(rows)]
 			whole = (~unsound[index]).float()
 			live_m = None
@@ -3623,11 +3652,13 @@ def ppo_update(
 			if getattr(model, "aux_outputs", False):
 				model.aux_optimizer.zero_grad(set_to_none=False)
 			parts, micro_reads = [], []
+			t_ = tick("step_setup", t_)
 			for part in parts_of_rows:
 				sub, keep = index[part[0] : part[-1] + 1], whole[part[0] : part[-1] + 1]  # (array_split's parts: consecutive)
 				waited = time.perf_counter()
 				_, raw, heroes = next(decoded)
 				clock["wait"] += time.perf_counter() - waited
+				t_ = time.perf_counter()
 				budget = windows_for(len(part), heroes, config) if steps_graph is not None else None
 				over = steps_graph is not None and config.window_budget > 0 and budget is None  # (more of our heroes than the budget)
 				full_windows += over
@@ -3637,7 +3668,9 @@ def ppo_update(
 				eager = (over and steps_graph.budget_ok is not False) or (by_game and len(part) != micro_rows)  # (batch_by_game without PAD_PARTIAL: a group's short last micro-batch, no graph of its own shape)
 				lp = live_m[part[0] : part[-1] + 1] if live_m is not None else None  # (the pads of this micro-batch: 0)
 				lvp = (lambda t: t * lp.reshape((-1,) + (1,) * (t.dim() - 1)).to(t.dtype) if t.dtype != torch.bool else t & lp.reshape((-1,) + (1,) * (t.dim() - 1)).bool()) if lp is not None else (lambda t: t)  # noqa: E731
+				t_ = tick("assembly", t_)
 				share = len(part) / len(rows) if lp is None else float(lp.sum()) / max(float(live_m.sum()), 1.0)  # (batch_by_game: the real rows' share; the pads none)
+				t_ = tick("share_sync", t_)
 				batch = {
 					**{k: choice[k][sub] for k in ("kind", "action", "index", "cell", "old_logp")},
 					"keep": keep, "advantage": advantage[sub], **({"adv_target": adv_target[sub]} if adv_target is not None else {}), "credited": lvp(credited_f[sub]), "targets": targets_t[sub], "share_valid": lvp(share_valid[sub]), "anchor": anchor_safe[sub],
@@ -3668,6 +3701,7 @@ def ppo_update(
 					with torch.no_grad():
 						t_out = teacher_graphs.eval(raw, prepare=prepare) if teacher_graphs is not None else teacher(model_inputs(raw))
 					batch.update({"t:" + name: t_out[name] for name in TEACHER_OUTPUTS}, teacher_weight=teacher_weight_t)
+				t_ = tick("assembly", t_)
 				mark = time.perf_counter()
 				recorded = steps_graph.run(raw, batch, budget, prepare) if steps_graph is not None and not eager else None
 				if recorded is not None:  # forward, loss and backward in one replay, its gradient added to .grad
@@ -3687,6 +3721,7 @@ def ppo_update(
 					# capture met its parameters' AccumulateGrad nodes on the default stream and was refused, joint9
 					# 2026-11-18, whenever an update's first micro-batch was over the window budget and stepped eagerly)
 					del out, loss, fs_kept, inputs
+				t_ = tick("replay", mark)
 				if foresight_t is not None and not checked:
 					# The gradient check, once an update, on an eager forward of its own, through torch.autograd.grad, AFTER the
 					# micro-batch's step (joint9 2026-11-18: before it, one update's data kept its autograd graph alive into the
@@ -3726,6 +3761,7 @@ def ppo_update(
 						horizon_stats["credit_grad_share_2"] = float("nan")
 						print(f"campaign: the credit points' gradient shares failed ({type(error).__name__}: {str(error)[:160]})", flush=True)
 					gc.collect()
+				t_ = tick("once", t_)
 				if fs_parts is not None:  # (summed on the device: a float() here waited for the GPU every micro-batch)
 					fs_scale = 1.0 if fs_rows is not None else share  # (with the minibatch's counts a micro-batch's parts are already its share of the mean)
 					foresight_sum = fs_parts * fs_scale if foresight_sum is None else foresight_sum + fs_parts * fs_scale
@@ -3752,6 +3788,8 @@ def ppo_update(
 					nkp_rows += max(1, len(part) // NKP_ROWS)
 					clock["nkp"] += time.perf_counter() - mark
 				micro_count += 1
+				t_ = tick("post_micro", t_)
+			t_ = time.perf_counter()
 			mark = time.perf_counter()
 			grad_norm, group_norms, bound = clip_gradients(optimizer, config.grad_clip, clips, GRAD_GROUPS)
 			optimizer.step()
@@ -3767,6 +3805,7 @@ def ppo_update(
 			step_bound.append(bound_now)
 			clock["steps"] += time.perf_counter() - stepped
 			step = Counter(dict(zip(STEP_PARTS, sums)))
+			t_ = tick("step_end", t_)
 			gpu_mb = max(gpu_mb, gpu_held(device))
 			steps += 1
 			recent.append(step["kl"])
@@ -3777,6 +3816,7 @@ def ppo_update(
 				stopped, stopped_pass = True, pass_number  # this update has moved the policy far enough
 				break
 		decoded.close()  # (its thread ends, its decoded batches freed)
+	tail_from = time.perf_counter()
 	model.eval()
 	gpu_mb = max(gpu_mb, gpu_held(device, release=True, empty=not keeps_cache(config)))  # (CUDA: the peak logged, the cache released: the other GPU process keeps its headroom; config.critic_keep_cache in stage policy: kept)
 	if crit is not None:  # (the critic's own steps: its rows of this update and the pool's)
@@ -3865,6 +3905,9 @@ def ppo_update(
 		gpu_mb=gpu_mb,
 		gpu_anchor_mb=gpu_anchor_mb,
 		update_seconds=time.time() - started,
+		**{f"t_{k}": v for k, v in timers.items()},
+		t_tail=time.perf_counter() - tail_from,
+		t_synced=float(sync_timers),
 		prepass_seconds=clock["prepass"],
 		wait_seconds=clock["wait"],  # blocked on the decoded batches
 		sync_seconds=clock["steps"],  # blocked on the GPU at each minibatch's end

@@ -2153,6 +2153,13 @@ class CampaignLearner:
 			+ f"  kl {row['last_kl']:.4f} (target {metrics.get('kl_target', float('nan')):.4f})" + (f"  teacher kl {row['teacher_kl']:.3f} (weight {row['teacher_weight']:.2f})" if self.teacher is not None else "") + (f"  advice {row['advised']:.0%} of turns and exchanges, ours its {row['teacher_agree']:.0%}, teacher ce {row['teacher_ce']:.3f} (weight {row['teacher_weight']:.2f})" if self.config.nk2_advice > 0 else "") + (f"  action price {row['action_price_mean']:.2e} a decision ({row['action_price_share']:.2%} of the 7-day credit's spread), a day begun with END {row['end_first']:.3f}" if self.config.schedule_action_price > 0 else "") + (f"  credit by segments: k5 {row['segment_k5']:.3f} k7 {row['segment_k7']:.3f}, F {row['segment_f2']:.2f}/{row['segment_f5']:.2f}/{row['segment_f7']:.2f} over {row['segment_types2']}/{row['segment_types5']}/{row['segment_types7']} types (0-2/2-5/5-7 days), the credit's sd {row['segment_credit_std']:.4f} against the 7-day credit's {row['segment_full_std']:.4f}" if getattr(self.config, "credit_segments", False) else "") + (f"  its choice hidden in {row['choice_hidden']:.0%} of the games: ours its advice {row['teacher_agree_shown']:.0%} shown, {row['teacher_agree_hidden']:.0%} hidden; the head's ev {row['adv_ev_shown']:+.3f} shown, {row['adv_ev_hidden']:+.3f} hidden, the advantage's sd {row['adv_raw_sd_shown']:.3g} shown, {row['adv_raw_sd_hidden']:.3g} hidden; idle movement {row['idle_movement_shown']:.3f} shown, {row['idle_movement_hidden']:.3f} hidden; a day begun with END {row['end_first_shown']:.3f} shown, {row['end_first_hidden']:.3f} hidden; eliminated {row['eliminated_shown']:.3f} shown, {row['eliminated_hidden']:.3f} hidden" if getattr(self.config, "nk2_choice_games", 1.0) < 1.0 else "") + (f"  advantage head: loss {row['adv_loss']:.4f}, ev {row['adv_ev']:+.3f} (its own choice {row['adv_ev_followed']:+.3f} at {row['adv_followed']:.0%}, leaving it {row['adv_ev_deviating']:+.3f}), the advantage's sd {row['adv_raw_sd']:.3g}" + (f"; read by our policy at {float(self.model.features.adv_gain_weight().detach()):.3f} a unit: |term| {row['adv_read']:.4f}, its KL {row['adv_kl']:.5f} (shown {row['adv_kl_shown']:.5f}, hidden {row['adv_kl_hidden']:.5f})" if getattr(self.config, "adv_gain", 0.0) > 0 else "") if self.config.adv_weight > 0 else "") + (f"  planner prediction: loss {row['nkp_loss']:.4f}, AUC {row['nkp_auc']:.3f} (tasks at {row['nkp_positives']:.3f} of the entries), ev " + "/".join(f"{row[f'nkp_ev_{form}']:+.2f}" for form in ("preference_all", "preference_hero", "soon", "later", "rank")) + f", plan ce {row['nkp_ce']:.3f} against the uniform's {row['nkp_ce_uniform']:.3f}, top-1 {row['nkp_top1_best']:.3f} its best, {row['nkp_top1_choice']:.3f} its own choice" if getattr(self.config, "nk_predict_weight", 0.0) > 0 else "") + f"  signal {metrics.get('signal_ratio', float('nan')):.3f} (fraction {(metrics.get('signal_fraction') or {}).get('all', float('nan')):.3f})  steps {row['steps']}" + (f" (stopped in pass {metrics['stopped_pass']})" if metrics.get("stopped_pass") else "") + f"  {seconds:.1f}s (update {metrics.get('update_seconds', float('nan')):.0f}s: prepass {metrics.get('prepass_seconds', float('nan')):.0f}, decode waits {metrics.get('wait_seconds', float('nan')):.0f}, gpu syncs {metrics.get('sync_seconds', float('nan')):.0f}, cpu {metrics.get('cpu_share', float('nan')):.0%}; launching forward {metrics.get('forward_seconds', float('nan')):.0f}, losses {metrics.get('losses_seconds', float('nan')):.0f}, backward {metrics.get('backward_seconds', float('nan')):.0f}, optimizer {metrics.get('optimizer_seconds', float('nan')):.0f}" + (f", every hero slot in {metrics['full_windows']} steps" if metrics.get("full_windows") else "") + (", window budget refused" if metrics.get("window_budget_ok") is False else "") + (f", windows re-dealt: over budget {metrics['window_over_dealt']} as dealt, {metrics['window_over_balanced']} after" if "window_over_dealt" in metrics else "") + f")  gpu {row['gpu_mb']:.0f} MB (anchor {metrics.get('gpu_anchor_mb', float('nan')):.0f})  labels {row['label_staleness']} old",
 			flush=True,
 		)
+		if "t_assembly" in metrics:  # (e5 2026-11-24 17:03: the update's parts, each timed; train.UPDATE_TIMERS)
+			from .train import UPDATE_TIMERS
+
+			named = {k: float(metrics.get(f"t_{k}", 0.0)) for k in UPDATE_TIMERS} | {"tail": float(metrics.get("t_tail", 0.0))}
+			total = float(metrics.get("update_seconds", float("nan")))
+			print(f"campaign update timers (version {self.version}, {'GPU synced at each part' if metrics.get('t_synced') else 'launch time'}; the server's yield {'ON' if getattr(self, '_yield_on', False) else 'off'} this update): "
+				+ ", ".join(f"{k} {v:.1f}" for k, v in named.items()) + f"; named {sum(named.values()):.1f} of the update's {total:.1f} s", flush=True)
 
 	def _judge_value(self, reading):
 		"""The value-loss guard (config.value_jump_stop, 0: off; the user, 2026-11-10): an update's fresh value loss into
@@ -4356,7 +4363,19 @@ class CampaignLearner:
 		running average its credit), which keeps a share of those games for the critic; then the critic's update on the NK2
 		take and them (as critic_mix) when the take is in. The share's schedule after the policy's update."""
 		CampaignLearner._joint_memory_line(self, "before the policy's update", empty=True)
-		if self.ready():  # (the update's games are in: the server gives way while its steps run, ALPHA_INFERENCE_YIELD_FILE)
+		if self.ready() and os.environ.get("ALPHA_PROFILE_UPDATE") and not getattr(self, "_profiled", False):  # (e5 17:03: one policy update under cProfile, the top entries to the file named)
+			import cProfile
+			import pstats
+
+			self._profiled = True
+			prof = cProfile.Profile()
+			with CampaignLearner._yield_flag(self):
+				ran = prof.runcall(CampaignLearner._step, self, epoch, half="policy")
+			with open(os.environ["ALPHA_PROFILE_UPDATE"], "w") as out:
+				for key in ("cumulative", "tottime"):
+					pstats.Stats(prof, stream=out).sort_stats(key).print_stats(40)
+			print(f"campaign: the policy update profiled (cProfile) into {os.environ['ALPHA_PROFILE_UPDATE']}", flush=True)
+		elif self.ready():  # (the update's games are in: the server gives way while its steps run, ALPHA_INFERENCE_YIELD_FILE)
 			with CampaignLearner._yield_flag(self):
 				ran = CampaignLearner._step(self, epoch, half="policy")
 		else:
@@ -4367,18 +4386,23 @@ class CampaignLearner:
 		if getattr(self, "joint_stash_groups", None) and CampaignLearner.critic_ready(self) and not getattr(self.config, "joint_critic_off", False):
 			CampaignLearner._joint_release_policy_graphs(self)
 			CampaignLearner._joint_memory_line(self, "before the critic's update")
-			with CampaignLearner._yield_flag(self):
+			with CampaignLearner._yield_flag(self, reuse=True):  # (the policy update's choice: one version, one arm)
 				critic_ran = CampaignLearner._critic_step(self, epoch)
 			if critic_ran:
 				CampaignLearner._joint_memory_line(self, "after the critic's update")
 		return ran
 
-	def _yield_flag(self):
+	def _yield_flag(self, reuse=False):
 		"""(e5 2026-11-24 16:20) the inference server's yield file present while this block runs (an update's work), when
 		ALPHA_INFERENCE_YIELD_FILE names one; nothing otherwise."""
 		import contextlib
 
 		path = os.environ.get("ALPHA_INFERENCE_YIELD_FILE", "")
+		every = int(os.environ.get("ALPHA_INFERENCE_YIELD_EVERY", "1") or 1)  # (e5 17:03: 2 = the flag on every second update only, a measurement: odd against even)
+		if not reuse:
+			self._yield_on = bool(path) and (every <= 1 or self.version % every == 0)
+		if not getattr(self, "_yield_on", False):
+			path = ""
 
 		@contextlib.contextmanager
 		def flag():
