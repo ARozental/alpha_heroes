@@ -3698,7 +3698,10 @@ class CampaignLearner:
 		"""(e5 for the user, 2026-11-23 13:0x: "what number should I look at in the TB that changes every step") the update's
 		finished games, every seat: progress/empire_day28 and empire_day14, the mean of Φ at that day (the run's Φ, its
 		stockpile floor; a seat lost before it 0; a game that ended before the day left out, progress/games_short_day28);
-		progress/city_hall_by_day29 (the share of seats with a City Hall in a town of theirs at day 29); recruits_per_seat
+		progress/city_hall_by_day29 (the share of seats with a City Hall in a town of theirs at day 29: the HOLDING, a hall
+		captured counts for the taker, one lost does not count); progress/city_hall_built_by_day29 (e5 2026-11-23 17:45: the
+		PURCHASE, the share of the same seats that chose a BUILD of building 12 on days 1-28, whatever became of the town or the
+		seat after); recruits_per_seat
 		(TURN RECRUITs); force_buys_per_seat and worth_lost_in_trades (the chosen BUILD on a build_short entry, RECRUIT on a
 		level with no creature affordable alone: Φ's loss in their trades, features.trade_loss, a seat's mean). A reading:
 		never the update's end."""
@@ -3710,7 +3713,7 @@ class CampaignLearner:
 			from .scorer import s_rows_inputs
 
 			phi = {14: [], 28: []}
-			short, halls, recruits, seats_n, force_n, lost = 0, [], 0, 0, 0, 0.0
+			short, halls, halls_built, recruits, seats_n, force_n, lost = 0, [], [], 0, 0, 0, 0.0
 			chosen = []
 			alive28, lived = set(), {}  # (the fixed window, e5 2026-11-23 15:28: seats alive at day 28, their days 1-28; and each seat's days lived)
 			w_force, w_lost, w_full, w_recruits, a_full = 0, 0.0, 0.0, 0, 0.0
@@ -3741,6 +3744,8 @@ class CampaignLearner:
 					for col in colors:
 						p = by.get(col)
 						halls.append(float(bool(p) and any(12 in t.get("built", []) for t in p.get("towns", []))))
+					built = {COLORS.index(d.color) if isinstance(d.color, str) else d.color for d in game.decisions if d.kind == int(c.DecisionKind.TURN) and d.action_type == int(c.ActionType.BUILD) and int(d.day) <= 28 and int(d.index) % c.N_BUILDINGS == 12}  # (BUILD's entry: town x N_BUILDINGS + building; a record's color by name, the ledger's by index)
+					halls_built.extend(float(col in built) for col in colors)
 				for d in game.decisions:
 					if d.kind == int(c.DecisionKind.TURN) and d.action_type in (int(c.ActionType.BUILD), int(c.ActionType.RECRUIT)):
 						recruits += d.action_type == int(c.ActionType.RECRUIT)
@@ -3783,7 +3788,7 @@ class CampaignLearner:
 			seats = max(seats_n, 1)
 			values = {"empire_day28": float(np.mean(phi[28])) if phi[28] else float("nan"), "empire_day14": float(np.mean(phi[14])) if phi[14] else float("nan"),
 				"empire_day28_se": float(np.std(phi[28], ddof=1) / np.sqrt(len(phi[28]))) if len(phi[28]) > 1 else float("nan"), "games_short_day28": float(short),
-				"city_hall_by_day29": float(np.mean(halls)) if halls else float("nan"), "recruits_per_seat": recruits / seats, "force_buys_per_seat": force_n / seats, "worth_lost_in_trades": lost / seats}
+				"city_hall_by_day29": float(np.mean(halls)) if halls else float("nan"), "city_hall_built_by_day29": float(np.mean(halls_built)) if halls_built else float("nan"), "recruits_per_seat": recruits / seats, "force_buys_per_seat": force_n / seats, "worth_lost_in_trades": lost / seats}
 			n28, days = max(len(alive28), 1), max(sum(lived.values()), 1)
 			values.update({"force_buys_d28": w_force / n28, "worth_lost_d28": w_lost / n28, "worth_lost_full_d28": w_full / n28, "worth_lost_discounted_d28": (w_lost - w_full) / n28, "recruits_d28": w_recruits / n28,
 				"force_buys_per_seat_day": force_n / days, "worth_lost_per_seat_day": lost / days, "worth_lost_full_per_seat_day": a_full / days, "recruits_per_seat_day": recruits / days, "seats_alive_day28": float(len(alive28))})
@@ -3793,7 +3798,7 @@ class CampaignLearner:
 			print(f"campaign progress, the fixed window (the {len(alive28)} seats alive at day 28, days 1-28; a seat's mean): force buys {values['force_buys_d28']:.2f}, Φ lost in their trades {values['worth_lost_d28']:.0f} (on full-value stock {values['worth_lost_full_d28']:.0f}, the rest {values['worth_lost_discounted_d28']:.0f}), recruits {values['recruits_d28']:.1f}; "
 				f"per seat-day over whole games ({days} seat-days): force buys {values['force_buys_per_seat_day']:.3f}, Φ lost {values['worth_lost_per_seat_day']:.0f} (full-value {values['worth_lost_full_per_seat_day']:.0f}), recruits {values['recruits_per_seat_day']:.2f}", flush=True)
 			print(f"campaign progress (the update's {len(games)} games, {seats_n} seats): empire at day 28 {values['empire_day28']:.0f} (se {values['empire_day28_se']:.0f}, {len(phi[28])} seats; {short} games short of day 28), at day 14 {values['empire_day14']:.0f}; "
-				f"City Hall by day 29 {values['city_hall_by_day29']:.3f}; recruits a seat {values['recruits_per_seat']:.1f}; force buys a seat {values['force_buys_per_seat']:.2f}, Φ lost in their trades a seat {values['worth_lost_in_trades']:.0f}", flush=True)
+				f"City Hall by day 29 {values['city_hall_by_day29']:.3f} (held), {values['city_hall_built_by_day29']:.3f} (bought); recruits a seat {values['recruits_per_seat']:.1f}; force buys a seat {values['force_buys_per_seat']:.2f}, Φ lost in their trades a seat {values['worth_lost_in_trades']:.0f}", flush=True)
 		except Exception as error:  # noqa: BLE001 (a reading)
 			import traceback
 
