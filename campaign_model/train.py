@@ -2101,7 +2101,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 # check, the per-term gradients, the credit points' shares), the micro-batch's post (its sums, reads, nk_predict), the
 # step's end (clip, optimizer, the read sync); t_tail: from the passes' end to the metrics (the critic's readings)
 _TIMER_SYNC_UPDATES = 0  # (ALPHA_UPDATE_TIMERS_SYNC=N: the updates synced so far in this process)
-UPDATE_TIMERS = ("pre_decode", "pre_policy", "pre_critic", "pre_nkp_fs", "pre_rest", "step_setup", "assembly", "share_sync", "replay", "once", "post_micro", "step_end")
+UPDATE_TIMERS = ("pre_decode", "pre_policy", "pre_critic", "pre_nkp_fs", "pre_rest", "mid_critic", "mid_credit", "mid_order", "step_setup", "assembly", "share_sync", "replay", "once", "post_micro", "step_end")
 
 
 SHARED_PREFIXES = ("encode_", "blocks.", "unet.", "read_tiles.", "sides.", "tile_sides.", "join_", "stamp_")  # (foresight.gradient_check's shared layers)
@@ -3194,6 +3194,7 @@ def ppo_update(
 		if device.type == "cuda":
 			torch.cuda.synchronize(device)
 		clock["prepass"] = time.perf_counter() - prepass_started
+	t_mid = time.perf_counter()  # (e5 17:03: the stretch between the prepass and the steps, timed in three parts)
 	masked = lambda x, valid: ((x * valid).sum(dim=0) / valid.sum(dim=0).clamp(min=1)).sum()
 	# The share heads' fresh loss over a constant guess's, each head's mean target in this batch (a head that knew nothing
 	# but the batch): 1 is no fit at all. value_fresh's jumps that come with the targets' spread (v1265-1266, 2026-11-05:
@@ -3293,6 +3294,7 @@ def ppo_update(
 			weights = {name: list(values) for name, values in head_scale["frozen"].items()}
 		head_w = {f"w:{name}": torch.tensor(values, dtype=torch.float32, device=device) for name, values in weights.items() if name in measured}
 	gpu_mb = 0.0
+	t_mid = tick("mid_critic", t_mid)  # (the fresh losses, the critic's outputs and readings, the head weights)
 	end_step_error, end_credit_none = None, float("nan")
 	attributed_stats = {}
 	if attributed is not None and growth_real is not None:  # (config.credit "attributed": the parts of our log share's change we make)
@@ -3534,6 +3536,7 @@ def ppo_update(
 		for name, rows in (("shown", credited & ~hidden_t), ("hidden", credited & hidden_t)):
 			many = int(rows.sum()) > 1
 			adv_stats.update({f"adv_mean_{name}": float(advantage[rows].mean()) if many else float("nan"), f"adv_sd_{name}": float(advantage[rows].std()) if many else float("nan"), f"adv_weight_{name}": float(advantage[rows].abs().sum() / weight)})
+	t_mid = tick("mid_credit", t_mid)  # (the credit: its horizons or belly, trust, charges, the advantage and its stats)
 	unsound = ~torch.isfinite(anchor)  # a choice the model calls impossible now (its legality changed): left out
 	if adv_before is not None:  # (the rows its loss takes: credited, sound, a turn's or an exchange's choice)
 		rows = credited & ~unsound & (choice["action"] >= 0)
@@ -3595,6 +3598,7 @@ def ppo_update(
 	by_game = bool(getattr(config, "batch_by_game", False)) and streams is not None  # (the user, 2026-11-24: no game in more than one backprop)
 	micro_rows = size // max(1, config.micro_batches)
 	group_stats = None
+	t_mid = tick("mid_order", t_mid)  # (the advantage head's rows, the noise and split probes, the groups' order)
 	for pass_number in range(1, (1 if by_game else config.passes) + 1):
 		if stopped:
 			break
