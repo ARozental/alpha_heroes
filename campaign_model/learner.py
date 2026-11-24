@@ -3559,7 +3559,23 @@ class CampaignLearner:
 			card.note(stage)  # (the card's peak allocated in each stage: e5's question, what holds the memory)
 
 		try:
-			metrics = train_critic(self.critic, crit, self.config, none, *([None] * 12), lambda chunks: iter(()), None, self.device, head_scale=scale, marks=mark)
+			try:
+				metrics = train_critic(self.critic, crit, self.config, none, *([None] * 12), lambda chunks: iter(()), None, self.device, head_scale=scale, marks=mark)
+			except torch.OutOfMemoryError as first:
+				if getattr(self.config, "stage", "joint") != "joint_mix":
+					raise
+				# (joint_mix, e5 2026-11-24 12:00, "an out-of-memory halves, never drops": every recorded graph let go, the
+				# cache back, the same take once more with the critic's reads eager: the shared cache, no new private pool)
+				print(f"campaign critic update: out of GPU memory ({str(first)[:160]}); every graph released, the same take again with the critic's graphs off", flush=True)
+				del first
+				CampaignLearner._joint_release_policy_graphs(self)
+				self.critic.__dict__.pop("_read_graphs", None)
+				import gc
+
+				gc.collect()
+				torch.cuda.empty_cache()
+				metrics = train_critic(self.critic, crit, replace(self.config, critic_graphs=False), none, *([None] * 12), lambda chunks: iter(()), None, self.device, head_scale=scale, marks=mark)
+				metrics["critic_eager_retry"] = 1
 			if mix_line is not None:  # (stage 3: the take's line, the held-outs against their baselines, the hold rule)
 				print(f"campaign: stage critic_mix take (version {self.version + 1}): {mix_line}", flush=True)
 				CampaignLearner._mix_readings(self, metrics)
@@ -4317,13 +4333,34 @@ class CampaignLearner:
 		"""(stage joint_mix) the policy's update on its games (as stage policy: heads only, its critic frozen inside it, the
 		running average its credit), which keeps a share of those games for the critic; then the critic's update on the NK2
 		take and them (as critic_mix) when the take is in. The share's schedule after the policy's update."""
+		CampaignLearner._joint_memory_line(self, "before the policy's update", empty=True)
 		ran = CampaignLearner._step(self, epoch, half="policy")
 		if ran:
+			CampaignLearner._joint_memory_line(self, "after the policy's update")
 			CampaignLearner._joint_schedule(self)
-		if getattr(self, "joint_stash_groups", None) and CampaignLearner.critic_ready(self):
+		if getattr(self, "joint_stash_groups", None) and CampaignLearner.critic_ready(self) and not getattr(self.config, "joint_critic_off", False):
 			CampaignLearner._joint_release_policy_graphs(self)
-			CampaignLearner._critic_step(self, epoch)
+			CampaignLearner._joint_memory_line(self, "before the critic's update")
+			if CampaignLearner._critic_step(self, epoch):
+				CampaignLearner._joint_memory_line(self, "after the critic's update")
 		return ran
+
+	def _joint_memory_line(self, when, empty=False):
+		"""(joint_mix, e5 2026-11-24 12:00) the card's memory at a hand-over between the two updates: this process's
+		allocated and reserved (the default pool and the graphs' private pools together) and the card's free; empty: the
+		cache given back first."""
+		if getattr(getattr(self, "device", None), "type", None) != "cuda":
+			return
+		try:
+			if empty:
+				import gc
+
+				gc.collect()
+				torch.cuda.empty_cache()
+			free, total = torch.cuda.mem_get_info()
+			print(f"campaign: stage joint_mix memory {when}: allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB, reserved {torch.cuda.memory_reserved() / 2**30:.2f} GiB, the card free {free / 2**30:.2f} of {total / 2**30:.2f} GiB", flush=True)
+		except Exception as error:  # noqa: BLE001 (a reading)
+			print(f"campaign: FAILURE: the joint_mix memory line ({type(error).__name__}: {str(error)[:120]})", flush=True)
 
 	def _joint_release_policy_graphs(self):
 		"""(joint_mix) the policy update's recorded CUDA graphs let go before the critic's update (its next update records
