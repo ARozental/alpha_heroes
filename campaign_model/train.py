@@ -2101,7 +2101,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 # check, the per-term gradients, the credit points' shares), the micro-batch's post (its sums, reads, nk_predict), the
 # step's end (clip, optimizer, the read sync); t_tail: from the passes' end to the metrics (the critic's readings)
 _TIMER_SYNC_UPDATES = 0  # (ALPHA_UPDATE_TIMERS_SYNC=N: the updates synced so far in this process)
-UPDATE_TIMERS = ("pre_decode", "pre_policy", "pre_critic", "pre_nkp_fs", "pre_rest", "mid_critic", "mid_credit", "mid_order", "step_setup", "assembly", "share_sync", "replay", "once", "post_micro", "step_end")
+UPDATE_TIMERS = ("setup", "pre_decode", "pre_policy", "pre_critic", "pre_nkp_fs", "pre_rest", "mid_critic", "mid_credit", "mid_order", "pass_setup", "step_setup", "assembly", "share_sync", "replay", "once", "post_micro", "step_end")
 
 
 SHARED_PREFIXES = ("encode_", "blocks.", "unet.", "read_tiles.", "sides.", "tile_sides.", "join_", "stamp_")  # (foresight.gradient_check's shared layers)
@@ -2927,6 +2927,7 @@ def ppo_update(
 	# (e5 2026-11-24 17:03: the update's untimed parts named) t_* each part's seconds; ALPHA_UPDATE_TIMERS_SYNC=1: the GPU
 	# synchronized at each boundary so a part's GPU work is its own (a measurement: costs the overlap), else launch time
 	timers = dict.fromkeys(UPDATE_TIMERS, 0.0)
+	t_start = time.perf_counter()
 	global _TIMER_SYNC_UPDATES
 	want = int(os.environ.get("ALPHA_UPDATE_TIMERS_SYNC", "0") or 0)  # (e5 17:10: N = this process's first N updates synced, then off by itself)
 	sync_timers = want > _TIMER_SYNC_UPDATES and torch.cuda.is_available()
@@ -3126,6 +3127,7 @@ def ppo_update(
 		chunk = config.prepass_batch or max(1, size // max(1, config.micro_batches))  # (no gradients, but at a whole minibatch it was the update's peak: 5.2 GB)
 		chunks = [np.arange(i, i + chunk).clip(max=n - 1) for i in range(0, n, chunk)]  # the last one padded: fixed shapes
 		prepass_started = time.perf_counter()
+		timers["setup"] += prepass_started - t_start  # (from the update's start: the labels, targets and foresight to the card, the chunks)
 		t_ = prepass_started
 		for rows, raw, heroes in _prefetched(chunks, decode, device, fed, config.decode_threads, measure=heroes_in if window_balance else batch_heroes):
 			t_ = tick("pre_decode", t_)
@@ -3600,6 +3602,7 @@ def ppo_update(
 	group_stats = None
 	t_mid = tick("mid_order", t_mid)  # (the advantage head's rows, the noise and split probes, the groups' order)
 	for pass_number in range(1, (1 if by_game else config.passes) + 1):
+		t_pass = time.perf_counter()
 		if stopped:
 			break
 		if by_game:  # (one pass: the update's games in K groups of whole games, one step a group; game_order)
@@ -3633,6 +3636,9 @@ def ppo_update(
 		# The pass's order on the device once: a minibatch's and each micro-batch's rows as slices of it (each copy of a
 		# small index array from pageable memory waited for the GPU: five a minibatch, 2026-10-31)
 		order_t = torch.from_numpy(order).to(device)
+		if t_pass is not None:
+			tick("pass_setup", t_pass)  # (the pass's groups: game_order, the window balance, the decode prefetch's start)
+			t_pass = None
 		for first, (rows, parts_of_rows) in zip(firsts, zip(minibatches, splits)):
 			t_ = time.perf_counter()
 			index = order_t[first : first + len(rows)]
