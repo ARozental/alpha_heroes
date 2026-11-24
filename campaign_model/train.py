@@ -2100,6 +2100,7 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 # GPU sync, its replay (the step graph or the eager forward+loss+backward), the once-an-update readings (the gradient
 # check, the per-term gradients, the credit points' shares), the micro-batch's post (its sums, reads, nk_predict), the
 # step's end (clip, optimizer, the read sync); t_tail: from the passes' end to the metrics (the critic's readings)
+_TIMER_SYNC_UPDATES = 0  # (ALPHA_UPDATE_TIMERS_SYNC=N: the updates synced so far in this process)
 UPDATE_TIMERS = ("pre_decode", "pre_policy", "pre_critic", "pre_nkp_fs", "pre_rest", "step_setup", "assembly", "share_sync", "replay", "once", "post_micro", "step_end")
 
 
@@ -2926,7 +2927,10 @@ def ppo_update(
 	# (e5 2026-11-24 17:03: the update's untimed parts named) t_* each part's seconds; ALPHA_UPDATE_TIMERS_SYNC=1: the GPU
 	# synchronized at each boundary so a part's GPU work is its own (a measurement: costs the overlap), else launch time
 	timers = dict.fromkeys(UPDATE_TIMERS, 0.0)
-	sync_timers = os.environ.get("ALPHA_UPDATE_TIMERS_SYNC", "") == "1" and torch.cuda.is_available()
+	global _TIMER_SYNC_UPDATES
+	want = int(os.environ.get("ALPHA_UPDATE_TIMERS_SYNC", "0") or 0)  # (e5 17:10: N = this process's first N updates synced, then off by itself)
+	sync_timers = want > _TIMER_SYNC_UPDATES and torch.cuda.is_available()
+	_TIMER_SYNC_UPDATES += int(sync_timers)
 
 	def tick(name, since):
 		if sync_timers:
