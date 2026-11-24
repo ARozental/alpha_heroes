@@ -573,6 +573,12 @@ class CampaignConfig:
 	# critic's trunk uses (heads_only.frozen_names: the critic body's modules but the policy's own heads, and link_map)
 	# take no gradient and are not in the optimizer, so they stay the critic's; every other policy parameter trains
 	policy_heads_only: bool = False
+	# GATE R (e5 for the user, 2026-11-23 15:28 / 21:30: a stage's start gate against an INDEPENDENT record): an eval folder of
+	# the adopted arm's (records_v*/game_*.pkl); at the stage's start, after the copy, every ramp and the preset, a fresh model
+	# from the policy's state (as the server loads it) on our seat's stored decisions: each chosen action's log-probability
+	# against the one its game recorded, the start stopped above policy_start_record_max; "" none
+	policy_start_record: str = ""
+	policy_start_record_max: float = 1e-5
 	policy_preset_check: str = ""  # (stage policy: an eval folder whose stored records GATE P6 reads: the training forward = the served preset, != the bare prior)
 	policy_train_extra: str = ""  # (stage policy with policy_heads_only: frozen-set parameters trained anyway, comma-separated: the user's learnable prior scalars, e.g. "features.force_loss,features.hall_bonus", e5 2026-11-23 12:4x)
 	# Stage D (the user, 2026-11-19: "kill the optimizer and train both togather"): a mark; at a start whose checkpoint has

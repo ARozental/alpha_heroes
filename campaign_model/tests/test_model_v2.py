@@ -100,6 +100,7 @@ def test_every_part_learns_after_its_zero_starts_move():
 	torch.manual_seed(3)
 	model = CampaignModelV2(dim=32, cell_dim=8, layers=1)
 	model.plan_outputs = True  # (as the trainer's: train.ppo_update)
+	model.features.set_switches({"hall_delay"})  # (R's hall-delay views act under the switch only: on here, so they must learn too)
 	x = tensors(rich_inputs(8, seed=4))
 	x["h_backpack"][:, :2, 0] = 9  # (a carried artifact: encode_hero.carried reads the backpack's)
 	x["tile_flags"][:, 0, 3, 3] = c.TILE_ON_MAP | c.TILE_REVEALED | c.TILE_VISITABLE | c.TILE_UNSEEN_EXIT  # (a gate with no exit seen: encode_tiles.unseen_exit)

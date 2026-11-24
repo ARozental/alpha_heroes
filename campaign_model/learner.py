@@ -983,7 +983,11 @@ class CampaignLearner:
 		port = battle.config.remote_port  # (workers on other machines: remote.py)
 		self.own_server = server is None
 		self.server = server or InferenceServer(battle_play.SOCKET_DIR / f"campaign-{os.getpid()}.sock", device=inference_device(config.inference_device), family="campaign", model_kwargs=self.kwargs, threads=config.inference_threads, processes=config.inference_processes, tcp_port=port + remote.CAMPAIGN_PORT if port else 0)
+		if getattr(config, "stage", "joint") == "policy" and getattr(self, "policy_updates", 0) == 0 and str(getattr(config, "policy_start_record", "") or ""):
+			CampaignLearner._start_record_gate(self)  # (GATE R: the model as it will be served against the adopted arm's own record)
 		self.server.set_model("current", self.version, self.model)
+		if getattr(config, "stage", "joint") == "policy" and getattr(self, "policy_updates", 0) == 0:
+			CampaignLearner._served_buffers_line(self, "at the first publish")
 		if getattr(config, "stage", "joint") == "scorer":  # (the scorer served once the server is here; phase 2's arm S asks for it from the first game)
 			CampaignLearner._serve_scorer(self)
 			stream = getattr(self, "nk2_stream", None)
@@ -1525,6 +1529,8 @@ class CampaignLearner:
 				self.version += 1
 				self.policy_updates = getattr(self, "policy_updates", 0) + 1
 				self.server.set_model("current", self.version, self.model)
+				if self.policy_updates == 1 and getattr(self.config, "stage", "joint") == "policy":
+					CampaignLearner._served_buffers_line(self, f"after the first update's publish (version {self.version})")
 				CampaignLearner._save_term_grads(self, metrics.pop("term_grads", None))
 				self.games_used += len(games)
 				self._refresh_features()
@@ -1553,6 +1559,8 @@ class CampaignLearner:
 				self.version += 1
 				self.policy_updates = getattr(self, "policy_updates", 0) + 1
 				self.server.set_model("current", self.version, self.model)
+				if self.policy_updates == 1 and getattr(self.config, "stage", "joint") == "policy":
+					CampaignLearner._served_buffers_line(self, f"after the first update's publish (version {self.version})")
 				CampaignLearner._save_term_grads(self, metrics.pop("term_grads", None))
 				self.games_used += len(games)
 				self._refresh_features()
@@ -3735,10 +3743,12 @@ class CampaignLearner:
 			from . import features as ft
 			from .labels import COLORS
 			from battle_model.layers import vocab_index
+			from . import vocab
 			from .scorer import s_rows_inputs
 
 			phi = {14: [], 28: []}
 			short, halls, halls_built, recruits, seats_n, force_n, lost = 0, [], [], 0, 0, 0, 0.0
+			capitols, stock28 = [], []  # (e5 for the user 2026-11-23 21:23: the Capitol held at day 29; the creatures left unbought in our towns at day 28, gold a seat)
 			chosen = []
 			alive28, lived = set(), {}  # (the fixed window, e5 2026-11-23 15:28: seats alive at day 28, their days 1-28; and each seat's days lived)
 			w_force, w_lost, w_full, w_recruits, a_full = 0, 0.0, 0.0, 0, 0.0
@@ -3771,6 +3781,14 @@ class CampaignLearner:
 						halls.append(float(bool(p) and any(12 in t.get("built", []) for t in p.get("towns", []))))
 					built = {COLORS.index(d.color) if isinstance(d.color, str) else d.color for d in game.decisions if d.kind == int(c.DecisionKind.TURN) and d.action_type == int(c.ActionType.BUILD) and int(d.day) <= 28 and int(d.index) % c.N_BUILDINGS == 12}  # (BUILD's entry: town x N_BUILDINGS + building; a record's color by name, the ledger's by index)
 					halls_built.extend(float(col in built) for col in colors)
+					capitols.extend(float(bool(by.get(col)) and any(13 in t.get("built", []) for t in by[col].get("towns", []))) for col in colors)
+				snap28 = led.get(28)
+				if snap28 is not None:
+					by28 = {p["color"]: p for p in snap28["players"]}
+					gold_of = lambda cid: (vocab.creatures().get(cid) or {}).get("cost", {}).get("gold", 0)  # noqa: E731
+					for col in colors:
+						p = by28.get(col)
+						stock28.append(0.0 if p is None or p.get("status") == STATUS_LOST else float(sum(n * gold_of(cr) for t in p.get("towns", []) for cr, n in t.get("available", []) if cr >= 0 and n > 0)))
 				for d in game.decisions:
 					if d.kind == int(c.DecisionKind.TURN) and d.action_type in (int(c.ActionType.BUILD), int(c.ActionType.RECRUIT)):
 						recruits += d.action_type == int(c.ActionType.RECRUIT)
@@ -3813,7 +3831,7 @@ class CampaignLearner:
 			seats = max(seats_n, 1)
 			values = {"empire_day28": float(np.mean(phi[28])) if phi[28] else float("nan"), "empire_day14": float(np.mean(phi[14])) if phi[14] else float("nan"),
 				"empire_day28_se": float(np.std(phi[28], ddof=1) / np.sqrt(len(phi[28]))) if len(phi[28]) > 1 else float("nan"), "games_short_day28": float(short),
-				"city_hall_by_day29": float(np.mean(halls)) if halls else float("nan"), "city_hall_built_by_day29": float(np.mean(halls_built)) if halls_built else float("nan"), "recruits_per_seat": recruits / seats, "force_buys_per_seat": force_n / seats, "worth_lost_in_trades": lost / seats}
+				"city_hall_by_day29": float(np.mean(halls)) if halls else float("nan"), "city_hall_built_by_day29": float(np.mean(halls_built)) if halls_built else float("nan"), "capitol_by_day29": float(np.mean(capitols)) if capitols else float("nan"), "unbought_stock_day28": float(np.mean(stock28)) if stock28 else float("nan"), "recruits_per_seat": recruits / seats, "force_buys_per_seat": force_n / seats, "worth_lost_in_trades": lost / seats}
 			n28, days = max(len(alive28), 1), max(sum(lived.values()), 1)
 			values.update({"force_buys_d28": w_force / n28, "worth_lost_d28": w_lost / n28, "worth_lost_full_d28": w_full / n28, "worth_lost_discounted_d28": (w_lost - w_full) / n28, "recruits_d28": w_recruits / n28,
 				"force_buys_per_seat_day": force_n / days, "worth_lost_per_seat_day": lost / days, "worth_lost_full_per_seat_day": a_full / days, "recruits_per_seat_day": recruits / days, "seats_alive_day28": float(len(alive28))})
@@ -3823,11 +3841,71 @@ class CampaignLearner:
 			print(f"campaign progress, the fixed window (the {len(alive28)} seats alive at day 28, days 1-28; a seat's mean): force buys {values['force_buys_d28']:.2f}, Φ lost in their trades {values['worth_lost_d28']:.0f} (on full-value stock {values['worth_lost_full_d28']:.0f}, the rest {values['worth_lost_discounted_d28']:.0f}), recruits {values['recruits_d28']:.1f}; "
 				f"per seat-day over whole games ({days} seat-days): force buys {values['force_buys_per_seat_day']:.3f}, Φ lost {values['worth_lost_per_seat_day']:.0f} (full-value {values['worth_lost_full_per_seat_day']:.0f}), recruits {values['recruits_per_seat_day']:.2f}", flush=True)
 			print(f"campaign progress (the update's {len(games)} games, {seats_n} seats): empire at day 28 {values['empire_day28']:.0f} (se {values['empire_day28_se']:.0f}, {len(phi[28])} seats; {short} games short of day 28), at day 14 {values['empire_day14']:.0f}; "
-				f"City Hall by day 29 {values['city_hall_by_day29']:.3f} (held), {values['city_hall_built_by_day29']:.3f} (bought); recruits a seat {values['recruits_per_seat']:.1f}; force buys a seat {values['force_buys_per_seat']:.2f}, Φ lost in their trades a seat {values['worth_lost_in_trades']:.0f}", flush=True)
+				f"City Hall by day 29 {values['city_hall_by_day29']:.3f} (held), {values['city_hall_built_by_day29']:.3f} (bought); Capitol by day 29 {values['capitol_by_day29']:.3f}; unbought stock at day 28 {values['unbought_stock_day28']:.0f} gold a seat; recruits a seat {values['recruits_per_seat']:.1f}; force buys a seat {values['force_buys_per_seat']:.2f}, Φ lost in their trades a seat {values['worth_lost_in_trades']:.0f}", flush=True)
 		except Exception as error:  # noqa: BLE001 (a reading)
 			import traceback
 
 			print(f"campaign: FAILURE: the progress tab's reading ({type(error).__name__}: {str(error)[:200]}; at {traceback.format_exc().strip().splitlines()[-3].strip()[:160]})", flush=True)
+
+	def _served_model(self):
+		"""A fresh CPU model loaded from the policy's state, as an inference server loads it (GATE R's, the buffers' line)."""
+		from .model import build_model
+
+		fresh = build_model(self.kwargs)
+		mark_resets_done(fresh)
+		fresh.load_state_dict({k: v.detach().cpu() for k, v in self.model.state_dict().items()})
+		return fresh.eval()
+
+	def _served_buffers_line(self, when):
+		"""(e5 for the user, 2026-11-23 15:28) every config-sourced and non-float buffer of the served model's features, the stock
+		floor first, beside config's; the switches on."""
+		try:
+			from .model import SWITCHES
+
+			f = self._served_model().features
+			bufs = {n: b for n, b in f.named_buffers() if b.numel() == 1}
+			order = sorted(bufs, key=lambda n: (n != "phi_stock_floor", n))
+			on = [n for n, v in zip(SWITCHES, f.switches.tolist()) if v] if hasattr(f, "switches") else []
+			print(f"campaign: the served model's buffers {when}: " + ", ".join(f"{n} {float(bufs[n]):.4g}" for n in order) + f"; config's stock floor {getattr(self.config, 'phi_stock_floor', float('nan'))}; switches on: {', '.join(on) or 'none'}", flush=True)
+		except Exception as error:  # noqa: BLE001 (a reading)
+			print(f"campaign: FAILURE: the served buffers' line ({type(error).__name__}: {str(error)[:200]})", flush=True)
+
+	def _start_record_gate(self):
+		"""GATE R (e5 for the user, 2026-11-23 15:28 / 21:30, a gate that cannot share the fault): the adopted arm's stored eval
+		games (config.policy_start_record), our seat's every decision: its recorded log-probability (as that arm's server
+		played it) against the chosen action's from a fresh model of the policy's state as it will be served (after the copy,
+		every ramp and the preset). Stops the start above config.policy_start_record_max."""
+		import glob
+		import pickle
+
+		from .scorer import s_rows_inputs
+		from .train import chosen_logp, choices
+
+		path = str(self.config.policy_start_record)
+		rows = []
+		for f in sorted(glob.glob(str(Path(path) / "records_v*" / "game_*.pkl"))):
+			with open(f, "rb") as fh:
+				g = pickle.load(fh)
+			rows += [d for d in g["decisions"] if d.color == g["color"]]
+		if not rows:
+			raise SystemExit(f"GATE R failed: no stored decisions in {path}")
+		model = self._served_model()
+		recorded = np.array([d.logp for d in rows], dtype=np.float64)
+		ours = []
+		with torch.no_grad():
+			for i in range(0, len(rows), 64):
+				part = rows[i : i + 64]
+				out = model(s_rows_inputs(part, torch.device("cpu")))
+				ch = {k: torch.as_tensor(np.asarray(v)) for k, v in choices(part).items()}
+				ours.append(chosen_logp(out, ch)[0].double().numpy())
+		diff = np.abs(np.concatenate(ours) - recorded)
+		worst = float(np.nanmax(diff)) if diff.size else float("nan")
+		limit = float(getattr(self.config, "policy_start_record_max", 1e-5))
+		ok = bool(np.isfinite(diff).all()) and worst <= limit
+		print(f"GATE R (the adopted arm's record, {len(rows)} decisions of {path}): the served model's chosen-action log-probability against the recorded: max |d| {worst:.2e}, median {float(np.median(diff)):.2e}, over {limit:g} on {int((diff > limit).sum())}: {'PASS' if ok else 'FAIL'}", flush=True)
+		CampaignLearner._served_buffers_line(self, "at GATE R")
+		if not ok:
+			raise SystemExit(f"GATE R failed: max |d logp| {worst:.3g} against the record (limit {limit:g})")
 
 	def _policy_probe(self, start=False):
 		"""(e5 for the user, 2026-11-23 13:0x: "is the policy moving at all, and how fast", where the update's KL rounds to 0)
