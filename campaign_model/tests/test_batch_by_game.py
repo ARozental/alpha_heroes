@@ -253,3 +253,23 @@ def test_the_critics_read_graphs_are_let_go_after_its_update(monkeypatch, capsys
 	monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *a: 0)
 	CampaignLearner._joint_release_critic_graphs(learner)
 	assert "_read_graphs" not in critic.__dict__ and calls == ["sync", "empty"] and "read graphs released" in capsys.readouterr().out
+
+
+def test_a_frozen_critics_batch_takes_nothing_from_the_nk2_stream(monkeypatch):
+	"""(e5 2026-11-24 17:55) joint_mix / policy: the policy update's critic batch is frozen and never trains on a pool, so
+	it takes no NK2 rows (they were taken and dropped every policy update); critic_mix still takes its rows."""
+	from types import SimpleNamespace
+
+	from campaign_model.learner import CampaignLearner
+
+	monkeypatch.setattr(CampaignLearner, "heldout_due", lambda self: False)
+	monkeypatch.setattr(CampaignLearner, "daily_heldout_batch", lambda self: None)
+	taken = []
+	stream = SimpleNamespace(take=lambda want, keep_floor=True: taken.append(want) or [], heldout=None)
+	parts = [{"rivals": np.zeros((2, 3), np.int64), "present": np.zeros((2, 3), np.float32), "share_logit": np.zeros(2, np.float32)}]
+	for stage, expect in (("joint_mix", []), ("policy", []), ("critic_mix", [12000])):
+		taken.clear()
+		learner = SimpleNamespace(critic=object(), critic_optimizer=object(), nk2_stream=stream, nk2_heldout_batch=None,
+			config=CampaignConfig(model_architecture="v2", stage=stage, nk2_rows=12000))
+		batch = CampaignLearner._critic_batch(learner, parts, [0, 1])
+		assert taken == expect and batch["pool"] is None, (stage, taken)

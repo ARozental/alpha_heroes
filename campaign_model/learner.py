@@ -2205,7 +2205,10 @@ class CampaignLearner:
 
 		share = float(getattr(self.config, "critic_pool_share", 0.5))
 		want = int(self.config.nk2_rows) if getattr(self.config, "nk2_rows", 0) else int(round(len(rows) * share / max(1e-6, 1.0 - share)))
-		groups = stream.take(want, keep_floor=True)
+		# (a frozen critic, stages "policy" and joint_mix, never trains on the pool: its update reads our own rows alone;
+		# e5 2026-11-24 17:55: taken here anyway, every policy update's 12,000 NK2 rows were dropped, and in joint_mix the
+		# critic's own take then found the buffer at its floor)
+		groups = stream.take(want, keep_floor=True) if not batch["frozen"] else []
 		batch["pool"] = assemble(groups) if groups else None
 		if stream.heldout is not None and self.nk2_heldout_batch is None:  # (assembled once: the same rows every update)
 			self.nk2_heldout_batch = assemble(stream.heldout, rng=np.random.default_rng(0))
