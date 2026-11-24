@@ -1576,10 +1576,103 @@ def _feature_bring_army(t, mover_gold, other_gold, reach, flags, ferry):
 	return torch.where(on, bring - ferry, torch.zeros_like(ferry))
 
 
-def multi_entry_terms(x, t, stronger, danger):
+TAVERN_ID = 5  # building id (VCMI's tavern)
+
+
+def _chain_rows(x):
+	"""(NCT) our towns [B, TO]: its visiting hero ours (outside the garrison), its garrison hero ours, as booleans."""
+	TO, HO = c.OWN_TOWNS, c.OWN_HEROES
+	ours = x["h_present"][:, :HO] & (x["h_owner"][:, :HO] == c.OWNER_SELF)
+	def held(token):
+		return (token >= 0) & (token < HO) & ours.gather(1, token.clamp(0, HO - 1).long())
+	return held(x["t_visiting"][:, :TO]), held(x["t_garrison_hero"][:, :TO])
+
+
+def _hire_worth(x, t, known):
+	"""(NCT) HIRE's offer as the type head would see it were the hire legal [B]: the best offered tavern entry's prior
+	(value_logit of what the hire brings, less HIRE's charges, plus the main-hero bonus where M is on) + hire_weight x
+	hire_want; 0 where the tavern offers none."""
+	per = value_logit(known.hire_gain)  # [B, N_TAVERN]
+	charges = hire_charges(x, t, known)
+	if not isinstance(charges, float):
+		per = per - charges[:, 0]
+	if known.get("hire_main") is not None:
+		per = per + known.hire_main
+	offered = x["g_tavern"] >= 0
+	best = torch.where(offered, per, torch.full_like(per, -1e4)).amax(dim=-1)
+	return torch.where(offered.any(dim=-1), best + t.pull_weights()[3] * known.hire_want, torch.zeros_like(best))
+
+
+def _feature_swap_opens_hire(x, t, known):
+	"""(NCT, switch town_chain, e5 2026-11-24 02:04 from Nullkiller2's recorded day 1) GARRISON_SWAP on a town of ours whose
+	visiting slot holds a hero of ours, the garrison-hero slot empty, a tavern built, a hero offered and its price at
+	hand: the facts under which the swap makes HIRE legal ("no place" otherwise). The swap is worth the hire it opens:
+	HIRE's own offer there (_hire_worth) x chain_hire_weight (0..2 from 1). [B, TO, N_MULTI] or 0 off."""
+	visitor, garrison = _chain_rows(x)
+	TO = c.OWN_TOWNS
+	afford = (x["g_resources"][:, 6].float() >= HERO_GOLD_COST) & (x["g_tavern"] >= 0).any(dim=-1)
+	on = own_towns(x) & visitor & ~garrison & (x["t_garrison_hero"][:, :TO] < 0) & x["t_built"][:, :TO, TAVERN_ID] & afford[:, None]
+	out = torch.zeros(on.shape[0], TO, c.N_MULTI, device=on.device)
+	out[..., c.MultiKind.GARRISON_SWAP] = torch.where(on, t.chain_hire_weight() * _hire_worth(x, t, known)[:, None], torch.zeros_like(out[..., 0]))
+	return out
+
+
+def _fits_gold(x, t, giver, taker):
+	"""(NCT) the gold (cost + u) of the giver hero's army that fits the taker's [B, TO] (giver, taker: hero tokens [B, TO]):
+	the stacks of a creature the taker has, and the most valuable others up to the taker's free slots."""
+	HO = c.OWN_HEROES
+	def slots(name, token):
+		return x[name][:, :HO].gather(1, token.clamp(0, HO - 1).long().unsqueeze(-1).expand(-1, -1, x[name].shape[-1]))
+	g_cr, g_n, v_cr = slots("h_army_creature", giver), slots("h_army_count", giver), slots("h_army_creature", taker)
+	present = g_cr >= 0
+	index = vocab_index(g_cr, c.CREATURE_VOCAB)
+	gold = g_n.clamp(min=0).float() * (t.creature_cost[index] + t.creature_unit[index]) * present
+	same = present & ((g_cr.unsqueeze(-1) == v_cr.unsqueeze(-2)) & (v_cr >= 0).unsqueeze(-2)).any(dim=-1)
+	free = (v_cr < 0).sum(dim=-1, keepdim=True)
+	others = present & ~same
+	rank = torch.argsort(torch.argsort(torch.where(others, -gold, torch.full_like(gold, 1e9)), dim=-1), dim=-1)
+	return (gold * (same | (others & (rank < free)))).sum(dim=-1)
+
+
+def _feature_pile_in_town(x, t):
+	"""(NCT, switch town_chain) GATHER on a town of ours with a hero of ours in its garrison slot and one visiting: the
+	garrison hero's army into the visitor, as Nullkiller2 piles its armies in town before it leaves; gather_weight (0..8
+	from 4) x value_logit(the gold of that army that fits the visitor). It empties itself: nothing left, nothing gained."""
+	visitor, garrison = _chain_rows(x)
+	TO = c.OWN_TOWNS
+	on = own_towns(x) & visitor & garrison
+	fit = _fits_gold(x, t, x["t_garrison_hero"][:, :TO], x["t_visiting"][:, :TO])
+	out = torch.zeros(on.shape[0], TO, c.N_MULTI, device=on.device)
+	out[..., c.MultiKind.GATHER] = torch.where(on, t.gather_weight() * value_logit(fit), torch.zeros_like(fit))
+	return out
+
+
+def _feature_swap_out(x, t, danger):
+	"""(NCT, switch town_chain) GARRISON_SWAP's pure OUT rows (the garrison hero ours with movement left, the visiting
+	place empty: garrison_out_rows) gain chain_out_weight (0..4 from 2) x (1 - the town's danger): the hero leaves the slot
+	the same day, as Nullkiller2's does. [B, TO, N_MULTI] or 0 off."""
+	TO = c.OWN_TOWNS
+	afford = (x["g_resources"][:, 6].float() >= HERO_GOLD_COST) & (x["g_tavern"] >= 0).any(dim=-1)
+	hire_open = x["t_built"][:, :TO, TAVERN_ID] & afford[:, None]  # (e5 02:09: never while the hire the swap opened is still on offer)
+	on = t.garrison_out_rows(x) & ~hire_open
+	out = torch.zeros(on.shape[0], TO, c.N_MULTI, device=on.device)
+	out[..., c.MultiKind.GARRISON_SWAP] = torch.where(on, t.chain_out_weight() * (1 - danger[:, :TO]), torch.zeros_like(danger[:, :TO]))
+	return out
+
+
+def town_chain_terms(x, t, danger, known):
+	"""(NCT) Nullkiller2's day-1 order in town as "next step" marks on actions we have: the swap that opens a hire, the
+	pile, the swap out. 0 off."""
+	if not getattr(t, "town_chain_on", False) or known is None:
+		return 0.0
+	return _feature_swap_opens_hire(x, t, known) + _feature_pile_in_town(x, t) + _feature_swap_out(x, t, danger)
+
+
+def multi_entry_terms(x, t, stronger, danger, known=None):
 	"""The collector of MULTI's entry terms (logits onto each entry [B, TO, N_MULTI] or 0): G1's take into the stronger hero,
-	less GI's idle drops (rows: our heroes, OWN_HEROES = OWN_TOWNS)."""
-	return _feature_take_stronger(x, t, stronger) - _feature_idle_drop(x, t, danger)
+	less GI's idle drops (rows: our heroes, OWN_HEROES = OWN_TOWNS), plus NCT's town chain (known: the features, for the
+	hire's worth)."""
+	return _feature_take_stronger(x, t, stronger) - _feature_idle_drop(x, t, danger) + town_chain_terms(x, t, danger, known)
 
 
 def army_entry_terms(x, t, known):
