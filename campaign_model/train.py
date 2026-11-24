@@ -460,8 +460,9 @@ def game_order(stream, position, players, steps, micro_rows, k, equal_weight=Fal
 		group = np.concatenate(rows) if rows else np.zeros(0, dtype=np.int64)
 		live_group = np.concatenate(live_rows) if live_rows else np.zeros(0)
 		full = (len(group) // micro_rows) * micro_rows
-		if windows is not None and budget is not None and full >= 2 * micro_rows and live_group.all():  # (padded groups as dealt: the pads' places kept)
-			group[:full] = balance_order(group[:full], windows, steps, full, full // micro_rows, budget)[0]
+		if windows is not None and budget is not None and full >= 2 * micro_rows:  # (the group's micro-batches window-balanced: by position, so a pad's weight moves with its row)
+			moved = balance_order(np.arange(full), windows[group[:full]], steps, full, full // micro_rows, budget)[0]
+			group[:full], live_group[:full] = group[:full][moved], live_group[:full][moved]
 		parts = [(a, min(a + micro_rows, len(group))) for a in range(0, len(group), micro_rows)]
 		real = live_group > 0
 		if equal_weight and real.any():
@@ -3479,7 +3480,7 @@ def ppo_update(
 			minibatches = [order[a:b] for a, b in group_bounds]
 			firsts = [a for a, _ in group_bounds]
 			game_weight_t = torch.from_numpy(game_weight).to(device)
-			print(f"campaign batch by game: {group_stats['games']} games in {group_stats['groups']} steps of {', '.join(str(r) for r in group_stats['rows'])} rows (micro-batches of {micro_rows}, the last of each eager); {group_stats['left_out']} rows left out (a run's odd last); "
+			print(f"campaign batch by game: {group_stats['games']} games in {group_stats['groups']} steps of {', '.join(str(r) for r in group_stats['rows'])} rows (micro-batches of {micro_rows}" + (f", {group_stats['pads']} pad rows at weight 0" if PAD_PARTIAL else ", the last of each eager") + f"); {group_stats['left_out']} rows left out (a run's odd last); "
 				+ f"the games' rows {group_stats['game_rows_min']}..{group_stats['game_rows_max']}; a decision's weight {group_stats['weight_min']:.3f}..{group_stats['weight_max']:.3f}" + (" (each game equal)" if getattr(config, "game_equal_weight", False) else ""), flush=True)
 		elif unroll > 1:
 			order = sequence_order(*streams, unroll, size, config.micro_batches)

@@ -192,3 +192,27 @@ def test_the_padded_step_has_no_nan_or_inf_under_anomaly_detection(monkeypatch):
 	kept, metrics, aux = run_with_labels(x, streams, start, decisions, targets, advantages, True, monkeypatch, anomaly=True)
 	assert all(torch.isfinite(g).all() for step in kept for g in step) and all(torch.isfinite(g).all() for g in aux)
 	assert all(np.isfinite(v) for k, v in metrics.items() if k in ("policy", "value", "entropy", "kl", "foresight") and isinstance(v, float))
+
+
+def test_padded_groups_are_window_balanced_and_the_pads_move_with_their_rows():
+	from campaign_model.train import balance_order  # noqa: F401 (the re-deal game_order calls)
+
+	stream, position = synthetic(seed=2)
+	windows = np.random.default_rng(4).integers(1, 9, len(stream))
+	np.random.seed(5)
+	plain = game_order(stream, position, 8, 2, 64, 4, equal_weight=True)
+	np.random.seed(5)
+	order, bounds, splits, weight, stats = game_order(stream, position, 8, 2, 64, 4, equal_weight=True, windows=windows, budget=64 * 3)
+	live = weight > 0
+	assert stats["pads"] > 0 and sorted(order[live].tolist()) == sorted(plain[0][plain[3] > 0].tolist())  # (the same rows, re-dealt)
+	game = stream // 8
+	for (a, b), parts in zip(bounds, splits):
+		for s, e in parts:
+			rows, w = order[a + s : a + e].reshape(2, -1), weight[a + s : a + e].reshape(2, -1)
+			assert (stream[rows[0]] == stream[rows[1]]).all() and (position[rows[1]] == position[rows[0]] + 1).all()
+			assert ((w[0] > 0) == (w[1] > 0)).all()  # (a sequence's two rows both live or both pads)
+		gg, ww = game[order[a:b]], weight[a:b]
+		totals = [float(ww[gg == g].sum()) for g in set(gg[ww > 0].tolist())]
+		assert max(totals) - min(totals) < 1e-3
+	over = lambda o, bnds: sum(int(windows[o[a + s : a + e]].reshape(2, -1).sum(axis=1).max() * 2 > 64 * 3) for (a, b), parts in zip(bnds, splits) for s, e in parts)  # noqa: E731
+	assert over(order, bounds) <= over(plain[0], plain[1])  # (the re-deal never adds micro-batches over the budget)
