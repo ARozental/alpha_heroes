@@ -980,7 +980,7 @@ void AlphaMapAI::encodeWindows(Decision & decision, PathfinderCache & paths, boo
 			continue;
 		const auto center = h->visitablePos();
 		const auto info = paths.getPathsInfo(h);
-		const bool canMove = turn && !h->isGarrisoned();
+		const bool canMove = turn && (!h->isGarrisoned() || (opening && !teacher && garrisonCanLeave(h))); // (ALPHA_MAP_OPENING: the swap first)
 		decision.windowHero[i] = i;
 		fill(i, h, center, *info, canMove, {});
 		if(!canMove || furtherWindowsAllowed() <= 0)
@@ -1560,7 +1560,7 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 	for(int i = 0; i < OWN_HEROES; ++i)
 	{
 		const auto * h = cb->getHero(decision.heroes[i]);
-		if(decision.heroes[i] == ObjectInstanceID() || !h || h->isGarrisoned())
+		if(decision.heroes[i] == ObjectInstanceID() || !h || (h->isGarrisoned() && !(opening && !teacher && garrisonCanLeave(h))))
 			continue;
 		bool canMove = false;
 		for(int w = 0; w < OWN_HEROES && !canMove; ++w)
@@ -1734,7 +1734,11 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 		}
 		// HIRE
 		const auto & gameSettings = cb->getSettings();
-		if(town->hasBuilt(BuildingID::TAVERN) && !town->getVisitingHero() && gold >= GameConstants::HERO_GOLD_COST
+		// (ALPHA_MAP_OPENING: also with our hero visiting, the garrison-hero slot free and the swap legal: GARRISON_SWAP's
+		// own rule; the entry's d = 1, openingHire. Never in a teacher game)
+		const auto * openingVisitor = opening && !teacher ? town->getVisitingHero() : nullptr;
+		const bool inTown = openingVisitor && openingVisitor->tempOwner == playerID && !town->getGarrisonHero() && openingVisitor->canBeMergedWith(*town);
+		if(town->hasBuilt(BuildingID::TAVERN) && (!town->getVisitingHero() || inTown) && gold >= GameConstants::HERO_GOLD_COST
 			&& cb->howManyHeroes(false) < gameSettings.getInteger(EGameSettings::HEROES_PER_PLAYER_ON_MAP_CAP)
 			&& cb->howManyHeroes(true) < gameSettings.getInteger(EGameSettings::HEROES_PER_PLAYER_TOTAL_CAP))
 		{
@@ -1742,7 +1746,7 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 			for(int s = 0; s < std::min<int>(heroes.size(), N_TAVERN); ++s)
 			{
 				in.at(In::hire_mask, t, s) = 1;
-				decision.entries[static_cast<int>(ActionType::HIRE)][t * N_TAVERN + s] = Entry{town->id, heroes[s]->id, s};
+				decision.entries[static_cast<int>(ActionType::HIRE)][t * N_TAVERN + s] = Entry{town->id, heroes[s]->id, s, 0, 0, inTown ? 1 : 0};
 			}
 		}
 	}
@@ -2065,4 +2069,16 @@ BuildingID AlphaMapAI::hallNext(const CGTownInstance * town) const
 		target = cheapest;
 	}
 	return BuildingID::NONE;
+}
+
+bool AlphaMapAI::garrisonCanLeave(const CGHeroInstance * hero) const
+{
+	// (ALPHA_MAP_OPENING) a hero of ours in a town's garrison slot may leave it as GARRISON_SWAP allows: out (below the cap of
+	// heroes on the map) with the visiting place empty, or swapped with our hero visiting
+	const auto * town = hero ? hero->getVisitedTown() : nullptr;
+	if(!town || town->tempOwner != playerID || town->getGarrisonHero() != hero)
+		return false;
+	const auto * visitor = town->getVisitingHero();
+	const int cap = cb->getSettings().getInteger(EGameSettings::HEROES_PER_PLAYER_ON_MAP_CAP);
+	return visitor ? visitor->tempOwner == playerID : cb->howManyHeroes(false) < cap;
 }

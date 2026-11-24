@@ -278,6 +278,15 @@ class AlphaMapAI : public CAdventureAI
 	// ALPHA_MAP_EXCHANGE_ACTIONS, the model's decisions in one exchange dialog at most (8, as before; 1: one action a
 	// meeting, END its "leave as is"), read once a game in Advice.cpp
 	int exchangeActions = 8;
+	// alpha_heroes patch (the day-1 opening, the user 2026-11-24 09:4x, e5's design, arm NCO): ALPHA_MAP_OPENING, 0 unless set
+	// (0: as before, bit for bit); never in a teacher game (initTeacher's AlphaMapAI: teacher). On: HIRE is offered with our
+	// hero visiting the town when its garrison-hero slot is free and the swap is legal (GARRISON_SWAP's own rule); the hire
+	// swaps that hero into the garrison, hires, buys every level 1 and 2 creature the gold left pays for into the new hero and
+	// runs the exchange loop on the pair (openingHire); a hero in a garrison slot has its MOVE and TRAVEL entries, the swap
+	// first (releaseGarrison). Counted in the summary: openings made and failed, the opening exchanges' decisions
+	bool opening = false;
+	int openingsMade = 0, openingsFailed = 0, openingExchangeDecisions = 0, garrisonReleases = 0, garrisonReleasesFailed = 0;
+	int exchangeDecisionsLast = 0; // (the last exchange loop's model decisions: openingHire's count)
 	// alpha_heroes patch (the fresh run, the user 2026-11-18: morale at half in our best army): ALPHA_MAP_TAKE_MORALE, the
 	// morale weight armies::takeBest uses for TAKE_BEST, TAKE_BEST_FAST and their x_take_* inputs (MoraleWeight.h); 1.0:
 	// Nullkiller2's getBestArmy weighting, as before. Nullkiller2's own play never reads it
@@ -529,6 +538,9 @@ private:
 	void makeTurn();
 	void endTurn();
 	void exchange(ObjectInstanceID first, ObjectInstanceID second, QueryID queryID);
+	void openingHire(const Entry & e); // (ALPHA_MAP_OPENING: HIRE with our hero visiting; Actions.cpp)
+	bool releaseGarrison(const CGHeroInstance * hero); // (ALPHA_MAP_OPENING: a garrison hero swapped out before it moves; Actions.cpp)
+	bool garrisonCanLeave(const CGHeroInstance * hero) const; // (ALPHA_MAP_OPENING: GARRISON_SWAP's rule for its town; Encoder.cpp)
 
 	// The model (AlphaMapAI.cpp)
 	Choice decide(Decision & decision, const std::optional<Choice> & advice = std::nullopt, const std::optional<PlanTargets> & plan = std::nullopt, const std::vector<std::pair<int, int>> & accept = {});

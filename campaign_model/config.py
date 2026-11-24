@@ -465,6 +465,11 @@ class CampaignConfig:
 	# each capped at the NK2 take's rows a game; the served policy's first critic_own_heldout_games games its own held-out
 	critic_own_game_share: float = 0.10
 	critic_own_heldout_games: int = 12
+	# The day-1 opening (the user 2026-11-24 09:4x, e5's design; arm NCO): our clients offer HIRE with our hero visiting the
+	# town (the swap into the garrison, the hire, every level 1-2 creature the gold pays for into the new hero, the exchange
+	# loop on the pair) and a garrison hero's MOVE / TRAVEL (the swap first): ALPHA_MAP_OPENING (play.window_settings).
+	# Off: the client as before, bit for bit. Never in a teacher game (the client's teacher flag)
+	opening: bool = False
 	# The move scorer, step 1.2 (campaign.stage "scorer", scorer.py; the user via e5, 2026-11-22 13:19): its own Adam at
 	# scorer_lr over the scorer and the policy-side tensors its loss reaches (the critic's body as copied, frozen),
 	# scorer_passes over each update's pairs in minibatches of critic_batch pairs, scorer_micro pairs a backward

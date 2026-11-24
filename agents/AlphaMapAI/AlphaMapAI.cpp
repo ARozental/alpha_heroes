@@ -1066,7 +1066,7 @@ void AlphaMapAI::sendRecords(bool final)
 			sendToRecordServer(recordSocket, gameKey + ":" + color + ":battle#" + std::to_string(battlesSent++), battleJson);
 		if(final)
 		{
-			const auto done = ", \"traded_purchases\": " + std::to_string(tradedPurchases) + ", \"boats\": " + std::to_string(boatsBuilt) + ", \"loops_cut\": " + std::to_string(loopsCut) + ", \"saves\": " + std::to_string(savesMade) + ", \"probes_no_way\": " + std::to_string(probesNoWay) + ", \"loops_cut_types\": {" + [this] { std::string out; for(const auto & [type, n] : loopsCutTypes) out += (out.empty() ? "\"" : ", \"") + std::to_string(type) + "\": " + std::to_string(n); return out; }() + "}" + ", \"skills_bought\": " + std::to_string(skillsBought) + ", \"stacks_merged\": " + std::to_string(stacksMerged) + ", \"multi_actions\": " + std::to_string(multiActions) + ", \"take_mismatches\": " + std::to_string(takeMismatches);
+			const auto done = ", \"traded_purchases\": " + std::to_string(tradedPurchases) + ", \"boats\": " + std::to_string(boatsBuilt) + ", \"loops_cut\": " + std::to_string(loopsCut) + ", \"saves\": " + std::to_string(savesMade) + ", \"probes_no_way\": " + std::to_string(probesNoWay) + ", \"loops_cut_types\": {" + [this] { std::string out; for(const auto & [type, n] : loopsCutTypes) out += (out.empty() ? "\"" : ", \"") + std::to_string(type) + "\": " + std::to_string(n); return out; }() + "}" + ", \"skills_bought\": " + std::to_string(skillsBought) + ", \"stacks_merged\": " + std::to_string(stacksMerged) + ", \"multi_actions\": " + std::to_string(multiActions) + ", \"take_mismatches\": " + std::to_string(takeMismatches) + ", \"openings\": " + std::to_string(openingsMade) + ", \"openings_failed\": " + std::to_string(openingsFailed) + ", \"opening_exchange_decisions\": " + std::to_string(openingExchangeDecisions) + ", \"garrison_releases\": " + std::to_string(garrisonReleases) + ", \"garrison_releases_failed\": " + std::to_string(garrisonReleasesFailed);
 			const auto summary = "{\"errors\": " + std::to_string(errors) + ", \"failed_actions\": " + std::to_string(failedActions) + done + teacherJson() + adviceJson() + "}";
 			sendToRecordServer(recordSocket, gameKey + ":" + color + ":done", summary);
 		}
@@ -1299,6 +1299,7 @@ void AlphaMapAI::exchange(ObjectInstanceID first, ObjectInstanceID second, Query
 	// 2026-11-01; Nullkiller2 makes a few); exchangeActions at most (ALPHA_MAP_EXCHANGE_ACTIONS, 8 by default; 1: one
 	// action a meeting, then the dialog closes with no decision of its own, END the "leave as is")
 	futile.clear();
+	exchangeDecisionsLast = 0;
 	for(int n = 0; n < exchangeActions && !stopping; ++n)
 	{
 		auto decision = encode(DecisionKind::EXCHANGE, first, second);
@@ -1312,6 +1313,7 @@ void AlphaMapAI::exchange(ObjectInstanceID first, ObjectInstanceID second, Query
 		if(nk2Inputs)
 			labelInputs(decision, advice);
 		const auto choice = decide(decision, advice, std::nullopt, accept);
+		++exchangeDecisionsLast;
 		if(choice.type != static_cast<int>(ActionType::ARMY) && choice.type != static_cast<int>(ActionType::ARTIFACT) && choice.type != static_cast<int>(ActionType::MULTI))
 			break;
 		if(loopGuard)

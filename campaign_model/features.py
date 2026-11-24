@@ -1813,7 +1813,27 @@ def hire_charges(x, t, known):
 	The plain spend pause stays off HIRE (e5 for the user, 2026-11-23 18:44): hires before a second hero equal Nullkiller2's,
 	and pausing every hire cut them from 0.14 to 0.04 a player-day."""
 	paused = _feature_pause_hire(x, t, known.recruit_pause) + _feature_hall_delay_hire(x, t)
-	return paused if isinstance(paused, float) else paused[:, None, None]
+	paused = paused if isinstance(paused, float) else paused[:, None, None]
+	return paused - _feature_opening_order(x, t)
+
+
+def _feature_opening_order(x, t):
+	"""(switch opening_order, arm NCO; e5 for the user 2026-11-24 09:51, the user's allowance "manually change the weights
+	... such that we will do it at the start in most cases but be able to learn to do other stuff") HIRE's entries on a town
+	of ours where our hero visits and the garrison-hero slot is free (the client's opening there: ALPHA_MAP_OPENING) gain
+	opening_weight (0..8) x hire_want's hero-count view sigmoid(treasures seen - 5 x our heroes): ORDER, not more hires,
+	near 1 with one hero on day 1 (median 0.88), 0 at three heroes (day 14). [B, TO, 1] logits, or 0 off."""
+	if not getattr(t, "opening_order_on", False):
+		return 0.0
+	TO, HO = c.OWN_TOWNS, c.OWN_HEROES
+	ours = x["h_present"][:, :HO] & (x["h_owner"][:, :HO] == c.OWNER_SELF)
+	visitor = x["t_visiting"][:, :TO]
+	visited = (visitor >= 0) & (visitor < HO) & ours.gather(1, visitor.clamp(0, HO - 1).long())
+	rows = own_towns(x) & visited & (x["t_garrison_hero"][:, :TO] < 0)
+	kinds = object_classes(x)
+	treasures = ((kinds == c.ObjectClass.PICKUP) | (kinds == c.ObjectClass.TREASURE)).sum(dim=1).float()
+	view = torch.sigmoid(treasures - 5 * ours.sum(dim=1).float())
+	return (t.opening_weight() * view[:, None] * rows.float())[..., None]
 
 
 def days_to_afford(x, t):

@@ -129,7 +129,7 @@ class FreeHead(nn.Module):
 		}
 
 
-POLICY_ONLY_SCALARS = ("hall_bonus", "save_day_cost", "force_loss", "recruit_idle", "stronger_take", "bring_gain", "delay_gain", "chain_hire_gain", "chain_out_gain")  # (batch 2, 2026-11-23: CustomFeatures' scalars only the policy's decide reads; recruit_idle: arm A, 18:1x)
+POLICY_ONLY_SCALARS = ("hall_bonus", "save_day_cost", "force_loss", "recruit_idle", "stronger_take", "bring_gain", "delay_gain", "chain_hire_gain", "chain_out_gain", "opening_gain")  # (batch 2, 2026-11-23: CustomFeatures' scalars only the policy's decide reads; recruit_idle: arm A, 18:1x)
 
 
 class Critic(nn.Module):
