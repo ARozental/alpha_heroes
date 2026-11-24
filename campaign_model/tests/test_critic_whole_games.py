@@ -64,6 +64,7 @@ def run(cfg, pool, critic):
 	np.random.seed(11)
 	none = torch.zeros(0, dtype=torch.long)
 	metrics = train_critic(cm, crit, cfg, none, *([None] * 12), lambda chunks: iter(()), None, torch.device("cpu"), head_scale={"var": None, "ramp": 1.0})
+	metrics["test_oom_retries"] = crit["oom"].get("retries", 0)
 	return opt.kept, metrics
 
 
@@ -84,3 +85,44 @@ def test_whole_game_steps_sum_to_one_step_over_every_game():
 	assert sum(games_a_step) == 4  # (every game in exactly one step)
 	total = sum(g / 4 * step for g, step in zip(games_a_step, split))
 	assert float(whole[0].norm()) > 0 and float((total - whole[0]).norm() / whole[0].norm()) < 1e-5
+
+
+def test_a_critic_mark_resets_the_critics_adam_alone():
+	"""(the whole-game switch) a "critic:" mark makes the critic's Adam again and leaves the policy's optimizer and the KL
+	control's lr_scale as they were."""
+	from types import SimpleNamespace
+
+	from campaign_model.learner import reset_optimizers
+
+	cfg = CampaignConfig(**SMALL, critic_net=True, critic_days=DAYS)
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	policy_opt, critic_opt = object(), object()
+	learner = SimpleNamespace(model=None, config=cfg, critic=critic, critic_optimizer=critic_opt, optimizer=policy_opt, lr_scale=0.5, optimizers_reset="")
+	reset_optimizers(learner, "critic:whole1")
+	assert learner.optimizer is policy_opt and learner.lr_scale == 0.5 and learner.critic_optimizer is not critic_opt and learner.optimizers_reset == "critic:whole1"
+
+
+def test_an_out_of_memory_chunk_is_halved_by_games_and_the_step_is_the_same(monkeypatch):
+	"""(e5 16:38, item 3) a chunk out of the GPU's memory is retried as two halves of whole games inside the same step:
+	the step's gradient as without the fault."""
+	from campaign_model import train as train_mod
+	from campaign_model.critic_store import assemble
+
+	pool = assemble(groups_of(games=4), rng=np.random.default_rng(0))
+	base = dict(**SMALL, critic_net=True, critic_batch=10**6, critic_days=DAYS, grad_clip=1e9, critic_whole_games=True, critic_step_rows=10**6)
+	torch.manual_seed(2)
+	critic = Critic(**critic_kwargs(CampaignConfig(**base), model_kwargs(CampaignConfig(**base))))
+	clean, _ = run(CampaignConfig(**base), pool, critic)
+	real, calls = train_mod.critic_loss, {"n": 0}
+
+	def faulty(*a, **k):
+		calls["n"] += 1
+		if calls["n"] == 1:
+			raise torch.OutOfMemoryError("test")
+		return real(*a, **k)
+
+	monkeypatch.setattr(train_mod, "CRITIC_OOM_FLOOR", 1)
+	monkeypatch.setattr(train_mod, "critic_loss", faulty)
+	faulted, m = run(CampaignConfig(**base), pool, critic)
+	assert m["test_oom_retries"] == 1
+	assert len(faulted) == len(clean) == 1 and float((faulted[0] - clean[0]).norm() / clean[0].norm()) < 1e-5

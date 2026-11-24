@@ -1869,10 +1869,11 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			for gs in game_groups(ids, trained, k):
 				gs = gs[np.random.permutation(len(gs))]
 				chunks, rows_now = [], []
-				for gid in gs:
-					rows_now += [int(r) for r in trained[labels == gid]]
-					if len(rows_now) >= size:
+				for gid in gs:  # (a chunk at most `size` rows, as today's, unless one game alone is larger)
+					rows_g = [int(r) for r in trained[labels == gid]]
+					if rows_now and len(rows_now) + len(rows_g) > size:
 						chunks.append(np.asarray(rows_now)); rows_now = []
+					rows_now += rows_g
 				if rows_now:
 					chunks.append(np.asarray(rows_now))
 				for j, ch in enumerate(chunks):
@@ -1880,6 +1881,17 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 					whole_meta.append((ids[ch], 1.0 / len(gs), j == 0, j == len(chunks) - 1))
 			stats["critic_whole_steps"], stats["critic_whole_games_a_step"] = len([meta for meta in whole_meta if meta[2]]), float(len(np.unique(labels)) / max(1, k))
 			stats["critic_whole_games_steps"] = [int(round(1.0 / meta[1])) for meta in whole_meta if meta[2]]
+			sizes, acc = [], 0
+			for ch, meta in zip(pool_chunks, whole_meta):
+				acc += len(ch)
+				if meta[3]:
+					sizes.append(acc); acc = 0
+			gs_ = stats["critic_whole_games_steps"]
+			n_game = np.bincount(labels)
+			ratio = [rows_step / (games_step * n_game[g]) for rows_step, games_step, g_ids in zip(sizes, gs_, game_groups(ids, trained, k)) for g in g_ids]  # (a row's weight / the step's mean row weight)
+			stats["critic_whole_row_weight_max"] = float(max(ratio))
+			print(f"campaign critic whole games: {len(n_game)} games in {len(sizes)} steps of {min(sizes)}..{int(np.median(sizes))}..{max(sizes)} rows ({min(gs_)}..{max(gs_)} games a step, {len(pool_chunks)} chunks of at most {max(len(c) for c in pool_chunks)}); "
+				f"a game's rows {n_game.min()}..{int(np.median(n_game))}..{n_game.max()}; a row's weight {min(ratio):.3f}..{max(ratio):.3f} x its step's mean (each game equal)", flush=True)
 		if pool_t.get("card_rows") is not None:  # (config.critic_card_cache: each minibatch's rows taken from the card, converted there)
 			card_rows, card_position = pool_t["card_rows"], pool_t["card_position"]
 			pool_iter = ((rows, inputs_on_device(card_rows[card_position[torch.as_tensor(np.asarray(rows), device=device)]])) for rows in pool_chunks)
