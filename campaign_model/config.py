@@ -477,6 +477,12 @@ class CampaignConfig:
 	critic_ema_decay: float = 0.98
 	critic_own_heldout_roll_every: int = 100
 	joint_critic_off: bool = False  # (joint_mix's fallback, e5 2026-11-24 12:01: the critic's update off, the policy's on; the share and its schedule untouched)
+	# (the user, 2026-11-24 12:1x: "What I'm against is having the same game in multiple backprops") batch_by_game: one pass,
+	# the update's games in K = round(decisions / batch_size) groups of whole games, one optimizer step a group (train.
+	# game_order); game_equal_weight: each game the same total weight in its step. Off: the passes as before, bit for bit
+	batch_by_game: bool = False
+	game_equal_weight: bool = False
+	grad_split_probe: bool = False  # (a reading, e5 2026-11-24 12:36: the policy gradient's cosine between two halves of the rows and of the games, before each update's steps)
 	mix_readings_shift: str = ""  # (dry runs only: comma-separated shifts added to the NK2 held-out's successive readings, the hold rule's test; "": none)
 	# The day-1 opening (the user 2026-11-24 09:4x, e5's design; arm NCO): our clients offer HIRE with our hero visiting the
 	# town (the swap into the garrison, the hire, every level 1-2 creature the gold pays for into the new hero, the exchange

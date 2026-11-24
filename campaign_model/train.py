@@ -365,6 +365,112 @@ def sequence_order(stream, position, steps, size, micro_batches):
 	return by[(starts + np.arange(steps).reshape(1, steps, 1)).reshape(-1)]
 
 
+def grad_split_probe(model, model_inputs, decode, device, fed, threads, choice, advantage, credited, game, repeats=3, chunk=256):
+	"""(config.grad_split_probe; e5 for the user, 2026-11-24 12:36) the policy's gradient at the anchor, -sum(A x log p(the
+	choice)) / rows over the trained set, on two random halves of the update's credited ROWS (the same games in both) and
+	on two halves of its GAMES (disjoint), each split drawn `repeats` times: {"cos_rows": [...], "cos_games": [...]}. If the
+	rows' halves agree far more than the games' do, consecutive steps over the same games agree on those games' luck."""
+	params = [p for p in model.parameters() if p.requires_grad]
+	rows = torch.nonzero(credited).squeeze(1).cpu().numpy()
+	games = np.unique(game[rows])
+	rng = np.random.default_rng(12345)
+
+	def grad(subset):
+		acc = [torch.zeros_like(p, dtype=torch.float32) for p in params]
+		parts = [subset[i : i + chunk] for i in range(0, len(subset), chunk)]
+		for part, raw in ((p_, r_) for p_, r_ in ((b[0], b[1]) for b in _prefetched(parts, decode, device, fed, threads))):
+			index = torch.from_numpy(np.asarray(part)).to(device)
+			out = model(model_inputs(raw))
+			logp, _ = chosen_logp(out, {k: choice[k][index] for k in ("kind", "action", "index", "cell")})
+			loss = -(advantage[index] * logp.float()).sum() / len(subset)
+			for a, g in zip(acc, torch.autograd.grad(loss, params, allow_unused=True)):
+				if g is not None:
+					a.add_(g.float())
+			del out, loss
+		return torch.cat([a.reshape(-1) for a in acc])
+
+	def cos(a, b):
+		return float((a @ b) / (a.norm() * b.norm()).clamp(min=1e-30))
+
+	out = {"cos_rows": [], "cos_games": [], "rows": int(len(rows)), "games": int(len(games))}
+	for _ in range(repeats):
+		perm = rng.permutation(rows)
+		out["cos_rows"].append(cos(grad(np.sort(perm[: len(perm) // 2])), grad(np.sort(perm[len(perm) // 2 :]))))
+		g_perm = rng.permutation(games)
+		first = np.isin(game[rows], g_perm[: len(g_perm) // 2])
+		out["cos_games"].append(cos(grad(rows[first]), grad(rows[~first])))
+	return out
+
+
+def game_groups(game, rows, k):
+	"""(config.batch_by_game) the update's games in k groups of whole games, balanced by their rows (the largest game first
+	into the group with the fewest rows; ties: the first): [arrays of the games' ids], one a group, no group empty while
+	there are games enough."""
+	ids, counts = np.unique(game[rows], return_counts=True)
+	load, groups = np.zeros(max(1, k), dtype=np.int64), [[] for _ in range(max(1, k))]
+	for g, n in sorted(zip(ids.tolist(), counts.tolist()), key=lambda gn: (-gn[1], gn[0])):
+		j = int(np.argmin(load))
+		groups[j].append(g)
+		load[j] += n
+	return [np.array(gs, dtype=np.int64) for gs in groups if gs]
+
+
+def game_order(stream, position, players, steps, micro_rows, k, equal_weight=False, windows=None, budget=None):
+	"""(config.batch_by_game; the user, 2026-11-24 12:1x: no game in more than one backprop) one pass: the update's games
+	(stream // players) in k groups of whole games (game_groups), each group ONE optimizer step. A group's rows as
+	sequences of `steps` of a player's consecutive records (sequence_order's, from offset 0: a run's last len % steps rows,
+	at most one a player and game with steps 2, left out and counted), shuffled, laid out micro-batch by micro-batch
+	step-major in micro-batches of micro_rows rows (the last one of a group short: stepped eagerly by the caller, no graph
+	of its own shape), its full micro-batches window-balanced (balance_order) when windows is given. equal_weight: each row's
+	weight such that every game of a group weighs the same in it (rows / games / the game's rows: their mean 1 over the
+	group). Returns (order, [(first, last)] a group, [[(start, end)] its micro-batches, relative], weight [len(order)],
+	stats)."""
+	game = stream // players
+	alive = np.arange(len(stream))
+	order, bounds, splits, weight = [], [], [], []
+	left_out, start = 0, 0
+	per = max(1, micro_rows // steps)
+	for games in game_groups(game, alive, k):
+		mine = alive[np.isin(game, games)]
+		by = mine[np.lexsort((position[mine], stream[mine]))]
+		s, p = stream[by], position[by]
+		new = np.ones(len(by), dtype=bool)
+		new[1:] = (s[1:] != s[:-1]) | (p[1:] != p[:-1] + 1)
+		edges = np.append(np.flatnonzero(new), len(by))
+		seqs = []
+		for a, b in zip(edges[:-1], edges[1:]):
+			usable = (b - a) - (b - a) % steps
+			left_out += (b - a) - usable
+			seqs += [by[i : i + steps] for i in range(a, a + usable, steps)]
+		seqs = [seqs[i] for i in np.random.permutation(len(seqs))]
+		rows = []
+		for m in range(0, len(seqs), per):
+			block = np.stack(seqs[m : m + per])  # [sequences, steps]
+			rows.append(block.T.reshape(-1))  # (step-major)
+		group = np.concatenate(rows) if rows else np.zeros(0, dtype=np.int64)
+		full = (len(group) // micro_rows) * micro_rows
+		if windows is not None and budget is not None and full >= 2 * micro_rows:
+			group[:full] = balance_order(group[:full], windows, steps, full, full // micro_rows, budget)[0]
+		parts = [(a, min(a + micro_rows, len(group))) for a in range(0, len(group), micro_rows)]
+		if equal_weight and len(group):
+			g_rows = game[group]
+			ids, inverse, counts = np.unique(g_rows, return_inverse=True, return_counts=True)
+			weight.append(len(group) / len(ids) / counts[inverse])
+		else:
+			weight.append(np.ones(len(group)))
+		order.append(group)
+		bounds.append((start, start + len(group)))
+		splits.append(parts)
+		start += len(group)
+	order = np.concatenate(order) if order else np.zeros(0, dtype=np.int64)
+	weight = np.concatenate(weight).astype(np.float32) if weight else np.zeros(0, dtype=np.float32)
+	ids, counts = np.unique(game[order], return_counts=True) if len(order) else (np.zeros(0), np.zeros(0, dtype=np.int64))
+	stats = {"groups": len(bounds), "left_out": int(left_out), "rows": [b - a for a, b in bounds], "games": len(ids),
+		"game_rows_min": int(counts.min()) if len(counts) else 0, "game_rows_max": int(counts.max()) if len(counts) else 0,
+		"weight_min": float(weight.min()) if len(weight) else float("nan"), "weight_max": float(weight.max()) if len(weight) else float("nan")}
+	return order, bounds, splits, weight, stats
+
+
 def balance_order(order, windows, steps, size, micro_batches, budget):
 	"""The pass's order with each whole minibatch's sequences re-dealt among its micro_batches micro-batches by their
 	windows (config.window_balance): a micro-batch holds `steps` x per sequences step-major (sequence_order's layout;
@@ -3337,31 +3443,56 @@ def ppo_update(
 	kl_trace = []  # each step's KL before it, in order (the KL control's reading: kl_first, kl_growth)
 	full_windows = 0  # micro-batches stepped over every hero slot (more of our heroes than config.window_budget allows)
 	stopped_pass = 0  # the pass the KL control ended (0: none; b1, 2026-10-31: with passes=2, a second pass mostly cut short adds nothing)
+	if getattr(config, "grad_split_probe", False) and streams is not None:  # (a reading before the steps: never the update's end)
+		try:
+			model.eval()
+			probe = grad_split_probe(model, model_inputs, decode, device, fed, config.decode_threads, choice, advantage, credited, np.asarray(streams[0]) // len(COLORS))
+			print(f"campaign grad split probe ({probe['rows']} credited rows, {probe['games']} games): cosine of two halves of the ROWS (the same games) " + " ".join(f"{v:+.3f}" for v in probe["cos_rows"]) + "; of two halves of the GAMES (disjoint) " + " ".join(f"{v:+.3f}" for v in probe["cos_games"]), flush=True)
+		except Exception as error:  # noqa: BLE001
+			print(f"campaign: FAILURE: the grad split probe ({type(error).__name__}: {str(error)[:200]})", flush=True)
 	model.train()
-	for pass_number in range(1, config.passes + 1):
+	by_game = bool(getattr(config, "batch_by_game", False)) and streams is not None  # (the user, 2026-11-24: no game in more than one backprop)
+	micro_rows = size // max(1, config.micro_batches)
+	group_stats = None
+	for pass_number in range(1, (1 if by_game else config.passes) + 1):
 		if stopped:
 			break
-		if unroll > 1:
+		if by_game:  # (one pass: the update's games in K groups of whole games, one step a group; game_order)
+			k = max(1, int(round(n / size)))
+			order, group_bounds, splits, game_weight, group_stats = game_order(np.asarray(streams[0]), np.asarray(streams[1]), len(COLORS), unroll, micro_rows, k,
+				equal_weight=bool(getattr(config, "game_equal_weight", False)), windows=row_windows if window_balance else None, budget=int(round(micro_rows * config.window_budget)) if window_balance else None)
+			minibatches = [order[a:b] for a, b in group_bounds]
+			firsts = [a for a, _ in group_bounds]
+			game_weight_t = torch.from_numpy(game_weight).to(device)
+			print(f"campaign batch by game: {group_stats['games']} games in {group_stats['groups']} steps of {', '.join(str(r) for r in group_stats['rows'])} rows (micro-batches of {micro_rows}, the last of each eager); {group_stats['left_out']} rows left out (a run's odd last); "
+				+ f"the games' rows {group_stats['game_rows_min']}..{group_stats['game_rows_max']}; a decision's weight {group_stats['weight_min']:.3f}..{group_stats['weight_max']:.3f}" + (" (each game equal)" if getattr(config, "game_equal_weight", False) else ""), flush=True)
+		elif unroll > 1:
 			order = sequence_order(*streams, unroll, size, config.micro_batches)
 		else:
 			order = torch.randperm(n).numpy()
 			if n >= size:
 				order = order[: n - n % size]
-		if window_balance:
+		if window_balance and not by_game:
 			order, dealt, after = balance_order(order, row_windows, unroll, size, config.micro_batches, int(round(size // max(1, config.micro_batches) * config.window_budget)))
 			balance_dealt += dealt
 			balance_after += after
 		# Decoded a micro-batch at a time (a minibatch at once held ~4 of them decoded in pinned memory, a campaign
 		# decision several MB: the PC's learner at 9.5 GB, 2026-10-30); the minibatch's gradient as before
-		minibatches = [order[i : i + size] for i in range(0, len(order), size)]
-		splits = [np.array_split(np.arange(len(rows)), max(1, min(config.micro_batches, len(rows)))) for rows in minibatches]
+		if by_game:
+			splits = [[np.arange(a, b) for a, b in parts] for parts in splits]
+		else:
+			minibatches = [order[i : i + size] for i in range(0, len(order), size)]
+			splits = [np.array_split(np.arange(len(rows)), max(1, min(config.micro_batches, len(rows)))) for rows in minibatches]
+			firsts = list(range(0, len(order), size))
 		decoded = _prefetched([rows[part] for rows, parts in zip(minibatches, splits) for part in parts], decode, device, fed, config.decode_threads, measure=sequence_heroes(unroll) if unroll > 1 else batch_heroes)
 		# The pass's order on the device once: a minibatch's and each micro-batch's rows as slices of it (each copy of a
 		# small index array from pageable memory waited for the GPU: five a minibatch, 2026-10-31)
 		order_t = torch.from_numpy(order).to(device)
-		for first, (rows, parts_of_rows) in zip(range(0, len(order), size), zip(minibatches, splits)):
+		for first, (rows, parts_of_rows) in zip(firsts, zip(minibatches, splits)):
 			index = order_t[first : first + len(rows)]
 			whole = (~unsound[index]).float()
+			if by_game:  # (config.game_equal_weight: each game the same total weight in its step; 1 a row otherwise)
+				whole = whole * game_weight_t[first : first + len(rows)]
 			# The minibatch's counts: each micro-batch's losses are its sums over these, so the micro-batches' gradients add
 			# up to the whole minibatch's, at 1 / micro_batches of its peak memory (2026-10-28: the update's ~8 GB on
 			# Apple's GPU next to the battle learner's sent the machine into swap)
@@ -3391,7 +3522,7 @@ def ppo_update(
 				# A step over budget while budgets work is stepped eagerly, never recorded: a graph over every slot holds its
 				# pool for the rest of the run (~6 GB of the GPU, 2026-11-03: recorded for one such step in hours, the card
 				# then 7.6 GB from full and the loss noise out of memory)
-				eager = over and steps_graph.budget_ok is not False
+				eager = (over and steps_graph.budget_ok is not False) or (by_game and len(part) != micro_rows)  # (batch_by_game: a group's short last micro-batch, no graph of its own shape)
 				share = len(part) / len(rows)
 				batch = {
 					**{k: choice[k][sub] for k in ("kind", "action", "index", "cell", "old_logp")},

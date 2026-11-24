@@ -1,0 +1,128 @@
+"""config.batch_by_game / game_equal_weight (the user, 2026-11-24 12:1x: "What I'm against is having the same game in
+multiple backprops"): train.game_order's groups (every game in one step, every decision at most once, the left-out rows
+a run's odd last alone, each game's weight equal), and ppo_update with it: one pass, one step a group, every decision
+decoded once, and at rate 0 the K steps' gradients sum (each at its group's share of the rows) to one step over every
+game's."""
+import copy
+
+import numpy as np
+import torch
+
+from campaign_model import constants as c
+from campaign_model.config import CampaignConfig
+from campaign_model.model_v2 import CampaignModelV2
+from campaign_model.tests.test_model_v2 import _KeptGradient, decisions_for, rich_inputs
+from campaign_model.train import game_order, ppo_update
+
+
+def synthetic(seed=0, games=20):
+	rng = np.random.default_rng(seed)
+	stream, position = [], []
+	for g in range(games):
+		for color in range(int(rng.integers(2, 5))):
+			n = int(rng.integers(50, 900))
+			stream += [g * 8 + color] * n
+			position += list(range(n))
+	perm = rng.permutation(len(stream))
+	return np.array(stream)[perm], np.array(position)[perm]
+
+
+def test_game_order_puts_every_game_in_one_step_and_every_decision_once():
+	stream, position = synthetic()
+	np.random.seed(1)
+	order, bounds, splits, weight, stats = game_order(stream, position, 8, 2, 512, 4, equal_weight=True)
+	game = stream // 8
+	assert len(set(order.tolist())) == len(order)  # (every decision at most once)
+	runs = len(np.unique(stream))
+	assert len(stream) - len(order) == stats["left_out"] <= runs  # (left out: at most a run's one odd last row)
+	seen = {}
+	for j, (a, b) in enumerate(bounds):
+		for g in set(game[order[a:b]].tolist()):
+			assert seen.setdefault(g, j) == j  # (a game in one step only)
+		assert splits[j][0][0] == 0 and splits[j][-1][1] == b - a and all(e - s <= 512 for s, e in splits[j])
+		for s, e in splits[j]:  # (each micro-batch step-major: step 1 of a sequence is the next record of the same player)
+			rows = order[a + s : a + e].reshape(2, -1)
+			assert (stream[rows[0]] == stream[rows[1]]).all() and (position[rows[1]] == position[rows[0]] + 1).all()
+		w, gg = weight[a:b], game[order[a:b]]
+		totals = [float(w[gg == g].sum()) for g in set(gg.tolist())]
+		assert max(totals) - min(totals) < 1e-3 and abs(float(w.mean()) - 1.0) < 1e-5
+	assert len(seen) == len(set(game.tolist()))
+
+
+def fixture(n=48):
+	torch.manual_seed(5)
+	x = rich_inputs(n, 9)
+	x["g_kind"][:] = c.DecisionKind.TURN
+	x["mem"][:] = np.random.default_rng(10).integers(-c.MEMORY_SCALE // 2, c.MEMORY_SCALE // 2, x["mem"].shape)
+	games = 4
+	streams = (np.repeat(np.arange(games) * 8, n // games), np.tile(np.arange(n // games), games))
+	start = CampaignModelV2(dim=32, cell_dim=8, layers=1)
+	with torch.no_grad():
+		for p in start.parameters():
+			p.add_(0.05 * torch.randn_like(p))
+	decisions = decisions_for(start.eval(), x)
+	targets = np.full((n, c.N_VALUE_OFFSETS), 0.6, dtype=np.float32)
+	advantages = np.linspace(-1, 1, n).astype(np.float32)
+	return x, streams, start, decisions, targets, advantages
+
+
+def run(batch_size, x, streams, start, decisions, targets, advantages, **extra):
+	m = copy.deepcopy(start)
+	optimizer = _KeptGradient(m.parameters())
+	decoded = []
+
+	def decode(rows):
+		decoded.append(np.asarray(rows).copy())
+		return {k: v[rows] for k, v in x.items()}
+
+	np.random.seed(3)
+	torch.manual_seed(0)
+	config = CampaignConfig(batch_size=batch_size, micro_batches=2, passes=3, memory_steps=2, model_architecture="v2", target_kl=0.0, grad_clip=1e9, batch_by_game=True, **extra)
+	metrics, _ = ppo_update(m, optimizer, decisions, targets, None, config, decode=decode, advantages=advantages, streams=streams)
+	return optimizer.kept, metrics, decoded
+
+
+def test_one_pass_one_step_a_group_and_every_decision_decoded_once():
+	x, streams, start, decisions, targets, advantages = fixture()
+	kept, metrics, decoded = run(16, x, streams, start, decisions, targets, advantages)
+	n = len(decisions)
+	assert len(kept) == max(1, round(n / 16)) == metrics["steps"]  # (one pass: K steps, not 3 x)
+	stepped = np.concatenate(decoded[-sum(1 for _ in decoded) :])
+	in_steps = stepped[len(stepped) - n :] if len(stepped) >= n else stepped  # (the prepass decodes every row first)
+	assert sorted(in_steps.tolist()) == list(range(n))  # (every decision once: 4 games of 12 rows, even runs, none left out)
+
+
+def test_at_rate_0_the_steps_sum_to_one_step_over_every_game():
+	x, streams, start, decisions, targets, advantages = fixture()
+	n = len(decisions)
+	split, _, decoded = run(16, x, streams, start, decisions, targets, advantages)
+	whole, _, _ = run(64, x, streams, start, decisions, targets, advantages)  # (K = 1: every game in one step)
+	assert len(whole) == 1 and len(split) == 3
+	rows = [12 * 2, 12, 12]  # (game_groups: 4 games of 12 rows into 3 groups, the first takes two)
+	names = [name for name, _ in start.named_parameters()]
+	total = [sum(r / n * step[i] for r, step in zip(sorted(rows, reverse=True), split)) for i in range(len(names))]
+	a = torch.cat([g.reshape(-1) for g in total])
+	b = torch.cat([g.reshape(-1) for g in whole[0]])
+	assert float(b.norm()) > 0 and float((a - b).norm() / b.norm()) < 1e-5
+
+
+def test_off_is_the_passes_as_before():
+	x, streams, start, decisions, targets, advantages = fixture()
+	kept = []
+	for flag in (None, False):
+		m = copy.deepcopy(start)
+		optimizer = _KeptGradient(m.parameters())
+		np.random.seed(3)
+		torch.manual_seed(0)
+		extra = {} if flag is None else {"batch_by_game": False}
+		config = CampaignConfig(batch_size=16, micro_batches=2, passes=2, memory_steps=2, model_architecture="v2", target_kl=0.0, grad_clip=1e9, **extra)
+		ppo_update(m, optimizer, decisions, targets, None, config, decode=lambda rows: {k: v[rows] for k, v in x.items()}, advantages=advantages, streams=streams)
+		kept.append(optimizer.kept)
+	assert len(kept[0]) == len(kept[1]) > 3
+	assert all(torch.equal(a, b) for s0, s1 in zip(*kept) for a, b in zip(s0, s1))
+
+
+def test_the_grad_split_probe_reads_two_cosines():
+	x, streams, start, decisions, targets, advantages = fixture()
+	_, metrics, _ = run(16, x, streams, start, decisions, targets, advantages, grad_split_probe=True)
+	assert metrics["steps"] == 3
