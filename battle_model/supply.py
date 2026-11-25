@@ -186,6 +186,7 @@ def process_gb(pid, field):
 SHARED = None  # the trainer's Shared (Supply sets it): memory_allows() in the trainer's process (the campaign eval)
 PEAK_WINDOW = 20 * 60  # s: the trainer's recent peak, over 2-3 campaign updates (each ~5-9 minutes apart)
 PEAK_EVERY = 5  # s between its samples (an update's peak lasts minutes)
+SUPPLY_STATUS_EVERY = 300  # s between the supply's status lines (Supply._status_line)
 PERMITS_EVERY = 10  # s: the campaign permits counted again at least this often (Supply._keep_allowing)
 CENSUS_EVERY = 120  # s between the trainer's memory census lines (Supply.memory_census)
 CENSUS_TYPES_EVERY = 600  # s between its counts of objects by type (gc.get_objects: seconds on a big heap)
@@ -1283,11 +1284,36 @@ class Supply:
 	def _keep_allowing(self):
 		"""allow() every PERMITS_EVERY: it ran only as a game finished, so an update that took the waiting games while
 		none was playing left the permits at 0 for good (2026-11-01 15:58-16:16 CST: no campaign game for 18 minutes)."""
+		said = time.monotonic()
 		while not self.stop.wait(PERMITS_EVERY):
 			try:
 				self.allow()
 			except Exception as error:  # (the next one tries again)
 				print(f"supply: the permits not counted: {str(error)[:200]}", flush=True)
+			if time.monotonic() - said >= SUPPLY_STATUS_EVERY:  # (e5 2026-11-24 17:55: why the NK2 stream fell to ~3 games a minute)
+				said = time.monotonic()
+				try:
+					self._status_line()
+				except Exception as error:  # noqa: BLE001 (a reading: never the supply's end)
+					print(f"supply: the status line failed ({type(error).__name__}: {str(error)[:120]})", flush=True)
+
+	def _status_line(self):
+		"""Where games play and what holds them back: each kind's games here and remote against its ceiling, the campaign
+		permits, the memory gate's inputs (available, the trainer's resident and recent peak, the floor) and its verdict,
+		an eval waiting for memory, the drain file."""
+		s = self.shared
+		with s.lock:
+			here = {k: v.value for k, v in s.local.items()}
+			there = {k: v.value for k, v in s.remote.items()}
+			permits, waiting_eval = s.permits.value, getattr(s, "eval_waiting", None)
+			ceilings = dict(getattr(s, "ceilings", {}))
+		free = available_gb()
+		rss = process_gb(s.trainer, "VmRSS") if getattr(s, "trainer", None) is not None else None
+		peak = float(s.peak.value) if getattr(s, "peak", None) is not None else float("nan")
+		room = (free - max(0.0, peak - rss)) if free is not None and rss is not None else float("nan")
+		kinds = ", ".join(f"{k} {here.get(k, 0)} here + {there.get(k, 0)} remote of {ceilings.get(k, '?')}" for k in sorted(set(here) | set(ceilings)))
+		print(f"supply status: {kinds}; campaign permits {permits}; memory: available {free if free is not None else float('nan'):.2f} GB, the trainer {rss if rss is not None else float('nan'):.2f} (peak {peak:.2f}), room {room:.2f} against the floor {MEMORY_FLOOR_GB} "
+			f"({'a game may start' if memory_allows(s, 1) else 'NO new game'}; the last game of a kind at {LAST_GAME_GB}); an eval waiting {int(waiting_eval.value) if waiting_eval is not None else 0}; drain {(self.run_dir / 'drain').exists() if hasattr(self, 'run_dir') else '?'}", flush=True)
 
 	def allow(self):
 		"""The campaign games that may start now: what `ahead` updates take, less the decisions finished and waiting and
