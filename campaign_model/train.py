@@ -268,6 +268,32 @@ def teacher_span_logp(out, kind, label, accepted=None, accept_types=None, exchan
 DECODE_THREADS = 3  # batches decoded at once: one thread's ~0.3 s a 128-decision micro-batch (110 MB of zlib and dtype copies, which release the interpreter lock) held the GPU's 146 ms step to it (2026-10-30, the PC)
 
 
+class LeadBound:
+	"""(ALPHA_PREFETCH_LEAD, e5 2026-11-24 19:00) at most `lead` host-to-card copies outstanding: an event recorded after
+	each copy, the oldest waited on once there are more. A pinned block is reusable only once its copy's event is done, so
+	with the host racing ahead of the card's queue the caching host allocator held ~32 blocks of 128 MB (4.07 GB, the
+	trainer's peak at a 60k update) for a prefetch of 4; bounded, it holds about threads + 1 + lead. lead 0: unbounded."""
+
+	def __init__(self, lead, make_event=None):
+		self.lead, self.events, self.waits = int(lead), collections.deque(), 0
+		self.make_event = make_event or (lambda: torch.cuda.Event())
+
+	def copied(self):
+		if self.lead <= 0:
+			return
+		event = self.make_event()
+		event.record()
+		self.events.append(event)
+		while len(self.events) > self.lead:
+			self.events.popleft().synchronize()
+			self.waits += 1
+
+
+def prefetch_lead():
+	"""ALPHA_PREFETCH_LEAD: the copies a prefetch keeps outstanding (LeadBound); 0 or unset: unbounded, as before."""
+	return int(os.environ.get("ALPHA_PREFETCH_LEAD", "0") or 0)
+
+
 def _prefetched(batches, decode, device, convert=None, threads=DECODE_THREADS, measure=None):
 	"""(rows, inputs on device) of each batch of rows, decoded ahead in `threads` threads (zlib and numpy let the
 	training step go on meanwhile) and yielded in order. convert: applied on the device to what decode gave (the wire
@@ -294,6 +320,7 @@ def _prefetched(batches, decode, device, convert=None, threads=DECODE_THREADS, m
 	pool = concurrent.futures.ThreadPoolExecutor(max_workers=threads)
 	pending = collections.deque()
 	batches = iter(batches)
+	bound = LeadBound(prefetch_lead() if pinned else 0)
 	try:
 		for rows in itertools.islice(batches, threads + 1):
 			pending.append(pool.submit(work, rows))
@@ -305,6 +332,7 @@ def _prefetched(batches, decode, device, convert=None, threads=DECODE_THREADS, m
 				break
 			rows, inputs, measured = item
 			inputs = {name: value.to(device, non_blocking=pinned) for name, value in inputs.items()}
+			bound.copied()
 			yield (rows, convert(inputs["wire"]) if convert is not None and "wire" in inputs else inputs, *measured)
 	finally:
 		stop.set()
