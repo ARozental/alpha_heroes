@@ -53,8 +53,8 @@ from .data import SPARSE_INPUTS, Sparse, battle_examples, check_record, collate,
 KEPT_RUNS = deque(maxlen=9)  # (the VCMI logs of clean games with actions that changed nothing: the newest 8 a process)
 from .losses import normalize_advantages
 
-MEMORY_FLOOR_GB = 4.5  # no new game here under this much available memory (Linux; elsewhere unknown: no limit). Games grow after they start (a VCMI client, the worker's arrays), and runtime/memwatch.sh stops a run under 1.5 GB: it did, 2026-10-30 23:27. The trainer's own swing is kept free besides (memory_allows); what still runs past the floor the guard sheds a game at a time (runtime/memwatch.sh). (6 GB on 2026-11-01 13:38-15:00 CST deadlocked joint7: the trainer at its peak, 5.6 GB left, no game could start, and it waited for games)
-LAST_GAME_GB = 3.5  # one game of a kind plays while this much is available, whatever the floor says: the run never waits for memory only games would free (over the guard's shedding level, 3 GB)
+MEMORY_FLOOR_GB = 4.5  # no new game here under this much available memory (Linux; elsewhere unknown: no limit). Games grow after they start (a VCMI client, the worker's arrays). runtime/memwatch.sh stops the run's unit only when available memory is under 0.5 GB AND free swap under 2 GB (since 2026-11-01 17:05; it stopped joint7 at 1.5 GB on 2026-10-30 23:27), and the keeper starts it again (at most 3 in 6 h); it sheds no game unless SHED_AVAILABLE_GB is set (default 0: off; no run sets it). The trainer's own swing is kept free besides (memory_allows). (6 GB on 2026-11-01 13:38-15:00 CST deadlocked joint7: the trainer at its peak, 5.6 GB left, no game could start, and it waited for games.)
+LAST_GAME_GB = 3.5  # one game of a kind plays while this much is available, whatever the floor says: the run never waits for memory only games would free (no guard sheds games by default; memwatch stops the unit only under 0.5 GB with under 2 GB swap free)
 SLOT_HELLO_SECONDS = 30
 NEUTRAL_AI = "BattleAI"  # the wandering monsters' battle AI in generated battles, as in a campaign game
 TRACE_EVERY = 20  # worker 0 keeps the compact record of one battle in this many, for the run's traces
