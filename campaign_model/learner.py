@@ -4435,6 +4435,8 @@ class CampaignLearner:
 				torch.cuda.empty_cache()
 			free, total = torch.cuda.mem_get_info()
 			print(f"campaign: stage joint_mix memory {when}: allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB, reserved {torch.cuda.memory_reserved() / 2**30:.2f} GiB, the card free {free / 2**30:.2f} of {total / 2**30:.2f} GiB", flush=True)
+			if os.environ.get("ALPHA_CARD_CENSUS") and when == "before the policy's update":  # (the card leak, 2026-11-24: once a cycle)
+				card_census()
 		except Exception as error:  # noqa: BLE001 (a reading)
 			print(f"campaign: FAILURE: the joint_mix memory line ({type(error).__name__}: {str(error)[:120]})", flush=True)
 
@@ -5092,6 +5094,99 @@ CRITIC_DAY_START_BATCH = 256  # (was 64: ~80 eager trunk calls an update under t
 
 DAY_STARTS_WIRE = True  # (critic_day_starts on CUDA: the wire bytes, converted on the card)
 DAY_STARTS_CHECKED = [False]  # (the wire day starts' one check against decode_inputs, once a process)
+
+CARD_CENSUS = [None]  # (the last census: {(shape, dtype): bytes}; ALPHA_CARD_CENSUS)
+
+
+def card_census(device=None, top=8):
+	"""(ALPHA_CARD_CENSUS, the card leak of 2026-11-24: ~0.19 GiB more allocated at each cycle's start, every run with
+	critic updates) a reading of what holds the card: the allocator's active bytes by pool (the default pool and the
+	graphs' private pools, from torch.cuda.memory_snapshot), and every Python-reachable CUDA tensor's storage (each once)
+	grouped by shape and dtype, the groups that grew most since the last census and the largest, each with one
+	tensor's holder (an object's attribute or a dict's key). Lines only; never
+	the update's end. Returns the groups."""
+	import gc
+	import types
+	from collections import Counter, defaultdict
+
+	lines = []
+	try:
+		pools = defaultdict(lambda: [0, 0, 0])  # pool id -> [segments, reserved, active]
+		for seg in torch.cuda.memory_snapshot():
+			pool = tuple(seg.get("segment_pool_id", (0, 0)))
+			pools[pool][0] += 1
+			pools[pool][1] += int(seg.get("total_size", 0))
+			pools[pool][2] += int(seg.get("active_size", sum(b.get("size", 0) for b in seg.get("blocks", []) if b.get("state") == "active_allocated")))
+		default = pools.pop((0, 0), [0, 0, 0])
+		private = sorted(pools.items(), key=lambda kv: -kv[1][2])
+		lines.append(f"pools: default {default[0]} segments, reserved {default[1] / 2**30:.2f}, active {default[2] / 2**30:.2f} GiB; "
+			f"{len(private)} private pools, reserved {sum(v[1] for _, v in private) / 2**30:.2f}, active {sum(v[2] for _, v in private) / 2**30:.2f} GiB"
+			+ (" (largest active: " + ", ".join(f"{k} {v[2] / 2**20:.0f} MiB" for k, v in private[:4]) + ")" if private else ""))
+	except Exception as error:  # noqa: BLE001 (a reading)
+		lines.append(f"pools: the snapshot failed ({type(error).__name__}: {str(error)[:100]})")
+	groups, seen, example = Counter(), set(), {}
+	try:
+		gc.collect()
+		for o in gc.get_objects():  # (one pass: shape and dtype; the holders only for the groups printed, below)
+			try:
+				if not isinstance(o, torch.Tensor) or not o.is_cuda:
+					continue
+				ptr = o.untyped_storage().data_ptr()
+				if ptr in seen:
+					continue
+				seen.add(ptr)
+				key = (tuple(o.shape), str(o.dtype).replace("torch.", ""))
+				groups[key] += o.untyped_storage().nbytes()
+				example.setdefault(key, o)
+			except Exception:  # noqa: BLE001
+				continue
+	except Exception as error:  # noqa: BLE001 (a reading)
+		lines.append(f"tensors: the census failed ({type(error).__name__}: {str(error)[:100]})")
+
+	def holder(o):
+		"""One tensor's holder: an object's attribute, a dict's key and its owner's type, a closure's cell, or a container's
+		type (plain loops: a comprehension over o would make o a cell of its own here)."""
+		here = types.FrameType
+		for r in gc.get_referrers(o):
+			if isinstance(r, here) or r is example:
+				continue
+			if isinstance(r, dict):
+				key, owner = "?", "dict"
+				for k, v in r.items():
+					if v is o:
+						key = str(k)
+						break
+				for h in gc.get_referrers(r):
+					if not isinstance(h, (dict, here)) and getattr(h, "__dict__", None) is r:
+						owner = type(h).__name__
+						break
+				return f"{owner}[{key}]"
+			if isinstance(r, types.CellType):
+				return "a closure's cell"
+			attrs = getattr(r, "__dict__", None)
+			if isinstance(attrs, dict):
+				for k, v in attrs.items():
+					if v is o:
+						return f"{type(r).__name__}[{k}]"
+			return type(r).__name__
+		return "?"
+
+	before = CARD_CENSUS[0] or Counter()
+	grew = Counter({k: v - before.get(k, 0) for k, v in groups.items()})
+	gone = sum(v for k, v in before.items() if k not in groups)
+	lines.append(f"tensors: {len(seen)} storages, {sum(groups.values()) / 2**30:.2f} GiB reachable from Python"
+		+ (f"; since the last census {(sum(groups.values()) - sum(before.values())) / 2**20:+.0f} MiB (groups gone {gone / 2**20:.0f} MiB)" if CARD_CENSUS[0] is not None else ""))
+	try:
+		named = lambda key: f"{key[0]} {key[1]} in {holder(example[key])}"  # noqa: E731
+		lines.append("grew most: " + "; ".join(f"{named(k)}: {d / 2**20:+.1f} MiB (now {groups[k] / 2**20:.1f})" for k, d in grew.most_common(top) if d > 0))
+		lines.append("largest: " + "; ".join(f"{named(k)}: {v / 2**20:.1f} MiB" for k, v in groups.most_common(top)))
+	except Exception as error:  # noqa: BLE001 (a reading)
+		lines.append(f"holders: failed ({type(error).__name__}: {str(error)[:100]})")
+	example.clear()
+	CARD_CENSUS[0] = groups
+	for line in lines:
+		print(f"campaign card census: {line}", flush=True)
+	return groups
 
 
 def critic_day_starts(critic, games, lock, empire=EmpireConfig(), batch=None, oom=None, wire=None):
