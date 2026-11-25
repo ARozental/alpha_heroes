@@ -138,7 +138,7 @@ class Graphs:
 				static = tuple(a.detach().clone() for a in args)
 				flat = _Flat(self.model, names, self.outputs, prepare)
 				with window_budget(self.model, budget):
-					side = torch.cuda.Stream()
+					side = side_stream()
 					side.wait_stream(torch.cuda.current_stream())
 					with torch.cuda.stream(side), torch.no_grad():
 						for _ in range(2):
@@ -177,6 +177,22 @@ class Graphs:
 			entry[3] = True
 			print(f"campaign graphs: {what}: recorded and checked (outputs within {worst:.1e} of the eager forward's)", flush=True)
 		return result
+
+
+_SIDE_STREAMS = {}  # device index -> the one warm-up stream of this process (side_stream)
+
+
+def side_stream():
+	"""The recordings' warm-up stream, one a device for the process (the card leak of 2026-11-24: a new torch.cuda.Stream
+	at every recording left the cuBLAS workspace PyTorch keeps for each (handle, stream) behind, ~0.19 GiB of the default
+	pool a cycle at ~6 recordings, unreachable from Python and never freed; the census saw 0.07 -> 0.33 -> 0.52 GiB
+	allocated with 0.08 reachable and no private pool alive). The warm-ups run one at a time, each after the current
+	stream (wait_stream), so one stream serves them all."""
+	device = torch.cuda.current_device()
+	stream = _SIDE_STREAMS.get(device)
+	if stream is None:
+		stream = _SIDE_STREAMS[device] = torch.cuda.Stream()
+	return stream
 
 
 RETRY_EVERY = 4  # eager steps between a failed recording and the next try
@@ -268,7 +284,7 @@ class StepGraph:
 			with window_budget(self.model, budget):
 				static_inputs = {name: value.detach().clone() for name, value in inputs.items()}
 				static_batch = {name: value.detach().clone() for name, value in batch.items()}
-				side = torch.cuda.Stream()
+				side = side_stream()
 				side.wait_stream(torch.cuda.current_stream())
 				with torch.cuda.stream(side):
 					for _ in range(2):  # (the allocator and the libraries' choices settle before the recording)
