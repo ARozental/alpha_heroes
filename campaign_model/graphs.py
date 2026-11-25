@@ -78,6 +78,7 @@ def _eager_in_halves(model, inputs, prepare=None):
 
 class Graphs:
 	TOLERANCE = 1e-3  # a first-pass graph that converts its inputs, its outputs against the eager forward's (_difference)
+	always_check = False  # (True: every first-pass graph's first replay checked against the eager forward, converting or not)
 
 	def __init__(self, model):
 		self.model = model
@@ -147,7 +148,7 @@ class Graphs:
 					with torch.no_grad(), torch.cuda.graph(graph, pool=self.pool):
 						out = flat(*static)
 				self.pool = graph.pool()
-				self.evaluated[key] = [static, out, graph, prepare is None]
+				self.evaluated[key] = [static, out, graph, prepare is None and not self.always_check]
 			except Exception as error:
 				self.evaluated[key] = None
 				print(f"campaign graphs: no {what} ({type(error).__name__}: {str(error)[:200]}): {'converted outside' if prepare is not None else 'every slot' if budget else 'eager'}", flush=True)

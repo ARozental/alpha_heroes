@@ -1572,6 +1572,25 @@ class CriticTrunk(torch.nn.Module):
 		return {"hidden": h, "phi": p, "players": x["g_players"]}
 
 
+class CriticPrepassTrunk(CriticTrunk):
+	"""(config.critic_prepass_graphs) the critic's trunk as the policy update's prepass reads it: link, hidden, phi."""
+
+	def forward(self, x):
+		link, h, p = self.critic.trunk(x)
+		return {"link": link, "hidden": h, "phi": p}
+
+
+def prepass_graphs(cm, config, device, policy_graphs):
+	"""(config.critic_prepass_graphs, e5 2026-11-24 18:50) a fresh Graphs over the critic's trunk for one update's prepass,
+	every recording checked against the eager trunk (always_check), or None: off, not CUDA, or the policy's prepass not on
+	graphs (the same inputs and prepare as its)."""
+	if not getattr(config, "critic_prepass_graphs", False) or not policy_graphs or not Graphs.usable(cm.body, device):
+		return None
+	g = Graphs(CriticPrepassTrunk(cm))
+	g.always_check = True
+	return g
+
+
 def read_graphs(cm, config, device, decode_pool):
 	"""(config.critic_graphs) the critic's no-gradient reads' Graphs (kept with the critic, never one of its modules), or
 	None: off, not CUDA, or not the wire path (the graph converts the bytes as sent)."""
@@ -3126,6 +3145,8 @@ def ppo_update(
 	with torch.no_grad():
 		chunk = config.prepass_batch or max(1, size // max(1, config.micro_batches))  # (no gradients, but at a whole minibatch it was the update's peak: 5.2 GB)
 		chunks = [np.arange(i, i + chunk).clip(max=n - 1) for i in range(0, n, chunk)]  # the last one padded: fixed shapes
+		c_graphs = prepass_graphs(cm, config, device, graphs) if crit is not None else None
+		c_graph_reads, c_graph_fallbacks = 0, 0
 		prepass_started = time.perf_counter()
 		timers["setup"] += prepass_started - t_start  # (from the update's start: the labels, targets and foresight to the card, the chunks)
 		t_ = prepass_started
@@ -3141,7 +3162,20 @@ def ppo_update(
 			logp, _ = chosen_logp(out, {k: choice[k][index] for k in ("kind", "action", "index", "cell")})
 			anchor[index] = logp
 			t_ = tick("pre_policy", t_)
-			if crit is not None:  # (the critic's trunk, eager, no gradient: its state at every row, CRITIC_PREPASS_CHUNKS chunks at once)
+			if crit is not None and c_graphs is not None:  # (config.critic_prepass_graphs: the chunk through the recorded trunk)
+				try:
+					got = c_graphs.eval(raw if prepare is not None else model_inputs(raw), None, prepare)
+					c_hidden_all[index], c_link_all[index], c_phi_all[index] = got["hidden"].float(), got["link"].float(), got["phi"].float()
+					c_graph_reads += 1
+					del got
+				except Exception as error:  # noqa: BLE001 (eager from here, as before: never the update's end)
+					print(f"campaign: the prepass critic graph failed ({type(error).__name__}: {str(error)[:160]}): eager from here", flush=True)
+					c_graphs, c_graph_fallbacks = None, c_graph_fallbacks + 1
+					if torch.cuda.is_available():
+						torch.cuda.empty_cache()
+					c_pending.append((index, model_inputs(raw)))
+				t_ = tick("pre_critic", t_)
+			elif crit is not None:  # (the critic's trunk, eager, no gradient: its state at every row, CRITIC_PREPASS_CHUNKS chunks at once)
 				c_pending.append((index, model_inputs(raw)))
 				if len(c_pending) >= CRITIC_PREPASS_CHUNKS:
 					critic_states(cm, c_pending, c_hidden_all, c_link_all, c_phi_all, c_oom)
@@ -3195,6 +3229,12 @@ def ppo_update(
 			t_ = tick("pre_critic", t_)
 		if device.type == "cuda":
 			torch.cuda.synchronize(device)
+		if getattr(config, "critic_prepass_graphs", False) and crit is not None and device.type == "cuda":  # (its pool let go before the steps: the step graph's room as before)
+			held = torch.cuda.memory_reserved(device) / 2**30
+			c_graphs = None
+			gc.collect()
+			torch.cuda.empty_cache()
+			print(f"campaign: the prepass critic graph: {c_graph_reads} chunks replayed, {c_graph_fallbacks} fallbacks to eager; its pool released: reserved {held:.2f} -> {torch.cuda.memory_reserved(device) / 2**30:.2f} GiB", flush=True)
 		clock["prepass"] = time.perf_counter() - prepass_started
 	t_mid = time.perf_counter()  # (e5 17:03: the stretch between the prepass and the steps, timed in three parts)
 	masked = lambda x, valid: ((x * valid).sum(dim=0) / valid.sum(dim=0).clamp(min=1)).sum()

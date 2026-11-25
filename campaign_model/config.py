@@ -485,7 +485,10 @@ class CampaignConfig:
 	# critic_step_rows rows, each a group of whole games (train.game_groups' packing) at equal weight, one pass; False: as before
 	critic_whole_games: bool = False
 	critic_step_rows: int = 1024
-	critic_game_equal_weight: bool = False  # (e5 16:54) True: each game equal in its step; False: each row as today (a step's loss its rows' mean)
+	critic_game_equal_weight: bool = False
+	# (e5 2026-11-24 18:50) the policy update's prepass reads the critic's trunk through a recorded CUDA graph (one a chunk
+	# size, every new one checked against the eager trunk, eager on a failure; released after the prepass); False: eager
+	critic_prepass_graphs: bool = False  # (e5 16:54) True: each game equal in its step; False: each row as today (a step's loss its rows' mean)
 	game_equal_weight: bool = False
 	grad_split_probe: bool = False  # (a reading, e5 2026-11-24 12:36: the policy gradient's cosine between two halves of the rows and of the games, before each update's steps)
 	mix_readings_shift: str = ""  # (dry runs only: comma-separated shifts added to the NK2 held-out's successive readings, the hold rule's test; "": none)
