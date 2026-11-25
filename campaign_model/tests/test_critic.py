@@ -211,6 +211,11 @@ def test_the_critics_day_starts_are_the_same_in_big_calls_and_after_running_out_
 		games.append(Game(decisions=decisions, ledgers={d: snapshot(d, 1000 + 300 * d, 1000) for d in range(1, 10)}, days=6))
 	small = critic_day_starts(critic, games, threading.Lock(), EmpireConfig(), batch=2)
 	big = critic_day_starts(critic, games, threading.Lock(), EmpireConfig())
+	by_wire = critic_day_starts(critic, games, threading.Lock(), EmpireConfig(), batch=2, wire=True)  # (e5 2026-11-24 21:00: the wire bytes, converted as on the card)
+	assert [sorted(a) for a in small] == [sorted(w) for w in by_wire]
+	for a, w in zip(small, by_wire):
+		for key in a:
+			assert all(np.allclose(np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64), atol=1e-5, equal_nan=True) for x, y in zip(a[key], w[key])), key
 	trunk, failed = critic.trunk, {"once": False}
 
 	def flaky(x):

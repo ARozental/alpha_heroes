@@ -5090,7 +5090,10 @@ CRITIC_HELDOUT_ROWS = 1024  # the held-out tenth of the NK2 pool's rows read an 
 CRITIC_DAY_START_BATCH = 256  # (was 64: ~80 eager trunk calls an update under the model lock; 512 would ask the 6.5 GiB block that failed joint9 v13: 256 as the prepass, ~3.3 GiB)
 
 
-def critic_day_starts(critic, games, lock, empire=EmpireConfig(), batch=None, oom=None):
+DAY_STARTS_WIRE = True  # (critic_day_starts on CUDA: the wire bytes, converted on the card)
+
+
+def critic_day_starts(critic, games, lock, empire=EmpireConfig(), batch=None, oom=None, wire=None):
 	"""day_starts' forecasts from the separate critic (config.critic_net): each player's first turn decision of each day,
 	its trunk then its head with the rivals' states at those rows (privileged_rivals over them: each rival's last
 	day-start row on a day before) and our true share's logit as the day began. The same structure as day_starts'. The
@@ -5120,8 +5123,18 @@ def critic_day_starts(critic, games, lock, empire=EmpireConfig(), batch=None, oo
 	n = len(rows)
 	hidden, phi, players = torch.zeros(n, critic.dim, device=device), torch.zeros(n, device=device), torch.zeros(n, device=device)
 	chunks = [np.arange(k, min(k + batch, n)) for k in range(0, n, batch)]
+	# (e5 2026-11-24 21:00: decode_inputs' float arrays, ~1.85 MB a decision, four 256-row batches ahead and each pinned
+	# again, were the update's +4 GB at "starts": the trainer's 11.8 GB peak that closed the supply's starts) on CUDA the
+	# records' wire bytes instead (~0.95 MB, pinned once, converted on the card), as ppo_update and the critic's reads do;
+	# DAY_STARTS_WIRE False: decode_inputs as before
+	from .records import inputs_on_device
+	from .train import converts_on_device, wire_for
+
+	wire = DAY_STARTS_WIRE and converts_on_device(device) if wire is None else wire
+	pick = lambda part: [games[rows[j][0]].decisions[rows[j][1]] for j in part]  # noqa: E731
+	decode = (lambda part: wire_for(pick(part), device)) if wire else (lambda part: decode_inputs(pick(part)))
 	with lock, torch.no_grad():
-		for chunk, inputs in _prefetched(chunks, lambda part: decode_inputs([games[rows[j][0]].decisions[rows[j][1]] for j in part]), device):
+		for chunk, inputs in _prefetched(chunks, decode, device, convert=inputs_on_device if wire else None):
 			_, h, p = trunk_in_halves(critic, inputs, oom)
 			index = torch.as_tensor(chunk, device=device)
 			hidden[index], phi[index], players[index] = h.float(), p.float(), inputs["g_players"].float()
