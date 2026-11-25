@@ -5091,6 +5091,7 @@ CRITIC_DAY_START_BATCH = 256  # (was 64: ~80 eager trunk calls an update under t
 
 
 DAY_STARTS_WIRE = True  # (critic_day_starts on CUDA: the wire bytes, converted on the card)
+DAY_STARTS_CHECKED = [False]  # (the wire day starts' one check against decode_inputs, once a process)
 
 
 def critic_day_starts(critic, games, lock, empire=EmpireConfig(), batch=None, oom=None, wire=None):
@@ -5136,6 +5137,16 @@ def critic_day_starts(critic, games, lock, empire=EmpireConfig(), batch=None, oo
 	with lock, torch.no_grad():
 		for chunk, inputs in _prefetched(chunks, decode, device, convert=inputs_on_device if wire else None):
 			_, h, p = trunk_in_halves(critic, inputs, oom)
+			if wire and not DAY_STARTS_CHECKED[0]:  # (e5 21:00: once a process, the first chunk read both ways on the card)
+				DAY_STARTS_CHECKED[0] = True
+				try:
+					floats = {k: torch.from_numpy(np.asarray(v)).to(device) for k, v in decode_inputs(pick(chunk)).items()}
+					_, h2, p2 = trunk_in_halves(critic, floats, oom)
+					dh, dp = float((h.float() - h2.float()).abs().max()), float((p.float() - p2.float()).abs().max())
+					print(f"campaign day starts by wire: checked against decode_inputs on the card over {len(chunk)} rows: max |d| hidden {dh:.1e}, phi {dp:.1e} (of {float(p2.float().abs().max()):.1e})", flush=True)
+					del floats, h2, p2
+				except Exception as error:  # noqa: BLE001 (a reading: never the update's end)
+					print(f"campaign day starts by wire: the check failed ({type(error).__name__}: {str(error)[:160]})", flush=True)
 			index = torch.as_tensor(chunk, device=device)
 			hidden[index], phi[index], players[index] = h.float(), p.float(), inputs["g_players"].float()
 		rivals = torch.from_numpy(np.concatenate([part["rivals"] for part in parts])).to(device)
