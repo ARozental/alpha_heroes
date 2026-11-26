@@ -684,6 +684,9 @@ class CampaignModelV2(nn.Module):
 		x = self.read_inputs(x)
 		if "build_save" in x and not getattr(getattr(self, "features", None), "hall_save_on", False):  # (batch 2: a schema-22 client's save entries are not ours with the switch off: the model as before, bit for bit)
 			x = {**x, "build_mask": x["build_mask"] & ~x["build_save"].bool()}
+		elif "build_save" in x and getattr(getattr(self, "features", None), "save_past_city_on", False):  # (arm ES, e5's 2026-11-26: the save only in a town past its City Hall; before it, masked as with hall_save off)
+			city = x["t_built"][:, : c.OWN_TOWNS, 12].bool().reshape(x["t_built"].shape[0], c.OWN_TOWNS, *([1] * (x["build_save"].dim() - 2)))
+			x = {**x, "build_mask": x["build_mask"] & ~(x["build_save"].bool() & ~city)}
 		if "t_saving" in x and getattr(getattr(self, "features", None), "save_blocks_recruit_on", False):  # (Y4: a town that saved today recruits nothing, the model's side: the client keeps RECRUIT legal since 10:2x)
 			saving = x["t_saving"][:, : c.OWN_TOWNS].bool().reshape(x["t_saving"].shape[0], c.OWN_TOWNS, *([1] * (x["recruit_mask"].dim() - 2)))
 			x = {**x, "recruit_mask": x["recruit_mask"] & ~saving}
