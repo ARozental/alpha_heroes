@@ -2968,6 +2968,9 @@ def ppo_update(
 	(config.nk2_choice_games; play.choice_hidden), for the advantage head's readings apart. Returns (metrics, the KL
 	control's new lr_scale)."""
 	n, started = len(decisions), time.time()
+	if config.lr_scale_max and lr_scale > config.lr_scale_max:  # (2026-11-25: the KL control's scale at its cap from the update's start: a resumed run carries the checkpoint's scale, which the cap only bounded on a raise, so a lower campaign.lr_scale_max took effect only after an update at the old rate)
+		print(f"campaign: the KL control's lr_scale {lr_scale:.3g} over campaign.lr_scale_max {config.lr_scale_max:.3g}: capped at {config.lr_scale_max:.3g} from this update", flush=True)
+		lr_scale = float(config.lr_scale_max)
 	given_decode = decode  # (night_dropped's inputs: a caller's own, else the records')
 	night_drop_share = float("nan")  # (config.nk2_night_drop: the share of the advised labels it left out)
 	clock = {"prepass": 0.0, "wait": 0.0, "steps": 0.0, "forward": 0.0, "losses": 0.0, "backward": 0.0, "optimizer": 0.0, "nkp": 0.0, "cpu": time.thread_time()}
