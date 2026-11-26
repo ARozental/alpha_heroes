@@ -1213,6 +1213,40 @@ def recruit_pause(x, pressure, town_danger):
 	return torch.sigmoid(10 * (pressure - MAX_GOLD_PRESSURE)) * waiting.any(dim=1).float()
 
 
+def _feature_pause_past_city(x, t, town_danger):
+	"""(U, switch pause_past_city; the user 2026-11-26 13:5x: "don't turn the rule off but making it slightly less strong")
+	the spend pause past the City Hall [B], 0..1: a town of ours with its City Hall whose hall chain can still be finished
+	(hall_next marks a building) and nothing threatening it (the danger gate as recruit_pause's: defence stays exempt),
+	under gold pressure read against what it saves for (a town with its City Hall: the marked building's cost, the
+	Castle's or the Capitol's; one without: its hall's, as gold_pressure), x pause_share (0..1 from PAUSE_SHARE_START,
+	learnable). 0.0 off."""
+	if not getattr(t, "pause_past_city_on", False):
+		return 0.0
+	TO = c.OWN_TOWNS
+	own = own_towns(x)
+	built, mark = x["t_built"][:, :TO], x["hall_next"][:, :TO].float()
+	cost = t.building_cost[vocab_index(x["t_faction"][:, :TO], c.FACTION_VOCAB)]
+	city = built[..., CITY_HALL].bool()
+	past = own & city & (mark.sum(dim=-1) > 0) & (town_danger < 0.5)
+	hall = torch.zeros_like(mark[..., 0])
+	for building in (CAPITOL, CITY_HALL, TOWN_HALL):  # (gold_pressure's: the first hall not built)
+		hall = torch.where(built[..., building], hall, cost[..., building])
+	saving = torch.where(city, (mark * cost).sum(dim=-1), hall)
+	creature = x["t_available_creature"][:, :TO]
+	army = ((x["t_available"][:, :TO].clamp(min=0).float() * t.creature_cost[vocab_index(creature, c.CREATURE_VOCAB)] * (creature >= 0)).sum(dim=-1) * own).sum(dim=-1)
+	gold, income = x["g_resources"][:, 6].clamp(min=0).float(), x["g_income"][:, 6].clamp(min=0).float()
+	pressure = (army + (saving * own).sum(dim=-1)) / (1 + 2 * gold + 7 * income)
+	return t.pause_share_weight() * torch.sigmoid(10 * (pressure - MAX_GOLD_PRESSURE)) * past.any(dim=1).float()
+
+
+def pause_charge(x, t, known):
+	"""The collector of the pause the charges read (RECRUIT's offer, BUILD's entries off the hall path): recruit_pause,
+	and U's past the City Hall where it is larger; with its switch off recruit_pause itself (the same tensor). The
+	network's inputs and HIRE's charges keep recruit_pause (the user 2026-11-23: no pause on hires)."""
+	past = _feature_pause_past_city(x, t, known.town_danger)
+	return known.recruit_pause if isinstance(past, float) else torch.maximum(known.recruit_pause, past)
+
+
 def build_rewards(x, t):
 	"""Nullkiller2's view of each building of our towns [B, TO, N_BUILDINGS, 4] (BuildThis), scaled: half a week of the
 	daily income it adds (gold); 1.5 x a week's growth of its dwelling's creature in strength (an upgraded dwelling:
@@ -1788,7 +1822,7 @@ def recruit_entry_terms(x, t, known):
 def build_charges(x, t, known):
 	"""The collector of BUILD's entry terms (logits off each entry [B, TO, NB] or 0): the spend pause on entries off the
 	hall path (hall_mark)."""
-	pause = _feature_spend_pause(t, known.recruit_pause)
+	pause = _feature_spend_pause(t, getattr(known, "recruit_pause_charge", known.recruit_pause))
 	if isinstance(pause, float):
 		return pause
 	return pause[:, None, None] * (1 - hall_mark(x, t))

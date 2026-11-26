@@ -258,9 +258,10 @@ PRESETS = {
 	"h6": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_city_only": True, "hall_delay": True},  # (arm N + the hall delay's views (zero-start, learned; its HIRE charge off): e5 for the user 2026-11-23 21:23)
 	"h6c": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True},  # (arm NC: h6 with the hall path past the City Hall, the Capitol's chain included)
 	"h6co": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True},  # (h6c + the day-1 opening's order, e5 for the user 2026-11-24 10:06: the policy stage's start with campaign.opening)
+	"h6cou": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "pause_past_city": True},  # (arm U, the user 2026-11-26 13:5x via e5: h6co + the pause past the City Hall at a share; Mac arms tree only)
 	"h5g": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "group_table_only": True},  # (h5 + the groups one option in the table only, if other36 picks it)
 }
-SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
+SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
 
 
 class CustomFeatures(nn.Module):
@@ -391,6 +392,7 @@ class CustomFeatures(nn.Module):
 		self.stronger_take, self.bring_gain = zeros(), zeros()  # (G, e5 for the user 2026-11-23 19:03: gather_weight, bring_weight)
 		self.delay_gain = zeros()  # (R, e5 for the user 2026-11-23 21:14: delay_weight)
 		self.chain_hire_gain, self.chain_out_gain = zeros(), zeros()
+		self.pause_share = zeros()  # (arm U, the user 2026-11-26: pause_share_weight)
 		self.opening_gain = zeros()  # (arm NCO, e5 2026-11-24 09:51: opening_weight)  # (NCT, e5 2026-11-24 02:04: chain_hire_weight, chain_out_weight)
 		self.multi_split, self.multi_merge, self.multi_garrison = zeros(), zeros(), zeros()
 		# (deploy 85, the user 2026-11-16: "going in with a minus and going out is not (trainable bias from 0?)": GARRISON_SWAP's
@@ -548,7 +550,7 @@ class CustomFeatures(nn.Module):
 			self.fight_sharpness, self.enemy_value, self.hero_value, self.danger_gain, self.meeting_gain, self.explore_gain, self.class_gain, self.travel_exponent,
 			self.end_coupling, self.travel_coupling, self.garrison_penalty, self.fort_gain, self.safety, self.trade_unlock, self.trade_cost, self.recruit_yes, self.visit_yes, self.select_pick, self.artifact_cost, self.multi_weight, self.give_all_cost, self.gather_risk, self.gather_cost, self.disband_cost, self.drop_scale, self.drop_sign, self.trade_waste,
 			self.recruit_all, self.recruit_hero, self.recruit_level, self.army_take, self.army_gather,
-			self.hall_bonus, self.save_day_cost, self.force_loss, self.recruit_idle, self.stronger_take, self.bring_gain, self.delay_gain, self.chain_hire_gain, self.chain_out_gain, self.opening_gain,
+			self.hall_bonus, self.save_day_cost, self.force_loss, self.recruit_idle, self.stronger_take, self.bring_gain, self.delay_gain, self.chain_hire_gain, self.chain_out_gain, self.opening_gain, self.pause_share,
 			self.army_within, self.army_swap, self.slot_default, self.slot_swap, self.slot_stay, self.multi_split, self.multi_merge, self.multi_garrison, self.multi_garrison_out, self.hero_table, self.town_bonus, self.chest_main_xp,
 			self.book_main, self.book_other,
 			self.swap_gain, self.swap_slot, self.last_swap,
@@ -734,6 +736,15 @@ class CustomFeatures(nn.Module):
 		"""(arm NCO, switch opening_order) the logits HIRE's in-town entries gain x hire_want's hero-count view: 0..8 from
 		OPENING_START (sized on the replay: the opening before the first MOVE in about 0.85 of day-1 seats)."""
 		return ft.bounded(self.opening_gain, 0.0, 8.0, OPENING_START, CORRECTION_STEP)
+
+	def pause_share_weight(self):
+		"""(U, switch pause_past_city) the share of its value the spend pause keeps past the City Hall: 0..1 from
+		PAUSE_SHARE_START (the user's "slightly less strong"; 0.75 e5's number), learnable; ALPHA_PAUSE_SHARE (a Mac arm's
+		fixed share: E100 1.0, E50 0.5) overrides it."""
+		fixed = os.environ.get("ALPHA_PAUSE_SHARE", "")
+		if fixed != "":
+			return torch.full_like(self.pause_share, float(fixed))
+		return ft.bounded(self.pause_share, 0.0, 1.0, PAUSE_SHARE_START, CORRECTION_STEP)
 
 	def take_weight(self):
 		"""(T, switch recruit_take) the logits a RECRUIT into a hero of ours in the town gains, x (1 - the town's danger): the
@@ -1027,6 +1038,7 @@ class CustomFeatures(nn.Module):
 		f.skill_scores_input = ft.skill_scores(x, f.army_main, self) if self.main_on else f.skill_scores  # (the network's input, v1's nk2_option: by the army's main, as before)
 		f.gold_pressure = ft.gold_pressure(x, self)
 		f.recruit_pause = ft.recruit_pause(x, f.gold_pressure, f.town_danger)
+		f.recruit_pause_charge = ft.pause_charge(x, self, f)  # (U: the pause past the City Hall, the charges' only; off: recruit_pause)
 		f.build_rewards, f.upgrade_gains, f.spellbook_wanted = ft.build_rewards(x, self), ft.upgrade_gains(x, self), ft.spellbook_wanted(x, f.main)
 		f.reinforcements, f.town_stakes = ft.reinforcements(x, self, f.town_gold), ft.town_stakes(x, self, f.town_gold)
 		f.town_take_gain, f.town_stakes = self._no_town_prior(x, f.phi_total, f.town_stakes)
@@ -2111,8 +2123,9 @@ class PairBias(nn.Module):
 TAKE_LEAD_MARGIN = 1.0  # (config.take_best_leads: TAKE_BEST's lead over GIVE_ALL in starting preference, at least)
 EXCHANGE_CLOSE_START = 1.6  # (END's starting preference in an EXCHANGE decision: set from a fresh model's dialogs, 2026-11-18)
 
+PAUSE_SHARE_START = 0.75  # (arm U: pause_share_weight's start, e5 2026-11-26)
 OPENING_START = 2.0  # (opening_weight's start; e5 for the user 2026-11-24 10:06: 2, the replay's P(the opening before the first MOVE) 0.60, 25 of 36 seats; 5 was arm NCO's)
-ADDED = ("features.opening_gain", "features.chain_hire_gain", "features.chain_out_gain", "features.army_within", "features.army_swap", "features.slot_default", "features.slot_swap", "features.slot_stay", "features.swap_gain", "features.swap_slot", "features.last_swap", "features.multi_split", "features.multi_merge", "features.multi_garrison", "features.multi_garrison_out", "features.hero_table", "features.town_bonus", "features.chest_main_xp", "features.book_main", "features.book_other", "buy_book_reset", "recruit_target_reset", "features.move_discount", "features.safety", "features.trade_unlock", "features.trade_cost", "features.recruit_yes", "features.visit_yes", "features.select_pick", "features.artifact_cost", "features.meeting_gain", "features.multi_weight", "features.give_all_cost", "features.gather_risk", "features.gather_cost", "features.disband_cost", "features.drop_scale", "features.drop_sign", "features.trade_waste", "encode_tiles.unseen_exit", "features.night_gain", "features.nk_gain", "features.nk_gain_fallback", "features.nk_survival", "features.nk_risk", "features.nk_beta", "features.nk_beta_fallback", "features.nk_label_gain", "features.nk_label", "features.nk_follow_shift", "features.nk_follow", "features.adv_gain_shift", "features.adv_gain", "features.town_guard_shift", "features.town_guard", "features.build_income_gain", "features.build_production_gain", "features.build_prior_gain", "features.build_faction_bias", "features.build_economy", "features.exchange_close", "features.exchange_close_on", "features.take_leads_on", "features.hall_bonus", "features.save_day_cost", "features.force_loss", "features.recruit_idle", "features.stronger_take", "features.bring_gain", "features.delay_gain")  # (2026-11-04: at 0, their starts: safety 6; TRADE's unlock 2, cost 0.5; YES at a dwelling, a guard, a quest 4; a selection's pick 3)
+ADDED = ("features.pause_share", "features.opening_gain", "features.chain_hire_gain", "features.chain_out_gain", "features.army_within", "features.army_swap", "features.slot_default", "features.slot_swap", "features.slot_stay", "features.swap_gain", "features.swap_slot", "features.last_swap", "features.multi_split", "features.multi_merge", "features.multi_garrison", "features.multi_garrison_out", "features.hero_table", "features.town_bonus", "features.chest_main_xp", "features.book_main", "features.book_other", "buy_book_reset", "recruit_target_reset", "features.move_discount", "features.safety", "features.trade_unlock", "features.trade_cost", "features.recruit_yes", "features.visit_yes", "features.select_pick", "features.artifact_cost", "features.meeting_gain", "features.multi_weight", "features.give_all_cost", "features.gather_risk", "features.gather_cost", "features.disband_cost", "features.drop_scale", "features.drop_sign", "features.trade_waste", "encode_tiles.unseen_exit", "features.night_gain", "features.nk_gain", "features.nk_gain_fallback", "features.nk_survival", "features.nk_risk", "features.nk_beta", "features.nk_beta_fallback", "features.nk_label_gain", "features.nk_label", "features.nk_follow_shift", "features.nk_follow", "features.adv_gain_shift", "features.adv_gain", "features.town_guard_shift", "features.town_guard", "features.build_income_gain", "features.build_production_gain", "features.build_prior_gain", "features.build_faction_bias", "features.build_economy", "features.exchange_close", "features.exchange_close_on", "features.take_leads_on", "features.hall_bonus", "features.save_day_cost", "features.force_loss", "features.recruit_idle", "features.stronger_take", "features.bring_gain", "features.delay_gain")  # (2026-11-04: at 0, their starts: safety 6; TRADE's unlock 2, cost 0.5; YES at a dwelling, a guard, a quest 4; a selection's pick 3)
 # Parts added since, by prefix: a checkpoint without them loads them as a new model starts them, heads nothing the AI
 # reads depends on (their losses only: 2026-11-02, foresight.plan*, model_v2.plan_of) or layers whose output starts at 0
 # (2026-11-03: model_v2's pair_fight and move_fight, the fight features; 2026-11-04: its strength estimates' pair_strength,
