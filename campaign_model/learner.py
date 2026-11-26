@@ -4341,6 +4341,8 @@ class CampaignLearner:
 		self.joint_share_frozen = bool(saved.get("share_frozen", False))
 		self.joint_last_raise = int(saved.get("last_raise", 0))
 		self.joint_ema_alerts = int(saved.get("ema_alerts", 0))
+		if saved.get("last_nk2") is not None:  # (the NK2 held-out's last reading, the schedule's: read every critic_heldout_old_every updates, so a resume would judge the next step on nan and hold it, its raise lost for critic_own_share_every updates; the Mac rehearsal of 2026-11-25 21:28)
+			self.joint_last_nk2 = float(saved["last_nk2"])
 		self.joint_stash_groups = []  # ([per-game groups], ...): our games kept for the critic's next update (not across a restart)
 		if self.policy_updates == 0 and not saved.get("ema"):  # (the stage's start: the critic's Adam fresh, the user's "kill the optimizer and train both togather")
 			from .critic import critic_optimizer
@@ -4351,7 +4353,7 @@ class CampaignLearner:
 			+ (" FROZEN" if self.joint_share_frozen else f", +{getattr(config, 'critic_own_share_step', 0.05)} every {getattr(config, 'critic_own_share_every', 100)} policy updates while the NK2 held-out is under its baseline + 0.02, at most {getattr(config, 'critic_own_share_max', 0.50)}"), flush=True)
 
 	def _joint_state(self):
-		return {"ema": self.critic_ema.state(), "share_frozen": bool(getattr(self, "joint_share_frozen", False)), "last_raise": int(getattr(self, "joint_last_raise", 0)), "ema_alerts": int(getattr(self, "joint_ema_alerts", 0))}
+		return {"ema": self.critic_ema.state(), "share_frozen": bool(getattr(self, "joint_share_frozen", False)), "last_raise": int(getattr(self, "joint_last_raise", 0)), "ema_alerts": int(getattr(self, "joint_ema_alerts", 0)), "last_nk2": float(getattr(self, "joint_last_nk2", float("nan")))}
 
 	def _credit_critic(self):
 		"""(joint_mix) the critic's running average in place for the policy's credit (day starts, the update's baselines);
