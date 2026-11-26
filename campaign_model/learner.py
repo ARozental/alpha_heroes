@@ -4509,9 +4509,15 @@ class CampaignLearner:
 		every = int(getattr(self.config, "critic_own_share_every", 100) or 0)
 		if every <= 0 or getattr(self, "joint_share_frozen", False) or self.policy_updates - int(getattr(self, "joint_last_raise", 0)) < every:
 			return
-		self.joint_last_raise = self.policy_updates
 		share = float(getattr(self, "own_share_now", getattr(self.config, "critic_own_game_share", 0.10)))
 		last, base = getattr(self, "joint_last_nk2", float("nan")), getattr(self, "mix_baselines", {}).get("nk2", float("nan"))
+		if last != last or base != base:  # (e5 2026-11-25 21:45: no reading yet, after a resume: the step waits for the first update that has one, the interval not spent)
+			if not getattr(self, "joint_step_waiting", False):
+				self.joint_step_waiting = True
+				print(f"campaign: stage joint_mix: the share step is due, not judged: no NK2 held-out reading yet (policy update {self.policy_updates}; our games' share {share:.3f})", flush=True)
+			return
+		self.joint_step_waiting = False
+		self.joint_last_raise = self.policy_updates
 		top = float(getattr(self.config, "critic_own_share_max", 0.50))
 		if last == last and base == base and last < base + 0.02 and share < top:
 			self.own_share_now = min(top, share + float(getattr(self.config, "critic_own_share_step", 0.05)))
