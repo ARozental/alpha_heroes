@@ -196,6 +196,43 @@ def score(game, color, players, days, empire=EVAL_EMPIRE):
 	}
 
 
+def major_whole(game, color, day, theirs, kind, worth):
+	"""(e5 2026-11-26, the army gap; an eval-only reading: it changes no play and no training) both sides' whole armies on
+	the ledger of the day before the major battle (the one major_battle reads for at_town): every hero's army plus every
+	town's garrison at army_worth (EVAL_EMPIRE, major_ours' valuation), each side's hero count, and its largest single
+	hero's army over its whole (the concentration, whether or not that hero fought). The rival: against a hero, the player
+	whose hero's army that day is nearest the battle's (major_rival_by "hero"); against a town, the strongest rival by
+	whole army ("strongest"). None where the ledger has nothing."""
+	out = {k: None for k in ("major_whole_ours", "major_whole_theirs", "major_heroes_ours", "major_heroes_theirs", "major_top_share_ours", "major_top_share_theirs", "major_rival_by")}
+	before = [d for d in sorted(game.ledgers) if d < day]
+	if not before:
+		return out
+	players = game.ledgers[before[-1]]["players"]
+
+	def side(p):
+		heroes = [worth(h.get("army", [])) for h in p.get("heroes", [])]
+		total = sum(heroes) + sum(worth(t.get("garrison", [])) for t in p.get("towns", []))
+		return total, len(heroes), (max(heroes) / total if heroes and total > 0 else None)
+
+	mine = [p for p in players if COLORS[p["color"]] == color]
+	rivals = [p for p in players if COLORS[p["color"]] != color and p.get("status") != STATUS_LOST]
+	if mine:
+		out["major_whole_ours"], out["major_heroes_ours"], out["major_top_share_ours"] = side(mine[0])
+	if rivals:
+		if kind == "rival hero" and any(p.get("heroes") for p in rivals):
+			rival = min((p for p in rivals if p.get("heroes")), key=lambda p: min(abs(worth(h.get("army", [])) - theirs) for h in p["heroes"]))
+			out["major_rival_by"] = "hero"
+		else:
+			rival = max(rivals, key=lambda p: side(p)[0])
+			out["major_rival_by"] = "strongest"
+		out["major_whole_theirs"], out["major_heroes_theirs"], out["major_top_share_theirs"] = side(rival)
+	for k in ("major_whole_ours", "major_whole_theirs"):
+		out[k] = round(out[k], 1) if out[k] is not None else None
+	for k in ("major_top_share_ours", "major_top_share_theirs"):
+		out[k] = round(out[k], 4) if out[k] is not None else None
+	return out
+
+
 def major_battle(game, color):
 	"""The game's major battle for our player (the user via e5, 2026-11-16: "save the major (highest value battle going by
 	... harmonic mean of value from both sides)"), from its records: among our battles (game.battles[color]) against a
@@ -211,7 +248,8 @@ def major_battle(game, color):
 	major_max_level_ours / major_max_level_theirs over the days before the major battle's (None without one)."""
 	from .empire import army_worth
 
-	keys = ("major_day", "major_kind", "major_ours", "major_theirs", "major_level_ours", "major_level_theirs", "major_attacked", "major_won", "major_at_town", "max_level_ours", "max_level_theirs", "major_max_level_ours", "major_max_level_theirs")
+	keys = ("major_day", "major_kind", "major_ours", "major_theirs", "major_level_ours", "major_level_theirs", "major_attacked", "major_won", "major_at_town", "max_level_ours", "max_level_theirs", "major_max_level_ours", "major_max_level_theirs",
+		"major_whole_ours", "major_whole_theirs", "major_heroes_ours", "major_heroes_theirs", "major_top_share_ours", "major_top_share_theirs", "major_rival_by")
 	empty = {k: None for k in keys}
 	try:
 		worth = lambda stacks: float(army_worth([(int(a), int(n)) for a, n in (stacks or []) if a >= 0 and n > 0], EVAL_EMPIRE))  # noqa: E731
@@ -266,7 +304,8 @@ def major_battle(game, color):
 				near = [max(abs(int(pos[0]) - int(t[0])), abs(int(pos[1]) - int(t[1]))) for k, t in enumerate(x["t_pos"][0]) if x["t_present"][0, k] and x["t_owner"][0, k] == c.OWNER_SELF and int(t[2]) == int(pos[2])]
 				at_town = bool(near) and min(near) <= 1
 		level = lambda h: int(h["level"]) if h and "level" in h else None  # noqa: E731
-		return {"major_day": day, "major_kind": kind, "major_ours": round(a, 1), "major_theirs": round(b, 1), "major_level_ours": level(heroes[side]), "major_level_theirs": level(heroes[1 - side] if len(heroes) > 1 else None),
+		whole = major_whole(game, color, day, b, kind, worth)
+		return {**whole, "major_day": day, "major_kind": kind, "major_ours": round(a, 1), "major_theirs": round(b, 1), "major_level_ours": level(heroes[side]), "major_level_theirs": level(heroes[1 - side] if len(heroes) > 1 else None),
 			"major_attacked": side == 0, "major_won": int(battle["winner"]) == side, "major_at_town": at_town, **levels,
 			**dict(zip(("major_max_level_ours", "major_max_level_theirs"), max_levels(before=day)))}
 	except Exception as error:  # noqa: BLE001
