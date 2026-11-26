@@ -476,6 +476,11 @@ class CampaignConfig:
 	critic_own_share_max: float = 0.50
 	critic_ema_decay: float = 0.98
 	critic_own_heldout_roll_every: int = 100
+	# (e5 2026-11-25 21:32, "own first": our games are the scarce side, NK2 rows the surplus) joint_mix: when the share's
+	# wanted own games exceed the games kept for the critic, the critic takes every kept game and the NK2 take shrinks to
+	# hold the share: NK2 games' worth = own games x (1 - s) / s, at most nk2_rows, at least OWN_FIRST_NK2_FLOOR of it.
+	# False: the take as before, bit for bit.
+	critic_own_first: bool = False
 	joint_critic_off: bool = False  # (joint_mix's fallback, e5 2026-11-24 12:01: the critic's update off, the policy's on; the share and its schedule untouched)
 	# (the user, 2026-11-24 12:1x: "What I'm against is having the same game in multiple backprops") batch_by_game: one pass,
 	# the update's games in K = round(decisions / batch_size) groups of whole games, one optimizer step a group (train.

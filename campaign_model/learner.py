@@ -165,6 +165,9 @@ def as_policy(config):
 	return getattr(config, "stage", "joint") in ("policy", "joint_mix")
 
 
+OWN_FIRST_NK2_FLOOR = 0.10  # (config.critic_own_first, e5 2026-11-25 21:32: the NK2 take never under a tenth of nk2_rows)
+
+
 def as_mix(config):
 	"""Whether the critic trains as in stage "critic_mix" (the NK2 take and a share of our own games, the hold rule):
 	"critic_mix" and "joint_mix"."""
@@ -2300,7 +2303,27 @@ class CampaignLearner:
 	def critic_ready(self):
 		"""campaign.stage "critic": the held-out fixed and a whole take (config.nk2_rows trained rows) above the floor."""
 		stream = getattr(self, "nk2_stream", None)
-		return stream is not None and stream.heldout is not None and stream.room_rows() >= int(self.config.nk2_rows)
+		return stream is not None and stream.heldout is not None and stream.room_rows() >= CampaignLearner._nk2_take_rows(self)[0]
+
+	def _nk2_take_rows(self):
+		"""The NK2 trained rows the next critic update takes, and whether own first cut them: (rows, cut). config.nk2_rows;
+		with config.critic_own_first in joint_mix, when the share's wanted own games (_mix_want, sized by nk2_rows) exceed
+		the games kept for the critic (joint_stash_groups), the rows of own x (1 - s) / s NK2 games (the buffer's mean
+		trained rows a game, as _mix_want's), at most nk2_rows, at least OWN_FIRST_NK2_FLOOR of it (e5 2026-11-25 21:32)."""
+		rows = int(self.config.nk2_rows)
+		if not (getattr(self.config, "critic_own_first", False) and getattr(self.config, "stage", "joint") == "joint_mix"):
+			return rows, False
+		own = len(getattr(self, "joint_stash_groups", None) or [])
+		stream = getattr(self, "nk2_stream", None)
+		if own <= 0 or stream is None or CampaignLearner._mix_want(self) <= own:
+			return rows, False
+		with stream.lock:
+			per_game = float(np.mean(stream.group_counts)) * stream.buffer_rows / len(stream.buffer) if stream.buffer and stream.group_counts else 0.0
+		share = float(getattr(self, "own_share_now", getattr(self.config, "critic_own_game_share", 0.10)))
+		if per_game <= 0 or not 0.0 < share < 1.0:
+			return rows, False
+		cut = int(round(own * (1.0 - share) / share * per_game))
+		return max(int(math.ceil(rows * OWN_FIRST_NK2_FLOOR)), min(rows, cut)), cut < rows
 
 	def _scorer_setup(self, config, resume):
 		"""campaign.stage "scorer" (step 1.2; the user via e5, 2026-11-22 13:19): at the step's start (no "scorer" in the
@@ -3542,7 +3565,8 @@ class CampaignLearner:
 		mirror_empire(self.critic.body, self.model)
 		if getattr(self.config, "stage", "joint") == "critic_mix" and not CampaignLearner._mix_ready(self):
 			return False
-		groups = (self.nk2_stream.take_games if getattr(self.config, "critic_whole_games", False) else self.nk2_stream.take)(int(self.config.nk2_rows), keep_floor=True)  # (whole games: e5 2026-11-24 16:29)
+		take_rows, self.own_first_cut = CampaignLearner._nk2_take_rows(self)  # (config.nk2_rows; config.critic_own_first may cut it)
+		groups = (self.nk2_stream.take_games if getattr(self.config, "critic_whole_games", False) else self.nk2_stream.take)(take_rows, keep_floor=True)  # (whole games: e5 2026-11-24 16:29)
 		mix_line = None
 		if getattr(self.config, "stage", "joint") == "joint_mix" and groups:  # (joint_mix: our own games' groups kept from the policy's updates, sized by the take)
 			own, mix_line = CampaignLearner._joint_own_take(self, groups)
@@ -4541,7 +4565,10 @@ class CampaignLearner:
 		nk2_games = nk2_rows / max(1e-6, rows_a_game)
 		share = float(getattr(self, "own_share_now", getattr(self.config, "critic_own_game_share", 0.10)))
 		want = max(1, int(round(nk2_games * share / max(1e-6, 1.0 - share))))
+		cut = bool(getattr(self, "own_first_cut", False))  # (config.critic_own_first: the NK2 take was cut to our kept games' share, so all of them)
 		stash = self.joint_stash_groups
+		if cut:
+			want = max(want, len(stash))
 		games, self.joint_stash_groups = stash[:want], stash[want:]
 		rng = np.random.default_rng(self.version)
 		own, capped = [], 0
@@ -4555,6 +4582,8 @@ class CampaignLearner:
 				per = keep
 			own += per
 		line = f"G {nk2_games:.1f} NK2 games' worth ({nk2_rows} rows, {rows_a_game:.0f} a game; {touched} games touched), own {len(games)} games of {want} wanted at share {share:.2f} ({sum(g['trained'] for g in own)} rows, {capped} capped; {len(self.joint_stash_groups)} games kept for later)"
+		if getattr(self.config, "critic_own_first", False):
+			line += f"; own first: the share wanted {share:.2f}, NK2 rows {nk2_rows} taken of nk2_rows {int(self.config.nk2_rows)} ({'cut' if cut else 'not cut'}), the share by games taken {len(games) / max(1e-6, len(games) + nk2_games):.3f}"
 		return own, line
 
 	def _aux_readings(self, metrics):
