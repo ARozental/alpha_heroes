@@ -1411,6 +1411,7 @@ class CampaignLearner:
 				print(f"campaign: FAILURE: the updates are HELD at version {self.version} ({self.held}); {self.held_updates} updates' games dropped since. A restart lifts the hold", flush=True)
 			return False
 		started, memory = time.time(), [("waited", rss_gb())]
+		pins = [("waited", pinned_gb())]  # (the pinned host reserve at each mark: a diagnostic beside memory's RSS)
 		marks = [("waited", time.perf_counter())]  # (each stage's moment: the seconds between them on the memory line)
 		unread = [game for game, _ in games if not restore_inputs(game)]  # (strip_inputs: only their spool files had them)
 		if unread:
@@ -1418,6 +1419,7 @@ class CampaignLearner:
 			unspool(unread)
 		CampaignLearner._progress_tab(self, games)  # (the user's live numbers on the training games themselves, their inputs restored: progress/*)
 		memory.append(("taken", rss_gb()))
+		pins.append(("taken", pinned_gb()))
 		marks.append(("taken", time.perf_counter()))
 		played = []
 		for game, _ in games:
@@ -1437,6 +1439,8 @@ class CampaignLearner:
 			starts = critic_day_starts(self.critic, played, self.model_lock, self.empire) if getattr(self, "critic", None) is not None else day_starts(self.model, played, self.model_lock)
 		trust, (weight, outcome) = self.grade_trust(), self.end_credit()
 		memory.append(("starts", rss_gb()))
+		pins.append(("starts", pinned_gb()))
+		release_pinned(self.device)  # (boundary: critic_day_starts' pinned wire chunks, before the labels and the update)
 		marks.append(("starts", time.perf_counter()))
 		foresight = [] if self.kwargs.get("architecture") == "v2" else None  # (v2's foresight labels, each game's)
 		sets = [] if getattr(self.config, "nk2_advice", 0) > 0 else None  # (the teacher's entries beyond the advice's: advice.teacher_sets)
@@ -1550,6 +1554,8 @@ class CampaignLearner:
 		if not decisions:
 			return False
 		memory.append(("labels", rss_gb()))
+		pins.append(("labels", pinned_gb()))
+		release_pinned(self.device)  # (boundary: before ppo_update's prepass and steps pin their own)
 		marks.append(("labels", time.perf_counter()))
 		self._note_head_ev(forecasts)  # (for the next update's grades: these were graded by the trust before them)
 		targets, labels, growth = np.concatenate(targets), np.concatenate(labels), np.concatenate(growth)
@@ -1676,6 +1682,7 @@ class CampaignLearner:
 			row.update(self._note_segments(decisions, surprises, np.concatenate(streams[0]), np.concatenate(hidden) if hidden else None))
 		self._relabel_waiting()
 		memory.append(("updated", rss_gb()))
+		pins.append(("updated", pinned_gb()))
 		marks.append(("updated", time.perf_counter()))
 		features = getattr(self.model, "features", None)
 		if features is not None and hasattr(features, "correction_values"):  # (2026-11-15: the new bounded corrections, each update)
@@ -1686,6 +1693,7 @@ class CampaignLearner:
 					self.writer.add_scalar(f"campaign_corrections/{name}", value, self.version)
 		self._log(epoch, games, decisions, row, metrics, time.time() - started)
 		memory.append(("logged", rss_gb()))
+		pins.append(("logged", pinned_gb()))
 		marks.append(("logged", time.perf_counter()))
 		# The update's freed memory back to the system: glibc kept it, and the trainer climbed from ~4 GB after each
 		# restart to 11-14 GB within ~4 updates (2026-11-01), memory the games here could not have. Every name holding the
@@ -1697,9 +1705,12 @@ class CampaignLearner:
 		if self.device.type == "cuda" and hasattr(torch._C, "_host_emptyCache"):
 			torch._C._host_emptyCache()  # (the pinned staging's cached blocks: the trainer held 1.85 GB of such mappings)
 		memory.append(("trimmed", rss_gb()))
+		pins.append(("trimmed", pinned_gb()))
 		marks.append(("trimmed", time.perf_counter()))
 		if all(value == value for _, value in memory):
 			print("campaign memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
+		if any(value == value for _, value in pins):
+			print("campaign pinned host (GB, the caching host allocator's reserve): " + "  ".join(f"{stage} {value:.2f}" for stage, value in pins), flush=True)
 		print("campaign stages (seconds): " + "  ".join(f"{b[0]} {b[1] - a[1]:.1f}" for a, b in zip(marks, marks[1:])), flush=True)
 		CampaignLearner._report_critic(self, metrics)
 		return True
@@ -3603,6 +3614,7 @@ class CampaignLearner:
 			scale = {"var": getattr(self, "head_var", None), "ramp": min(1.0, updates / HEAD_SCALE_RAMP)}  # (measured on the stream's rows, never held: e5 2026-11-19)
 		none = torch.zeros(0, dtype=torch.long, device=self.device)
 		memory = [("taken", rss_gb())]  # (the update's memory by stage, this process's RSS: e5's question of 2026-11-19)
+		pins = [("taken", pinned_gb())]  # (the pinned host reserve at each mark: a diagnostic)
 		card = CardSampler(self.device)  # (the card's utilization and memory over the update: e5 for the user, 2026-11-20)
 		clock = [("start", started), ("taken", time.time())]  # (the update's seconds by stage: e5's split, 2026-11-20)
 
@@ -3610,6 +3622,7 @@ class CampaignLearner:
 
 		def mark(stage):
 			memory.append((stage, rss_gb()))
+			pins.append((stage, pinned_gb()))
 			clock.append((stage, time.time()))
 			slept.append((stage, pace.slept if pace is not None else 0.0))
 			card.note(stage)  # (the card's peak allocated in each stage: e5's question, what holds the memory)
@@ -3666,8 +3679,11 @@ class CampaignLearner:
 		del pool, crit, groups  # (the take's rows: used once, never again)
 		trim_memory()
 		memory.append(("trimmed", rss_gb()))
+		pins.append(("trimmed", pinned_gb()))
 		if all(value == value for _, value in memory):
 			print("campaign critic memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
+		if any(value == value for _, value in pins):
+			print("campaign critic pinned host (GB): " + "  ".join(f"{stage} {value:.2f}" for stage, value in pins), flush=True)
 		print(f"campaign critic update {self.version}: {n_groups} game-days, {metrics.get('critic_rows_pool', 0)} rows, {metrics.get('critic_steps_pool', 0)} steps, {seconds:.0f} s", flush=True)
 		print("campaign critic seconds: " + "  ".join(f"{stage} {now - before:.1f}" for (_, before), (stage, now) in zip(clock, clock[1:])), flush=True)
 		if pace is not None:  # (e5 2026-11-20: the update's work and its sleeps apart: the trainer's capacity, which pacing hides)
@@ -4420,6 +4436,7 @@ class CampaignLearner:
 			if critic_ran:
 				CampaignLearner._joint_memory_line(self, "after the critic's update")
 			CampaignLearner._joint_release_critic_graphs(self)
+			release_pinned(getattr(self, "device", None))  # (boundary: the critic's pool staging, before the next policy update)
 		return ran
 
 	def _yield_flag(self, reuse=False):
@@ -4995,6 +5012,30 @@ def rss_gb():
 			return next(int(line.split()[1]) for line in status if line.startswith("VmRSS:")) / 2**20
 	except (OSError, StopIteration):
 		return float("nan")
+
+
+def pinned_gb():
+	"""The CUDA caching host allocator's reserved pinned memory (GB), nan without CUDA: the stage lines' pinned figure (e5
+	2026-11-26: the census read 2.0-2.66 GB pinned inside an update, 0-0.75 GB between)."""
+	try:
+		if torch.cuda.is_available():
+			host = torch.cuda.host_memory_stats()
+			return host.get("reserved_bytes.current", host.get("allocated_bytes.current", 0)) / 2**30
+	except Exception:  # noqa: BLE001 (a reading)
+		pass
+	return float("nan")
+
+
+def release_pinned(device):
+	"""The cached pinned host blocks no tensor uses back to the system, at a phase boundary inside an update (e5
+	2026-11-26: each phase's pinned staging (critic_day_starts' wire chunks, the prepass's and steps' decode, the critic's
+	pool) stayed cached under the next phase's own, so an update's pinned set was their sum). Placement only: a tensor
+	still in use keeps its block, the next pin allocates anew; what the update computes is unchanged
+	(test_release_pinned.py). One function, one call per boundary: removed in one edit. True when it emptied."""
+	if getattr(device, "type", None) == "cuda" and hasattr(torch._C, "_host_emptyCache"):
+		torch._C._host_emptyCache()
+		return True
+	return False
 
 
 SPELL_NAMES = ("summon_boat", "scuttle_boat", "visions", "view_earth", "disguise", "view_air", "fly", "water_walk", "dimension_door", "town_portal")
