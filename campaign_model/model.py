@@ -272,9 +272,10 @@ PRESETS = {
 	"h6cotb3d2f": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True},  # (arm C, e5's, 2026-11-27 03:53: D2 + plain_frontier_own (F1); Mac arms tree only)
 	"h6col": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "plain_frontier_own": True, "top_army": True},  # (arm L, e5's, 2026-11-27 04:02: C with take_stronger, take_best_only and main_keeps replaced by top_army; Mac arms tree only)
 	"h6coph": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "hall_delay_charge": True},  # (arm PH, e5 for the user 2026-11-27 04:23: h6co + the hall's alternative cost on a hire (hall_delay_charge), never on day 1, never with no hero of ours; Mac arms tree only)
+	"h6con": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "loss_linear": True},  # (arm N, e5 for the user 2026-11-27 04:45: h6co + loss_linear, the user's rule of 11-23 on MOVE's and TRAVEL's net losses; Mac arms tree only)
 	"h5g": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "group_table_only": True},  # (h5 + the groups one option in the table only, if other36 picks it)
 }
-SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits", "leave_behind", "first_day_free", "main_keeps", "top_army")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
+SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits", "leave_behind", "first_day_free", "main_keeps", "top_army", "loss_linear")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
 
 
 class CustomFeatures(nn.Module):
@@ -1603,7 +1604,20 @@ class CustomFeatures(nn.Module):
 			foes = tuple(t.index_select(0, decision) for t in ft.enemies(x, f.hero_strength))
 			towns = ft.town_night(x, f.hero_strength, manned, f.town_strength, f.town_stakes, decision, hero, foes, stops.reshape(b * HO, -1, 3), f.phi_total if self.town_night == 2 else None).reshape(b, HO, -1)
 			night = night + towns * known * self.night_weight()
-		return ft.value_logit(gain) + rest, self.other_grouped(x, ft.value_logit(gain + night) + rest_prior, contents, hidden), value, ft.value_logit(gain + night) + rest
+		return ft.value_logit(gain) + rest, self.other_grouped(x, self.loss_logit(gain + night, f.phi_total[:, None, None]) + rest_prior, contents, hidden), value, ft.value_logit(gain + night) + rest
+
+	def loss_logit(self, v, phi):
+		"""MOVE's and TRAVEL's logit prior of a net gold value v (switch loss_linear, e5 for the user 2026-11-27 04:45, the
+		user's rule of 11-23: "a loss or cost term must grow at least linearly with the loss. Gains may saturate; losses must
+		not"): for v < 0, min(value_logit(v), -LOSS_SCALE x |v| / Φ), Φ our empire's value at least 20,000, so a net loss
+		is never charged less than value_logit's and past a few thousand gold it grows linearly (1% of the empire at risk:
+		LOSS_SCALE / 100 logits); v >= 0 as before. Off: value_logit(v), bit for bit. ALPHA_LOSS_SCALE for a replay."""
+		out = ft.value_logit(v)
+		if not getattr(self, "loss_linear_on", False):
+			return out
+		scale = float(os.environ.get("ALPHA_LOSS_SCALE", "") or LOSS_SCALE)
+		linear = -scale * v.abs() / phi.clamp(min=20000.0)
+		return torch.where(v < 0, torch.minimum(out, linear), out)
 
 	def other_grouped(self, x, logits, contents, hidden):
 		"""(config.travel_other_group, e5 for the user 2026-11-23 06:1x) TRAVEL's logits [B, HO, A] with a hero's "other"
@@ -1986,7 +2000,7 @@ class CustomFeatures(nn.Module):
 		rest_prior = rest_prior + ft.move_entry_terms(self, ours(f.hero_gold), of(on_tile(x["h_pos"][:, :HO], ft.own_heroes(x)), f.hero_gold[:, :HO]), pick("w_turns"), flags, ferry_weight * pulls[..., 2], fits)  # (the collector of MOVE's prior terms: 0 with their switches off)
 		prior = ft.value_logit(value) + rest  # (the network's input, as before the night term)
 		value_prior = value + meeting_shift if meeting_shift is not None else value
-		logits = ft.value_logit(value_prior - danger_value + night_value) + rest_prior  # (the MOVE prior's logits: tile_prior)
+		logits = self.loss_logit(value_prior - danger_value + night_value, f.phi_total.index_select(0, decision)[:, None, None]) + rest_prior  # (the MOVE prior's logits: tile_prior; loss_linear: a net loss charged linearly)
 		view = ft.value_logit(value - danger_value + night_value) + rest if self.main_on else logits  # (model_v2's views: tile_prior_view)
 		# model_v2's MOVE features beside MOVE_FEATURES, relative so they keep their meaning on any map and day (the user,
 		# 2026-11-04): hopeless (above); the object as a share of our Φ (log(1 + 100 x share) / 3: 1% 0.23, 10% 0.8); where
@@ -2200,6 +2214,7 @@ class PairBias(nn.Module):
 TAKE_LEAD_MARGIN = 1.0  # (config.take_best_leads: TAKE_BEST's lead over GIVE_ALL in starting preference, at least)
 EXCHANGE_CLOSE_START = 1.6  # (END's starting preference in an EXCHANGE decision: set from a fresh model's dialogs, 2026-11-18)
 
+LOSS_SCALE = 100.0  # (loss_linear, e5 2026-11-27 04:45: the logits a net loss of the whole empire's value costs MOVE's and TRAVEL's priors; 1% of it, 1 logit)
 LEAVE_WEIGHT = 2.0  # (leave_behind: the logits a unit of value_logit(pending) costs; e5 2026-11-27: 0..4; sized by lsize.py on the base's 96 day-1 rows: P(the opening AND the buy before the starter's first MOVE, a race at the first decision with each on offer) 0.208 / 0.582 / 0.860 / 0.991 at 1 / 1.5 / 2 / 3; e5 wanted about 0.8)
 FRONTIER_SHARE = 0.2  # (F1 / F2: a tile with explore >= this is frontier: 24 of a sight's 121 tiles unrevealed around it)
 PAUSE_SHARE_START = 0.75  # (arm U: pause_share_weight's start, e5 2026-11-26)
