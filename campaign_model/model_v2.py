@@ -1312,12 +1312,26 @@ class CampaignModelV2(nn.Module):
 			preference = self.features.recruit_preference(known.town_danger).expand_as(learned[A_.RECRUIT])
 			best = best_legal(preference, x["recruit_mask"]).reshape((-1,) + (1,) * (preference.dim() - 1))
 			prior[A_.RECRUIT] = worth + (preference - best) - recruit_charge + ft.recruit_entry_terms(x, self.features, known)  # (recruit_prior orders the entries, its best legal one at 0: the worth alone sets the type's pull, B1 2026-11-23; the collector of RECRUIT's entry terms after the ordering, so they reach the offer)
+			offer_entries = prior[A_.RECRUIT]
 			offers[A_.RECRUIT] = -pause_weight * ft.first_day_free(x, self.features) * (known.recruit_pause if getattr(self.features, "pause_build_only_on", False) else getattr(known, "recruit_pause_charge", known.recruit_pause)) + best_legal(prior[A_.RECRUIT], x["recruit_mask"])
 		elif getattr(self.features, "recruit_offer_on", False):  # (config.recruit_offer, e5 for the user 2026-11-23: RECRUIT's offer in BUILD's form, the worth it buys as a logit less its trades' charge; off: as before, bit for bit)
 			worth = ft.value_logit(ft.recruit_worth(x, self.features, known.recruit_short))[..., None].expand_as(learned[A_.RECRUIT])
+			offer_entries = worth - recruit_charge
 			offers[A_.RECRUIT] = -pause_weight * ft.first_day_free(x, self.features) * (known.recruit_pause if getattr(self.features, "pause_build_only_on", False) else getattr(known, "recruit_pause_charge", known.recruit_pause)) + best_legal(worth - recruit_charge, x["recruit_mask"])
 		else:
+			offer_entries = -recruit_charge
 			offers[A_.RECRUIT] = -pause_weight * ft.first_day_free(x, self.features) * (known.recruit_pause if getattr(self.features, "pause_build_only_on", False) else getattr(known, "recruit_pause_charge", known.recruit_pause)) + best_legal(-recruit_charge, x["recruit_mask"])  # (no army bought while saving for a hall: Nullkiller2's habit)
+		if getattr(self.features, "pause_per_town_on", False):  # (pause_per_town, e5 for the user 2026-11-27 06:11: each town's pause on its own entries; the type's offer the best legal entry after its town's charge. The table takes each town's charge less the smallest among towns with a legal entry, so with one town the table is today's to the bit and the offer is today's)
+			recruit_t, charge_t = ft.pause_towns(x, self.features, known)
+			first = ft.first_day_free(x, self.features)
+			first = first if isinstance(first, float) else first[:, None]
+			cost_t = pause_weight * first * (recruit_t if getattr(self.features, "pause_build_only_on", False) else charge_t)  # [B, TO]
+			shape = (b, TO) + (1,) * (learned[A_.RECRUIT].dim() - 2)
+			legal_t = x["recruit_mask"][:, :TO].reshape(b, TO, -1).any(dim=-1)
+			floor = torch.where(legal_t, cost_t, torch.full_like(cost_t, float("inf"))).amin(dim=1, keepdim=True)
+			floor = torch.where(torch.isfinite(floor), floor, torch.zeros_like(floor))
+			offers[A_.RECRUIT] = best_legal(offer_entries.expand_as(learned[A_.RECRUIT]) - cost_t.reshape(shape), x["recruit_mask"])
+			prior[A_.RECRUIT] = prior[A_.RECRUIT] - (cost_t - floor).reshape(shape)
 		if getattr(self.features, "save_recruit_price_on", False) and getattr(self.features, "hall_save_on", False):  # (Y4: a save gives up the town's recruits today: its entry less the town's best legal RECRUIT entry, when that is above 0)
 			rmask = x["recruit_mask"][:, :TO].bool()
 			flat = prior[A_.RECRUIT].expand(rmask.shape).reshape(b, TO, -1).masked_fill(~rmask.reshape(b, TO, -1), -1e4)

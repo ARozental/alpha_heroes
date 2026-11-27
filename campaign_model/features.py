@@ -1222,7 +1222,7 @@ def recruit_pause(x, pressure, town_danger):
 	return torch.sigmoid(10 * (pressure - MAX_GOLD_PRESSURE)) * waiting.any(dim=1).float()
 
 
-def _feature_pause_past_city(x, t, town_danger):
+def _feature_pause_past_city(x, t, town_danger, per_town=False):
 	"""(U, switch pause_past_city; the user 2026-11-26 13:5x: "don't turn the rule off but making it slightly less strong")
 	the spend pause past the City Hall [B], 0..1: a town of ours with its City Hall whose hall chain can still be finished
 	(hall_next marks a building) and nothing threatening it (the danger gate as recruit_pause's: defence stays exempt),
@@ -1245,7 +1245,20 @@ def _feature_pause_past_city(x, t, town_danger):
 	army = ((x["t_available"][:, :TO].clamp(min=0).float() * t.creature_cost[vocab_index(creature, c.CREATURE_VOCAB)] * (creature >= 0)).sum(dim=-1) * own).sum(dim=-1)
 	gold, income = x["g_resources"][:, 6].clamp(min=0).float(), x["g_income"][:, 6].clamp(min=0).float()
 	pressure = (army + (saving * own).sum(dim=-1)) / (1 + 2 * gold + 7 * income)
+	if per_town:  # (pause_per_town: each town by its own gate [B, TO])
+		return (t.pause_share_weight() * torch.sigmoid(10 * (pressure - MAX_GOLD_PRESSURE)))[:, None] * past.float()
 	return t.pause_share_weight() * torch.sigmoid(10 * (pressure - MAX_GOLD_PRESSURE)) * past.any(dim=1).float()
+
+
+def pause_towns(x, t, known):
+	"""(switch pause_per_town, e5 for the user 2026-11-27 06:11: the gate was per town, the pause one scalar a decision, so a
+	threatened town was paused by a safe one) the pause per town [B, TO]: (recruit_pause's, U's charge pause) each by its OWN
+	gate (before the City Hall: own, no City Hall, its town_danger < 0.5; past it U's `past` per town), the gold pressure as
+	today (one number). With one town of ours each equals today's scalar."""
+	waiting = own_towns(x) & ~x["t_built"][:, : c.OWN_TOWNS, CITY_HALL] & (known.town_danger[:, : c.OWN_TOWNS] < 0.5)
+	recruit = torch.sigmoid(10 * (known.gold_pressure - MAX_GOLD_PRESSURE))[:, None] * waiting.float()
+	past = _feature_pause_past_city(x, t, known.town_danger, per_town=True)
+	return recruit, (recruit if isinstance(past, float) else torch.maximum(recruit, past))
 
 
 def pause_charge(x, t, known):
@@ -1885,6 +1898,9 @@ def _feature_hall_delay_hire(x, t, known=None):
 	# ours (it must be able to rehire))
 	heroes = (x["h_present"][:, : c.OWN_HEROES] & (x["h_owner"][:, : c.OWN_HEROES] == c.OWNER_SELF)).any(dim=1)
 	gate = (lost * (x["g_day"] > 1).float() * heroes.float())[:, None]  # [B, 1]
+	if getattr(t, "hire_danger_free_on", False):  # (hire_danger_free, e5 for the user 2026-11-27 06:11: no charge while ANY town of ours is at town_danger >= 0.5; defence stays a needed expense, the hire's own gain decides)
+		threat = (own_towns(x) & (known.town_danger[:, : c.OWN_TOWNS] >= 0.5)).any(dim=1)
+		gate = gate * (~threat).float()[:, None]
 	gain = known.hire_gain  # [B, N_TAVERN]
 	return value_logit(gain) - value_logit(gain - gate)
 
@@ -1919,6 +1935,11 @@ def recruit_entry_terms(x, t, known):
 def build_charges(x, t, known):
 	"""The collector of BUILD's entry terms (logits off each entry [B, TO, NB] or 0): the spend pause on entries off the
 	hall path (hall_mark)."""
+	if getattr(t, "pause_per_town_on", False):  # (pause_per_town: each town its own pause on its off-path entries)
+		pause = _feature_spend_pause(t, pause_towns(x, t, known)[1])
+		if isinstance(pause, float):
+			return pause
+		return pause[:, :, None] * (1 - hall_mark(x, t))
 	pause = _feature_spend_pause(t, getattr(known, "recruit_pause_charge", known.recruit_pause))
 	if isinstance(pause, float):
 		return pause
