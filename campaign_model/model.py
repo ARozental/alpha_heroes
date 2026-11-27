@@ -267,9 +267,10 @@ PRESETS = {
 	"h6cof1t": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "plain_frontier_own": True, "take_stronger": True},  # (arm F1T, e5's: F1 + take_stronger; Mac arms tree only)
 	"h6cotb2": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True},  # (arm B2, e5's, 2026-11-27 03:36/03:42: h6cot with take_stronger's gain off TAKE_BEST_FAST (take_best_only) + G2's bring_army at bring_two's weight 0..4 from 2, 11-24's NCG2 on h6co; Mac arms tree only)
 	"h6cotb3": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True},  # (arm B3, e5's, 2026-11-27 03:42: B2 + pair_plain + bring_fits; Mac arms tree only)
+	"h6cotb3d1": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True},  # (arm D1, e5's, 2026-11-27 03:47: B3 + leave_behind + first_day_free; Mac arms tree only)
 	"h5g": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "group_table_only": True},  # (h5 + the groups one option in the table only, if other36 picks it)
 }
-SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
+SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits", "leave_behind", "first_day_free")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
 
 
 class CustomFeatures(nn.Module):
@@ -509,6 +510,7 @@ class CustomFeatures(nn.Module):
 		self.guard_override = override("ALPHA_TOWN_GUARD")
 		self.economy_override = override("ALPHA_BUILD_ECONOMY")
 		self.give_all_override = override("ALPHA_GIVE_ALL_EXACT")
+		self.leave_override = override("ALPHA_LEAVE_WEIGHT")  # (leave_behind's weight for its sizing replay; None: LEAVE_WEIGHT)
 		# M (deploy 86, the user 2026-11-16 ~20:50: "let ship these so they can train during the night"): ON by default in this
 		# tree, so the trainer, the servers, the Mac worker and the exported actors all run it from the code (no line token);
 		# ALPHA_MAIN_HERO=0 turns it off (the gates' off path: as before, bit for bit)
@@ -620,7 +622,50 @@ class CustomFeatures(nn.Module):
 		visitor = x["t_visiting"][:, :to]
 		heroes = torch.arange(c.OWN_HEROES, device=visitor.device)
 		cost = (loss.unsqueeze(-1) * (visitor.unsqueeze(-1) == heroes).float()).sum(dim=1)  # [B, HO]
-		return weight * ft.value_logit(cost)
+		guard = weight * ft.value_logit(cost)
+		if getattr(self, "leave_behind_on", False):  # (leave_behind: on the same MOVE and TRAVEL entries and offers as the guard)
+			guard = guard + self.leave_costs(x, f)[0]
+		return guard
+
+	def leave_weight(self):
+		"""(leave_behind) the logits a unit of value_logit(pending) costs: LEAVE_WEIGHT, or ALPHA_LEAVE_WEIGHT (a replay's)."""
+		return LEAVE_WEIGHT if self.leave_override is None else self.leave_override
+
+	def leave_costs(self, x, f):
+		"""(switch leave_behind, e5 for the user 2026-11-27 03:47; the user's ruling 11-24: "second hero and creatures onto the
+		main hero on day 1, halls after ... as long as we hire before moving out") what a hero of ours visiting a town of
+		ours leaves behind there, as a cost on leaving, not a bonus on the taking (BUILD keeps its place against HIRE):
+		pending [B, HO] gold, the town's
+		  H: where the client's opening is on offer (our hero visiting, the garrison-hero slot free, HIRE legal there), the
+		     best offered tavern hero's arrival army (gold) x opening_order's hero-count view, any visitor;
+		  R: on day 1, where RECRUIT_ALL_HERO is legal for the town, the worth of the creatures the gold pays for into the
+		     visitor (multi_gain's); from day 2 the hall pause governs (the user rejected a buy bonus on 11-23).
+		No garrison pick-up (G): it would hold scouts in town. Returns (leave_weight x value_logit(pending) [B, HO], on that
+		hero's MOVE and TRAVEL entries; leave_weight x value_logit(the visitors' summed pending) [B], on END at a turn
+		decision: leaving and stopping cost alike); 0 tensors off."""
+		b = x["g_day"].shape[0]
+		hero_cost, end_cost = torch.zeros(b, HO, device=x["g_day"].device), torch.zeros(b, device=x["g_day"].device)
+		if not getattr(self, "leave_behind_on", False):
+			return hero_cost, end_cost
+		ours = x["h_present"][:, :HO] & (x["h_owner"][:, :HO] == c.OWNER_SELF)
+		visitor = x["t_visiting"][:, :TO]
+		visited = ft.own_towns(x) & (visitor >= 0) & (visitor < HO) & ours.gather(1, visitor.clamp(0, HO - 1).long())  # [B, TO]
+		hire = x["hire_mask"][:, :TO].bool()  # [B, TO, N_TAVERN]
+		_, _, arrival, _ = ft.army(x["g_tavern_army_creature"], x["g_tavern_army_count"], torch.ones_like(x["g_tavern_army_creature"][..., 0], dtype=torch.bool), self)  # [B, N_TAVERN]
+		best = torch.where(hire, arrival[:, None, :].expand_as(hire), torch.zeros_like(hire, dtype=arrival.dtype)).amax(dim=-1)  # [B, TO]
+		kinds = ft.object_classes(x)
+		treasures = ((kinds == c.ObjectClass.PICKUP) | (kinds == c.ObjectClass.TREASURE)).sum(dim=1).float()
+		view = torch.sigmoid(treasures - 5 * ours.sum(dim=1).float())  # (opening_order's hero-count view)
+		opening = visited & (x["t_garrison_hero"][:, :TO] < 0) & hire.any(dim=-1)
+		h = best * view[:, None] * opening
+		buy = x["multi_mask"][:, :TO, c.MultiKind.RECRUIT_ALL_HERO].bool() & visited & (x["g_day"] == 1)[:, None]
+		r = getattr(f, "recruit_hero_worth", torch.zeros_like(h)) * buy if "recruit_hero_worth" in f else torch.zeros_like(h)
+		pending = h + r  # [B, TO] gold
+		at = (visitor.unsqueeze(-1) == torch.arange(HO, device=visitor.device)).float() * visited.unsqueeze(-1)  # [B, TO, HO]
+		per_hero = (pending.unsqueeze(-1) * at).sum(dim=1)  # [B, HO]
+		weight = self.leave_weight()
+		turn = (x["g_kind"] == c.DecisionKind.TURN).float()
+		return weight * ft.value_logit(per_hero), weight * ft.value_logit(per_hero.sum(dim=1)) * turn
 
 	@property
 	def creature_unit(self):
@@ -1197,6 +1242,7 @@ class CustomFeatures(nn.Module):
 		garrison_n = torch.where(in_hero, x["h_army_count"].gather(1, upper), x["t_garrison_count"][:, :TO]).float()
 		worth, _ = recruited(garrison_c)  # (RECRUIT_ALL's: into the upper army)
 		hero_worth, bought = recruited(visitor_c)  # (RECRUIT_ALL_HERO's: into the visitor)
+		f.recruit_hero_worth = hero_worth * has  # (leave_behind's R: the worth of the creatures the gold pays for into the visitor [B, TO])
 		with_recruits = ft.led_values(torch.cat([visitor_c, creatures], dim=-1), torch.cat([visitor_n, bought], dim=-1), visitor_m, visitor_r, self)
 		gathered = ft.bulk_moves(visitor_c, garrison_c)  # [B, TO, A]: what of the garrison fits into the visitor (a garrison hero keeps one creature: not counted)
 		with_garrison = ft.led_values(torch.cat([visitor_c, torch.where(gathered, garrison_c, torch.full_like(garrison_c, -1))], dim=-1), torch.cat([visitor_n, garrison_n * gathered], dim=-1), visitor_m, visitor_r, self)
@@ -2149,6 +2195,7 @@ class PairBias(nn.Module):
 TAKE_LEAD_MARGIN = 1.0  # (config.take_best_leads: TAKE_BEST's lead over GIVE_ALL in starting preference, at least)
 EXCHANGE_CLOSE_START = 1.6  # (END's starting preference in an EXCHANGE decision: set from a fresh model's dialogs, 2026-11-18)
 
+LEAVE_WEIGHT = 1.5  # (leave_behind: the logits a unit of value_logit(pending) costs; e5 2026-11-27: 0..4, sized by replay)
 FRONTIER_SHARE = 0.2  # (F1 / F2: a tile with explore >= this is frontier: 24 of a sight's 121 tiles unrevealed around it)
 PAUSE_SHARE_START = 0.75  # (arm U: pause_share_weight's start, e5 2026-11-26)
 OPENING_START = 2.0  # (opening_weight's start; e5 for the user 2026-11-24 10:06: 2, the replay's P(the opening before the first MOVE) 0.60, 25 of 36 seats; 5 was arm NCO's)

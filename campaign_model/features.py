@@ -1863,6 +1863,14 @@ def hire_charges(x, t, known):
 	return paused - _feature_opening_order(x, t)
 
 
+def first_day_free(x, t):
+	"""(switch first_day_free, e5 for the user 2026-11-27 03:47; the user of the spending pause on day 1: "this is not good")
+	RECRUIT's pause x (g_day > 1) [B]: 1 off. Only RECRUIT's offer; BUILD's off-path charge stays."""
+	if not getattr(t, "first_day_free_on", False):
+		return 1.0
+	return (x["g_day"] > 1).float()
+
+
 def _feature_opening_order(x, t):
 	"""(switch opening_order, arm NCO; e5 for the user 2026-11-24 09:51, the user's allowance "manually change the weights
 	... such that we will do it at the start in most cases but be able to learn to do other stuff") HIRE's entries on a town

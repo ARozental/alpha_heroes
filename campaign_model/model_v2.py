@@ -1305,12 +1305,12 @@ class CampaignModelV2(nn.Module):
 			preference = self.features.recruit_preference(known.town_danger).expand_as(learned[A_.RECRUIT])
 			best = best_legal(preference, x["recruit_mask"]).reshape((-1,) + (1,) * (preference.dim() - 1))
 			prior[A_.RECRUIT] = worth + (preference - best) - recruit_charge + ft.recruit_entry_terms(x, self.features, known)  # (recruit_prior orders the entries, its best legal one at 0: the worth alone sets the type's pull, B1 2026-11-23; the collector of RECRUIT's entry terms after the ordering, so they reach the offer)
-			offers[A_.RECRUIT] = -pause_weight * (known.recruit_pause if getattr(self.features, "pause_build_only_on", False) else getattr(known, "recruit_pause_charge", known.recruit_pause)) + best_legal(prior[A_.RECRUIT], x["recruit_mask"])
+			offers[A_.RECRUIT] = -pause_weight * ft.first_day_free(x, self.features) * (known.recruit_pause if getattr(self.features, "pause_build_only_on", False) else getattr(known, "recruit_pause_charge", known.recruit_pause)) + best_legal(prior[A_.RECRUIT], x["recruit_mask"])
 		elif getattr(self.features, "recruit_offer_on", False):  # (config.recruit_offer, e5 for the user 2026-11-23: RECRUIT's offer in BUILD's form, the worth it buys as a logit less its trades' charge; off: as before, bit for bit)
 			worth = ft.value_logit(ft.recruit_worth(x, self.features, known.recruit_short))[..., None].expand_as(learned[A_.RECRUIT])
-			offers[A_.RECRUIT] = -pause_weight * (known.recruit_pause if getattr(self.features, "pause_build_only_on", False) else getattr(known, "recruit_pause_charge", known.recruit_pause)) + best_legal(worth - recruit_charge, x["recruit_mask"])
+			offers[A_.RECRUIT] = -pause_weight * ft.first_day_free(x, self.features) * (known.recruit_pause if getattr(self.features, "pause_build_only_on", False) else getattr(known, "recruit_pause_charge", known.recruit_pause)) + best_legal(worth - recruit_charge, x["recruit_mask"])
 		else:
-			offers[A_.RECRUIT] = -pause_weight * (known.recruit_pause if getattr(self.features, "pause_build_only_on", False) else getattr(known, "recruit_pause_charge", known.recruit_pause)) + best_legal(-recruit_charge, x["recruit_mask"])  # (no army bought while saving for a hall: Nullkiller2's habit)
+			offers[A_.RECRUIT] = -pause_weight * ft.first_day_free(x, self.features) * (known.recruit_pause if getattr(self.features, "pause_build_only_on", False) else getattr(known, "recruit_pause_charge", known.recruit_pause)) + best_legal(-recruit_charge, x["recruit_mask"])  # (no army bought while saving for a hall: Nullkiller2's habit)
 		if getattr(self.features, "save_recruit_price_on", False) and getattr(self.features, "hall_save_on", False):  # (Y4: a save gives up the town's recruits today: its entry less the town's best legal RECRUIT entry, when that is above 0)
 			rmask = x["recruit_mask"][:, :TO].bool()
 			flat = prior[A_.RECRUIT].expand(rmask.shape).reshape(b, TO, -1).masked_fill(~rmask.reshape(b, TO, -1), -1e4)
@@ -1437,7 +1437,8 @@ class CampaignModelV2(nn.Module):
 			if action == A_.END:
 				own_end = adv_types["adv_type"][:, action] + adv_types["adv_named"][:, action] * (label_action == int(action)).to(state.glob.dtype)
 				close = self.features.exchange_close_term(x["g_kind"]).to(state.glob.dtype)  # (0 off and at a turn decision)
-				scores.append(self.end_out(state.glob).squeeze(-1) + self.type_bias[action] + named + pair[:, 0] + close + adv_gain * own_end.clamp(-ADV_CLIP, ADV_CLIP))
+				leave = self.features.leave_costs(x, known)[1].to(state.glob.dtype)  # (leave_behind: stopping costs what leaving costs; 0 off)
+				scores.append(self.end_out(state.glob).squeeze(-1) + self.type_bias[action] + named + pair[:, 0] + close - leave + adv_gain * own_end.clamp(-ADV_CLIP, ADV_CLIP))
 				legal_types.append((x["g_kind"] == c.DecisionKind.TURN) | (x["g_kind"] == c.DecisionKind.EXCHANGE))
 				if reading is not None:
 					reading["plain"].append(self.end_out(state.glob).squeeze(-1) + self.type_bias[action] + named + pair[:, 0] + close)
