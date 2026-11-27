@@ -2014,6 +2014,7 @@ class CustomFeatures(nn.Module):
 			area = ((tile_z.clamp(min=0, max=c.MAP_LEVELS - 1) * c.TRAVEL_GRID + row) * c.TRAVEL_GRID + column).long()  # [K, W, W] (features.area_index's)
 			tn = f["travel_night"].reshape(-1, f["travel_night"].shape[-1]).index_select(0, decision * HO + torch.remainder(heroes, HO))  # [K, A]
 			far_night = tn.gather(1, area.reshape(area.shape[0], -1)).reshape(area.shape)
+			night_view = night_value  # (e5 16:19: the views keep the old night on the far tiles: the arm changes the mask and the logits' night only)
 			night_value = torch.where(far, far_night, night_value)
 			parts["night_own"] = torch.where(far, far_night, parts["night_own"])
 			parts["night_towns"] = torch.where(far, torch.zeros_like(far_night), parts["night_towns"])
@@ -2057,6 +2058,8 @@ class CustomFeatures(nn.Module):
 		value_prior = value + meeting_shift if meeting_shift is not None else value
 		logits = self.loss_logit(value_prior - danger_value + night_value, f.phi_total.index_select(0, decision)[:, None, None]) + rest_prior  # (the MOVE prior's logits: tile_prior; loss_linear: a net loss charged linearly)
 		view = ft.value_logit(value - danger_value + night_value) + rest if self.main_on else logits  # (model_v2's views: tile_prior_view)
+		if getattr(self, "far_town_on", False) and "travel_night" in f:  # (far_town: the views as with the tile's own night)
+			view = ft.value_logit(value - danger_value + night_view) + rest if self.main_on else self.loss_logit(value_prior - danger_value + night_view, f.phi_total.index_select(0, decision)[:, None, None]) + rest_prior
 		# model_v2's MOVE features beside MOVE_FEATURES, relative so they keep their meaning on any map and day (the user,
 		# 2026-11-04): hopeless (above); the object as a share of our Φ (log(1 + 100 x share) / 3: 1% 0.23, 10% 0.8); where
 		# a fight starts, what losing it takes (the army, the hero, its replacement) and what winning it takes (the enemy's
