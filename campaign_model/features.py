@@ -819,6 +819,7 @@ def shelter_open(x, decision, hero):
 
 
 DAY_RETURN_MARGIN = 1.15  # (day_return: the way back priced as the way out plus the way from here to the town, 15% for terrain asymmetry)
+DAY_RETURN_STEP = 150.0  # (day_return, e5 11:06: a step costs by one end's terrain, so the walk reversed can cost up to a tile's difference more, whatever its length: a flat step on every tile but the town's own)
 
 
 def town_return(x, decision, hero, extra, left, turns, tile_x, tile_y, tile_z):
@@ -827,7 +828,8 @@ def town_return(x, decision, hero, extra, left, turns, tile_x, tile_y, tile_z):
 	the hero (K windows: decision [K], hero [K] its slot, extra [K] the window's w_extra) could still be inside town T tonight
 	after a MOVE onto the tile: the tile reached today (w_turns 0, w_move_left >= 0), the window its own (w_extra 0; a further
 	window never), T's tile in that window reached today too, shelter_open for T, T ours, and w_move_left there >=
-	DAY_RETURN_MARGIN x ((h_move - left there) + (h_move - left at T's tile)). left, turns, tile_x/y/z: [K, W, W]."""
+	DAY_RETURN_MARGIN x ((h_move - left there) + (h_move - left at T's tile)) + DAY_RETURN_STEP (on every tile but T's own).
+	left, turns, tile_x/y/z: [K, W, W]."""
 	to = c.OWN_TOWNS
 	tpos = x["t_pos"][:, :to].index_select(0, decision)  # [K, TO, 3]
 	at = (tile_x.unsqueeze(-1) == tpos[:, None, None, :, 0]) & (tile_y.unsqueeze(-1) == tpos[:, None, None, :, 1]) & (tile_z.unsqueeze(-1) == tpos[:, None, None, :, 2])  # [K, W, W, TO]
@@ -835,7 +837,7 @@ def town_return(x, decision, hero, extra, left, turns, tile_x, tile_y, tile_z):
 	lf = left.float()
 	town_left = torch.where(at & today.unsqueeze(-1), lf.unsqueeze(-1), torch.full_like(at, -1.0, dtype=lf.dtype)).amax(dim=(1, 2))  # [K, TO] (-1: not reached today in this window)
 	h_move = x["h_move"][:, :HO].index_select(0, decision).gather(1, hero[:, None]).float()  # [K, 1]
-	back = DAY_RETURN_MARGIN * ((h_move[:, :, None] - lf).unsqueeze(-1) + (h_move - town_left)[:, None, None, :])  # [K, W, W, TO]
+	back = DAY_RETURN_MARGIN * ((h_move[:, :, None] - lf).unsqueeze(-1) + (h_move - town_left)[:, None, None, :]) + DAY_RETURN_STEP * (~at).to(lf.dtype)  # [K, W, W, TO]
 	town_ok = (town_left >= 0) & shelter_open(x, decision, hero) & own_towns(x).index_select(0, decision) & (extra == 0)[:, None]  # [K, TO]
 	return today.unsqueeze(-1) & (lf.unsqueeze(-1) >= back) & town_ok[:, None, None, :]
 
