@@ -691,6 +691,9 @@ class CampaignModelV2(nn.Module):
 			saving = x["t_saving"][:, : c.OWN_TOWNS].bool().reshape(x["t_saving"].shape[0], c.OWN_TOWNS, *([1] * (x["recruit_mask"].dim() - 2)))
 			x = {**x, "recruit_mask": x["recruit_mask"] & ~saving}
 		known = self.domain_knowledge(x)
+		if "build_save" in x and getattr(getattr(self, "features", None), "save_gate_on", False):  # (arm K, e5 05:26: no save entry in a town at town_danger 0.5 or more, heroes inside counted, the gate U's pause reads: a save never blocks the recruits of a town that cannot hold as it stands)
+			danger = (known.town_danger[:, : c.OWN_TOWNS] >= 0.5).reshape(x["build_save"].shape[0], c.OWN_TOWNS, *([1] * (x["build_save"].dim() - 2)))
+			x = {**x, "build_mask": x["build_mask"] & ~(x["build_save"].bool() & danger)}
 		state = self.encode(x)
 		state = self.take_sides(state)
 		state = self.join(state, known)
