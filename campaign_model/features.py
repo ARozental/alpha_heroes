@@ -1717,13 +1717,16 @@ def multi_entry_terms(x, t, stronger, danger, known=None):
 	"""The collector of MULTI's entry terms (logits onto each entry [B, TO, N_MULTI] or 0): G1's take into the stronger hero,
 	less GI's idle drops (rows: our heroes, OWN_HEROES = OWN_TOWNS), plus NCT's town chain (known: the features, for the
 	hire's worth)."""
-	return _feature_take_stronger(x, t, stronger) - _feature_idle_drop(x, t, danger) + town_chain_terms(x, t, danger, known) + (_feature_top_army_multi(x, t, known) if known is not None else 0.0)
+	plan, toward_out = _feature_town_plan_multi(x, t, known) if known is not None and getattr(t, "town_plan_on", False) else (0.0, None)
+	if toward_out is not None:  # (town_plan e: take_stronger's bonus is not paid toward the outside hero at a gate meeting)
+		stronger = stronger * (1.0 - toward_out)
+	return _feature_take_stronger(x, t, stronger) - _feature_idle_drop(x, t, danger) + town_chain_terms(x, t, danger, known) + (_feature_top_army_multi(x, t, known) if known is not None else 0.0) + plan
 
 
 def army_entry_terms(x, t, known):
 	"""The collector of ARMY's entry terms (logits onto each entry [B, HD, A, HD, AMOUNTS] or 0): less GI's idle moves,
 	less main_keeps' cost on the top hero's army into a garrison."""
-	return -_feature_idle_army(x, t, known.town_danger) - _feature_main_keeps_army(x, t, known) + _feature_top_army_army(x, t, known)
+	return -_feature_idle_army(x, t, known.town_danger) - _feature_main_keeps_army(x, t, known) + _feature_top_army_army(x, t, known) + _feature_town_plan_army(x, t, known)
 
 
 KEEP_WEIGHT = 1.0  # (main_keeps, e5 2026-11-27 03:53: 0..4 from 1; a fixed start in the arms, not learned there)
@@ -2580,3 +2583,232 @@ def _feature_top_army_recruit(x, t, known):
 	out = torch.zeros_like(x["recruit_mask"][:, :TO], dtype=charge.dtype)
 	out[..., 0] = -charge
 	return out
+
+
+# ---- town_plan (e5 for the user 2026-11-27 04:49; requires loss_linear): the town's night against the best our heroes can do
+# for that town today; what an option gives up of it is a loss on the linear scale ----
+
+def town_plan_state(x, t, known):
+	"""(switch town_plan) per town of ours [B, TO] and hero of ours [B, TO, HO], at this decision: p_now (town_night's P(taken) as
+	the town stands); p_with (the hero inside it, its occupants' kept); entry (the hero's MOVE onto the town's tile legal in its
+	own window AND ending inside: shelter_open); the savior S (the entering hero with the lowest p_with) and need = p_now -
+	p_with(S), 0 under 0.1; the stake (town_stakes, our only town at least Φ under ALPHA_TOWN_NIGHT 2); the unit LOSS_SCALE /
+	max(Φ, 20,000); the meeting (legal onto the tile, not an entry: the visiting place taken) and p_sub (the hero in the
+	visiting place's stead). None off."""
+	if not (getattr(t, "town_plan_on", False) and getattr(t, "loss_linear_on", False)):  # (it requires loss_linear: its costs are on the same scale)
+		return None
+	HO, TO, W, R = c.OWN_HEROES, c.OWN_TOWNS, c.WINDOW, c.WINDOW_RADIUS
+	b = x["g_day"].shape[0]
+	heroes = torch.arange(HO, device=x["g_day"].device)
+	ours = own_heroes(x)  # [B, HO]
+	own = own_towns(x)  # [B, TO]
+	s = known.hero_strength[:, :HO]
+	m = t.town_strength(x, known.town_power, manned=True)[:, :TO]
+	u = known.town_strength[:, :TO]
+	vis, gar = x["t_visiting"][:, :TO].long(), x["t_garrison_hero"][:, :TO].long()
+
+	def strength_of(tok):
+		ok = (tok >= 0) & (tok < HO) & ours.gather(1, tok.clamp(0, HO - 1))
+		return torch.where(ok, s.gather(1, tok.clamp(0, HO - 1)), torch.full_like(m, -30.0)), ok
+
+	sv, vis_ours = strength_of(vis)
+	sg, gar_ours = strength_of(gar)
+	occ = log_add(sv, sg)
+	any_occ = vis_ours | gar_ours
+	tpos = x["t_pos"][:, :TO]
+	near, theirs = reach(enemies(x, known.hero_strength), tpos[..., 0], tpos[..., 1], tpos[..., 2])  # [B, TO, E]
+
+	def taken(defence):  # [B, TO] or [B, TO, HO] -> the same
+		if defence.dim() == 2:
+			return (near * torch.sigmoid(2 * (theirs - defence.unsqueeze(-1)))).amax(dim=-1)
+		return (near.unsqueeze(2) * torch.sigmoid(2 * (theirs.unsqueeze(2) - defence.unsqueeze(-1)))).amax(dim=-1)
+
+	p_now = taken(torch.where(any_occ, log_add(m, occ), u)) * own
+	occupant = ((vis.unsqueeze(-1) == heroes) & vis_ours.unsqueeze(-1)) | ((gar.unsqueeze(-1) == heroes) & gar_ours.unsqueeze(-1))  # [B, TO, HO]
+	p_with = torch.where(occupant, p_now.unsqueeze(-1), taken(log_add(log_add(m, occ).unsqueeze(-1), s.unsqueeze(1))))
+	# the town's tile in each hero's own window: legal there?
+	hp = x["h_pos"][:, :HO]
+	dx = tpos[..., 0].unsqueeze(-1) - hp[..., 0].unsqueeze(1) + R  # [B, TO, HO]
+	dy = tpos[..., 1].unsqueeze(-1) - hp[..., 1].unsqueeze(1) + R
+	inside_window = (dx >= 0) & (dx < W) & (dy >= 0) & (dy < W) & (tpos[..., 2].unsqueeze(-1) == hp[..., 2].unsqueeze(1))
+	flat = (dy.clamp(0, W - 1) * W + dx.clamp(0, W - 1)).long()  # [B, TO, HO]
+	mm = x["move_mask"][:, :HO].reshape(b, HO, W * W).bool()
+	legal = mm.gather(2, flat.permute(0, 2, 1)).permute(0, 2, 1) & inside_window & ours.unsqueeze(1) & own.unsqueeze(-1)
+	shelter = (gar.unsqueeze(-1) == heroes) | ((gar < 0).unsqueeze(-1) & ((vis < 0).unsqueeze(-1) | (vis.unsqueeze(-1) == heroes)))
+	entry = legal & shelter & ~occupant
+	best, savior = torch.where(entry, p_with, torch.full_like(p_with, 9.0)).min(dim=-1)  # [B, TO]
+	need = (p_now - best).clamp(min=0.0) * entry.any(dim=-1)
+	need = need * (need >= 0.1)
+	stake = known.town_stakes[:, :TO]
+	if getattr(t, "town_night", 0) == 2:
+		stake = torch.where(own & (own.sum(dim=1, keepdim=True) == 1), torch.maximum(stake, known.phi_total[:, None]), stake)
+	stake = stake * own
+	unit = t.loss_scale_value() / known.phi_total.clamp(min=20000.0)  # [B]
+	meeting = legal & ~shelter & ~occupant & vis_ours.unsqueeze(-1)
+	p_sub = taken(log_add(log_add(m, sg).unsqueeze(-1), s.unsqueeze(1)))  # (the hero in the visiting place's stead, the garrison hero kept)
+	return {"p_now": p_now, "p_with": p_with, "entry": entry, "best": best, "savior": savior, "need": need, "stake": stake, "unit": unit,
+		"meeting": meeting, "p_sub": p_sub, "vis": vis, "vis_ours": vis_ours, "gar": gar, "m": m, "sg": sg, "sv": sv, "near": near, "theirs": theirs, "any_occ": any_occ, "occ": occ}
+
+
+def _feature_town_plan_hero(st):
+	"""(a, d) per hero of ours [B, HO]: a, the savior's cost on its other entries, LOSS_SCALE x need x stake / Φ summed over the
+	towns it is the savior of (positive: a cost); d, the gain of a hero holding a town's visiting place where an outside hero
+	with the tile as a MEETING would lower P(taken) by 0.1 or more in its stead: value_logit((p_now - p_sub) x stake)."""
+	HO = c.OWN_HEROES
+	cost_t = st["unit"][:, None] * st["need"] * st["stake"]  # [B, TO]
+	is_savior = torch.nn.functional.one_hot(st["savior"], HO).to(cost_t.dtype) * (st["need"] > 0).unsqueeze(-1).to(cost_t.dtype)  # [B, TO, HO]
+	cost_h = (cost_t.unsqueeze(-1) * is_savior).sum(dim=1)
+	gap = torch.where(st["meeting"], st["p_now"].unsqueeze(-1) - st["p_sub"], torch.zeros_like(st["p_sub"])).amax(dim=-1)  # [B, TO]
+	gain_t = torch.where(gap >= 0.1, value_logit(gap * st["stake"]), torch.zeros_like(gap))
+	holder = torch.nn.functional.one_hot(st["vis"].clamp(min=0), HO).to(gain_t.dtype) * st["vis_ours"].unsqueeze(-1).to(gain_t.dtype)
+	gain_h = (gain_t.unsqueeze(-1) * holder).sum(dim=1)
+	return cost_h, gain_h, cost_t, is_savior
+
+
+def _feature_town_plan_gate(st):
+	"""(c) per town and hero [B, TO, HO]: another hero's entry onto the town that would take the visiting place from the savior
+	pays LOSS_SCALE x max(p_with(h) - p_with(S), 0) x stake / Φ (a cost); 0 where no savior is needed."""
+	extra = (st["p_with"] - st["best"].unsqueeze(-1)).clamp(min=0.0)
+	cost = st["unit"][:, None, None] * extra * st["stake"].unsqueeze(-1) * st["entry"] * (st["need"] > 0).unsqueeze(-1)
+	return cost
+
+
+def town_plan_move(x, t, known):
+	"""MOVE's town_plan logits [B, HO slots, W, W] or 0: a (the savior's other entries pay, its entry onto the town as today),
+	c (another hero's entry onto the town that takes the gate from the savior pays), d (the visiting place's holder gains on
+	every entry: they all leave the town)."""
+	st = town_plan_state(x, t, known)
+	if st is None:
+		return 0.0
+	HO, TO, W, R = c.OWN_HEROES, c.OWN_TOWNS, c.WINDOW, c.WINDOW_RADIUS
+	cost_h, gain_h, cost_t, is_savior = _feature_town_plan_hero(st)
+	gate = _feature_town_plan_gate(st)  # [B, TO, HO]
+	slot_hero = slot_heroes(x).long()  # [B, HO]
+	ext = x["w_extra"][:, :HO] if "w_extra" in x else torch.zeros_like(slot_hero)
+	centre = torch.where((ext > 0).unsqueeze(-1), x["w_extra_pos"][:, :HO] if "w_extra_pos" in x else x["h_pos"][:, :HO], x["h_pos"][:, :HO].gather(1, slot_hero.unsqueeze(-1).expand(-1, -1, 3)))
+	offsets = torch.arange(W, device=centre.device) - R
+	tx = centre[..., 0, None, None] + offsets[None, None, None, :]  # [B, HO, 1, W]
+	ty = centre[..., 1, None, None] + offsets[None, None, :, None]  # [B, HO, W, 1]
+	tpos = x["t_pos"][:, :TO]
+	at = (tx.unsqueeze(-1) == tpos[:, None, None, None, :, 0]) & (ty.unsqueeze(-1) == tpos[:, None, None, None, :, 1]) & (centre[..., 2, None, None, None] == tpos[:, None, None, None, :, 2])  # [B, HO, W, W, TO]
+	per = lambda v: v.gather(1, slot_hero)  # noqa: E731 ([B, HO] by hero -> by slot)
+	slot_savior_cost = (cost_t.unsqueeze(-1) * is_savior).gather(2, slot_hero.unsqueeze(1).expand(-1, TO, -1)).permute(0, 2, 1)  # [B, slot, TO]: the cost this slot's hero carries as T's savior
+	slot_gate = gate.gather(2, slot_hero.unsqueeze(1).expand(-1, TO, -1)).permute(0, 2, 1)  # [B, slot, TO]
+	at_f = at.to(cost_h.dtype)
+	exempt = (at_f * slot_savior_cost[:, :, None, None, :]).sum(dim=-1)  # (its entry onto the town it saves keeps its gain)
+	gate_cost = (at_f * slot_gate[:, :, None, None, :]).sum(dim=-1)
+	return -per(cost_h)[:, :, None, None] + exempt - gate_cost + per(gain_h)[:, :, None, None]
+
+
+def town_plan_travel(x, t, known):
+	"""TRAVEL's town_plan logits [B, HO] (each hero's every area) or 0: a's cost on the savior, d's gain on the holder."""
+	st = town_plan_state(x, t, known)
+	if st is None:
+		return 0.0
+	cost_h, gain_h, _, _ = _feature_town_plan_hero(st)
+	return gain_h - cost_h
+
+
+def town_plan_end(x, t, known):
+	"""(b) END's town_plan cost [B] (positive: subtracted from END's score at a turn decision): the savers' costs summed over the
+	towns. 0 off."""
+	st = town_plan_state(x, t, known)
+	if st is None:
+		return 0.0
+	cost_t = st["unit"][:, None] * st["need"] * st["stake"]
+	return cost_t.sum(dim=-1) * (x["g_kind"] == c.DecisionKind.TURN).to(cost_t.dtype)
+
+
+def town_plan_gate_meeting(x, t, known):
+	"""(e) at an EXCHANGE between a hero of ours standing in a town of ours (its visitor or garrison hero) whose p_now is 0.1 or
+	more and a hero of ours outside it: the pair's rows (in, out) [B] and a function of the in-town hero's power after an entry
+	[B, ...] -> the entry's cost [B, ...] (LOSS_SCALE x the rise in P(taken) x stake / Φ); None off or where no such meeting."""
+	st = town_plan_state(x, t, known)
+	if st is None or "x_heroes" not in x:
+		return None
+	HO, TO = c.OWN_HEROES, c.OWN_TOWNS
+	pair = (x["x_heroes"] - 1).clamp(min=0).long()  # [B, 2]
+	valid = (x["g_kind"] == c.DecisionKind.EXCHANGE) & (x["x_heroes"] > 0).all(dim=1)
+	is_occ = ((st["vis"].unsqueeze(1) == pair.unsqueeze(-1)) & st["vis_ours"].unsqueeze(1)) | ((st["gar"].unsqueeze(1) == pair.unsqueeze(-1)) & ((st["gar"] >= 0) & (st["gar"] < HO)).unsqueeze(1))  # [B, 2, TO]
+	hot = is_occ & (st["p_now"] >= 0.1).unsqueeze(1)
+	in_row = hot.any(dim=-1)  # [B, 2]
+	gate = valid & (in_row.sum(dim=1) == 1)
+	if not bool(gate.any()):
+		return None
+	r_in = in_row.float().argmax(dim=1)  # [B]
+	town = hot.gather(1, r_in[:, None, None].expand(-1, 1, TO)).squeeze(1).float().argmax(dim=1)  # [B]
+	hero = pair.gather(1, r_in[:, None]).squeeze(1)  # [B]
+	pick = lambda v: v.gather(1, town[:, None]).squeeze(1)  # noqa: E731
+	is_vis = pick(st["vis"]) == hero
+	other = torch.where(is_vis, pick(st["sg"]), pick(st["sv"]))  # (the other occupant's strength, very low if none)
+	m, p_now, stake = pick(st["m"]), pick(st["p_now"]), pick(st["stake"])
+	near, theirs = st["near"].gather(1, town[:, None, None].expand(-1, 1, st["near"].shape[-1])).squeeze(1), st["theirs"].gather(1, town[:, None, None].expand(-1, 1, st["theirs"].shape[-1])).squeeze(1)  # [B, E]
+	primary = x["h_primary"][:, :HO].gather(1, hero[:, None, None].expand(-1, 1, x["h_primary"].shape[-1])).squeeze(1)  # [B, 4]
+
+	def cost(power_after):  # [B, ...] -> [B, ...]
+		shape = power_after.shape
+		pa = power_after.reshape(shape[0], -1)
+		strength = hero_strength(primary[:, None, :].expand(-1, pa.shape[1], -1), pa)
+		defence = log_add(log_add(m[:, None], other[:, None]), strength)  # [B, N]
+		p_after = (near[:, None, :] * torch.sigmoid(2 * (theirs[:, None, :] - defence.unsqueeze(-1)))).amax(dim=-1)
+		rise = (p_after - p_now[:, None]).clamp(min=0.0)
+		return (st["unit"][:, None] * rise * stake[:, None] * gate[:, None]).reshape(shape)
+
+	return {"gate": gate, "r_in": r_in, "hero": hero, "cost": cost}
+
+
+def _feature_town_plan_multi(x, t, known):
+	"""(e) MULTI's exchange rows [B, TO, N_MULTI]: the entries that leave the in-town hero weaker pay the town's rise in P(taken)
+	(TAKE_BEST and TAKE_BEST_FAST: its army after from x_take_*; GIVE_ALL into the outside hero: the one creature it keeps).
+	Logits (negative), 0 off or with no gate meeting; and the rows [B, 2] toward the outside hero (take_stronger's bonus is not
+	paid there)."""
+	TO, M, A = c.OWN_TOWNS, c.N_MULTI, c.ARMY_SLOTS
+	b = x["g_day"].shape[0]
+	out = torch.zeros(b, TO, M, device=x["g_day"].device)
+	g = town_plan_gate_meeting(x, t, known)
+	if g is None:
+		return out, torch.zeros(b, 2, device=out.device)
+	ones = torch.ones_like(x["x_take_creature"][..., 0, 0, 0, 0], dtype=torch.bool)
+	rows = torch.arange(2, device=out.device)
+	is_in = rows[None, :] == g["r_in"][:, None]  # [B, 2]
+	for kind, k in ((c.MultiKind.TAKE_BEST, 0), (c.MultiKind.TAKE_BEST_FAST, 1)):
+		cr = torch.where(is_in[..., None], x["x_take_creature"][:, :, k, 0], x["x_take_creature"][:, :, k, 1])  # [B, 2, A]: the in-town hero's army after, by the receiving row
+		n = torch.where(is_in[..., None], x["x_take_count"][:, :, k, 0], x["x_take_count"][:, :, k, 1])
+		_, power, _, _ = army(cr, n, ones[:, None].expand(-1, 2), t)
+		out[:, :2, kind] = -g["cost"](power)
+	HO = c.OWN_HEROES
+	hero = g["hero"]
+	hc = x["h_army_creature"][:, :HO].gather(1, hero[:, None, None].expand(-1, 1, A)).squeeze(1)
+	hn = x["h_army_count"][:, :HO].gather(1, hero[:, None, None].expand(-1, 1, A)).squeeze(1)
+	pair = (x["x_heroes"] - 1).clamp(min=0).long()
+	oc = x["h_army_creature"][:, :HO].gather(1, pair.gather(1, (1 - g["r_in"])[:, None])[:, :, None].expand(-1, 1, A)).squeeze(1)
+	given = bulk_moves(oc, hc)
+	kept = bulk_kept(hc, hn, given, t)
+	_, kept_power, _, _ = army(torch.where(kept > 0, hc, torch.full_like(hc, -1)), torch.where(kept > 0, torch.ones_like(hn), torch.zeros_like(hn)), ones, t)
+	_, stay_power, _, _ = army(torch.where(given, torch.full_like(hc, -1), hc), torch.where(given, torch.zeros_like(hn), hn), ones, t)
+	give_out = -g["cost"](kept_power + stay_power)  # (GIVE_ALL into the outside hero: what does not fit stays, and the kept creature)
+	out[:, :2, c.MultiKind.GIVE_ALL] = torch.where(is_in, torch.zeros_like(give_out[:, None]).expand(-1, 2), give_out[:, None].expand(-1, 2))
+	toward_out = (~is_in).float() * g["gate"][:, None].float()
+	return out, toward_out
+
+
+def _feature_town_plan_army(x, t, known):
+	"""(e) ARMY's entries [B, HD, A, HD, AMOUNTS] from the in-town hero to the outside hero at a gate meeting pay the town's rise in
+	P(taken) by the amount leaving (the stack's power x 1, half rounded up, one creature). Logits (negative), 0 off or with none."""
+	g = town_plan_gate_meeting(x, t, known)
+	if g is None:
+		return 0.0
+	HO, A, HD = c.OWN_HEROES, c.ARMY_SLOTS, c.N_HOLDERS
+	b = x["g_day"].shape[0]
+	hero = g["hero"]
+	pair = (x["x_heroes"] - 1).clamp(min=0).long()
+	outside = pair.gather(1, (1 - g["r_in"])[:, None]).squeeze(1)
+	hc = x["h_army_creature"][:, :HO].gather(1, hero[:, None, None].expand(-1, 1, A)).squeeze(1)
+	hn = x["h_army_count"][:, :HO].gather(1, hero[:, None, None].expand(-1, 1, A)).squeeze(1).clamp(min=0).float()
+	unit_power = t.fight_value[vocab_index(hc, c.CREATURE_VOCAB)] * (hc >= 0)
+	total = (unit_power * hn).sum(dim=-1)  # [B]
+	moved = unit_power.unsqueeze(-1) * torch.stack([hn, torch.ceil(hn / 2), (hn > 0).float()], dim=-1)  # [B, A, AMOUNTS]
+	cost = g["cost"]((total[:, None, None] - moved).clamp(min=0.0))  # [B, A, AMOUNTS]
+	out = torch.zeros(b, HD, A, HD, moved.shape[-1], device=cost.device, dtype=cost.dtype)
+	sel = (torch.arange(HD, device=cost.device)[None, :, None] == hero[:, None, None]) & (torch.arange(HD, device=cost.device)[None, None, :] == outside[:, None, None])  # [B, HD, HD]
+	return -sel.to(cost.dtype)[:, :, None, :, None] * cost[:, None, :, None, :]

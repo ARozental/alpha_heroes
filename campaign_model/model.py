@@ -273,9 +273,10 @@ PRESETS = {
 	"h6col": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "plain_frontier_own": True, "top_army": True},  # (arm L, e5's, 2026-11-27 04:02: C with take_stronger, take_best_only and main_keeps replaced by top_army; Mac arms tree only)
 	"h6coph": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "hall_delay_charge": True},  # (arm PH, e5 for the user 2026-11-27 04:23: h6co + the hall's alternative cost on a hire (hall_delay_charge), never on day 1, never with no hero of ours; Mac arms tree only)
 	"h6con": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "loss_linear": True},  # (arm N, e5 for the user 2026-11-27 04:45: h6co + loss_linear, the user's rule of 11-23 on MOVE's and TRAVEL's net losses; Mac arms tree only)
+	"h6conp": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "loss_linear": True, "town_plan": True},  # (arm h6conp, e5 for the user 2026-11-27 04:49: N + town_plan; not in a chain until e5 decides; Mac arms tree only)
 	"h5g": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "group_table_only": True},  # (h5 + the groups one option in the table only, if other36 picks it)
 }
-SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits", "leave_behind", "first_day_free", "main_keeps", "top_army", "loss_linear")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
+SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits", "leave_behind", "first_day_free", "main_keeps", "top_army", "loss_linear", "town_plan")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
 
 
 class CustomFeatures(nn.Module):
@@ -1615,9 +1616,12 @@ class CustomFeatures(nn.Module):
 		out = ft.value_logit(v)
 		if not getattr(self, "loss_linear_on", False):
 			return out
-		scale = float(os.environ.get("ALPHA_LOSS_SCALE", "") or LOSS_SCALE)
-		linear = -scale * v.abs() / phi.clamp(min=20000.0)
+		linear = -self.loss_scale_value() * v.abs() / phi.clamp(min=20000.0)
 		return torch.where(v < 0, torch.minimum(out, linear), out)
+
+	def loss_scale_value(self):
+		"""(loss_linear, town_plan) LOSS_SCALE, or ALPHA_LOSS_SCALE (a replay's)."""
+		return float(os.environ.get("ALPHA_LOSS_SCALE", "") or LOSS_SCALE)
 
 	def other_grouped(self, x, logits, contents, hidden):
 		"""(config.travel_other_group, e5 for the user 2026-11-23 06:1x) TRAVEL's logits [B, HO, A] with a hero's "other"

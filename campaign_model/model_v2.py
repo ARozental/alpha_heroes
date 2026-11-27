@@ -1211,6 +1211,7 @@ class CampaignModelV2(nn.Module):
 		# entries (ours only: the follow mixture's part is Nullkiller2's choice as it is)
 		guard = self.features.town_guard_cost(x, known)  # [B, HO]
 		move_prior = move_prior - guard.gather(1, ft.slot_heroes(x)).reshape(b, HO, 1, 1)
+		move_prior = move_prior + ft.town_plan_move(x, self.features, known)  # (town_plan, e5 for the user 2026-11-27: the town's night against the best our heroes can do today; 0 off)
 		learned[A_.MOVE], prior[A_.MOVE] = move + self.act_move(own_heroes).reshape(b, HO).gather(1, ft.slot_heroes(x)).reshape(b, HO, 1, 1), move_prior
 		if getattr(self.features, "group_table_only_on", False) and known.n > 0:  # (e5's review 2026-11-23 12:2x: the groups are one option IN the table; the type's offer reads the best tile ungrouped)
 			raw = dense(real_only(known.tile_prior_raw, known), known.windows, known.n, b) + advised("move").reshape(b, HO, W, W) - guard.gather(1, ft.slot_heroes(x)).reshape(b, HO, 1, 1)
@@ -1229,6 +1230,9 @@ class CampaignModelV2(nn.Module):
 		# TRAVEL: (hero, area) pairs, + the area's prior (its value discounted by the days to it)
 		learned[A_.TRAVEL] = (self.travel_out(state.travel_pairs).squeeze(-1) + state.travel_view.to(state.travel_pairs.dtype) + self.act_travel(own_heroes)).reshape(b, HO, L, TG, TG)
 		prior[A_.TRAVEL] = (known.travel_logits + advised("travel")).reshape(b, HO, L, TG, TG) - guard.reshape(b, HO, 1, 1, 1)  # (the network reads travel_prior: without the night)
+		plan_travel = ft.town_plan_travel(x, self.features, known)
+		if not isinstance(plan_travel, float):  # (town_plan: the savior's TRAVEL pays, the gate's holder gains)
+			prior[A_.TRAVEL] = prior[A_.TRAVEL] + plan_travel.reshape(b, HO, 1, 1, 1)
 		offers[A_.TRAVEL] = ft.signed_offer(prior[A_.TRAVEL], x["travel_mask"])
 		# BUILD: the town's query against each building. A purchase short of resources pays the trades it makes (known.
 		# build_trade, recruit_trade: the gold of worth they lose), priced as every change of Φ is (value_logit), in the
@@ -1438,6 +1442,8 @@ class CampaignModelV2(nn.Module):
 				own_end = adv_types["adv_type"][:, action] + adv_types["adv_named"][:, action] * (label_action == int(action)).to(state.glob.dtype)
 				close = self.features.exchange_close_term(x["g_kind"]).to(state.glob.dtype)  # (0 off and at a turn decision)
 				leave = self.features.leave_costs(x, known)[1].to(state.glob.dtype)  # (leave_behind: stopping costs what leaving costs; 0 off)
+				plan_end = ft.town_plan_end(x, self.features, known)  # (town_plan b: the turn's END pays the savers' costs; 0 off)
+				leave = leave + (plan_end.to(state.glob.dtype) if not isinstance(plan_end, float) else 0.0)
 				scores.append(self.end_out(state.glob).squeeze(-1) + self.type_bias[action] + named + pair[:, 0] + close - leave + adv_gain * own_end.clamp(-ADV_CLIP, ADV_CLIP))
 				legal_types.append((x["g_kind"] == c.DecisionKind.TURN) | (x["g_kind"] == c.DecisionKind.EXCHANGE))
 				if reading is not None:
