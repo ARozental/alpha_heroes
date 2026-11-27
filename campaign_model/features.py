@@ -1823,19 +1823,19 @@ def _hall_need(x, t):
 	faction = vocab_index(x["t_faction"][:, :to], c.FACTION_VOCAB)
 	built = x["t_built"][:, :to].bool()
 	gold_cost = t.building_resources[faction][..., 6].float()  # [B, TO, NB]
-	requires = t.building_requires[faction]  # [B, TO, NB, NB]
-	def path(hall):
-		return gold_cost[:, :, hall] + ((requires[:, :, hall, :] & ~built).float() * gold_cost).sum(dim=-1)
+	def path(hall):  # (lean: the hall's own row of the faction table, in place of the [B, TO, NB, NB] gather)
+		return gold_cost[:, :, hall] + ((t.building_requires[:, hall, :][faction] & ~built).float() * gold_cost).sum(dim=-1)
 	no_town_hall, no_city_hall = ~built[..., TOWN_HALL], ~built[..., CITY_HALL]
 	goal = own_towns(x) & (no_town_hall | no_city_hall)
 	need = torch.where(no_town_hall, path(TOWN_HALL), path(CITY_HALL))
 	adds = torch.where(no_town_hall, torch.full_like(need, 500.0), torch.full_like(need, 1000.0))
 	need = torch.where(goal, need, torch.full_like(need, float("inf")))
 	if getattr(t, "capitol_need_on", False):  # (arm K, e5 for the user 2026-11-27 05:23: past the City Hall, with no Capitol of ours anywhere and hall_next marking a building, the need is the gold of the WHOLE remaining path to the Capitol (transitive), 2,000 a day; a town short of its City Hall keeps its need; the smallest wins)
-		closure = requires.float()
+		table = t.building_requires.float()  # (lean: the closure on the faction table [F, NB, NB] once, read at each town's faction)
+		closure = table
 		for _ in range(6):  # (the requirement chains are short: fort, citadel, castle, the halls)
-			closure = ((closure + closure @ requires.float()) > 0).float()
-		capitol_path = gold_cost[:, :, CAPITOL] + ((closure[:, :, CAPITOL, :] > 0) & ~built).float().mul(gold_cost).sum(dim=-1)
+			closure = ((closure + closure @ table) > 0).float()
+		capitol_path = gold_cost[:, :, CAPITOL] + ((closure[:, CAPITOL, :][faction] > 0) & ~built).float().mul(gold_cost).sum(dim=-1)
 		no_capitol = ~(own_towns(x) & built[..., CAPITOL]).any(dim=1, keepdim=True)
 		marked = x["hall_next"][:, :to].bool().any(dim=-1) if "hall_next" in x else torch.zeros_like(built[..., CAPITOL])
 		past = own_towns(x) & ~no_town_hall & ~no_city_hall & ~built[..., CAPITOL] & no_capitol & marked
