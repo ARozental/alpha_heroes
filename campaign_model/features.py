@@ -2801,7 +2801,8 @@ def town_plan_gate_meeting(x, t, known):
 	is_vis = pick(st["vis"]) == hero
 	other = torch.where(is_vis, pick(st["sg"]), pick(st["sv"]))  # (the other occupant's strength, very low if none)
 	m, p_now, stake = pick(st["m"]), pick(st["p_now"]), pick(st["stake"])
-	near, theirs = st["near"].gather(1, town[:, None, None].expand(-1, 1, st["near"].shape[-1])).squeeze(1), st["theirs"].gather(1, town[:, None, None].expand(-1, 1, st["theirs"].shape[-1])).squeeze(1)  # [B, E]
+	near = st["near"].gather(1, town[:, None, None].expand(-1, 1, st["near"].shape[-1])).squeeze(1)  # [B, E]
+	theirs = st["theirs"][:, 0]  # [B, E] (reach's strengths are [B, 1, E], the same for every town: a gather by the town's slot threw at slot >= 1, e5 11-27 06:52)
 	primary = x["h_primary"][:, :HO].gather(1, hero[:, None, None].expand(-1, 1, x["h_primary"].shape[-1])).squeeze(1)  # [B, 4]
 
 	def cost(power_after):  # [B, ...] -> [B, ...]
