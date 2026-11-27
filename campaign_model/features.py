@@ -1592,7 +1592,8 @@ def _feature_take_stronger(x, t, stronger):
 	weight = t.gather_weight() * stronger
 	out[:, :2, c.MultiKind.GIVE_ALL] = weight * gives
 	out[:, :2, c.MultiKind.TAKE_BEST] = weight
-	out[:, :2, c.MultiKind.TAKE_BEST_FAST] = weight
+	if not getattr(t, "take_best_only_on", False):  # (take_best_only, e5 2026-11-27 03:42: the gain on TAKE_BEST and GIVE_ALL alone; T's 2,323 reversals were TAKE_BEST and TAKE_BEST_FAST into the same stronger row undoing each other, the FAST one handing the slowest back)
+		out[:, :2, c.MultiKind.TAKE_BEST_FAST] = weight
 	return out
 
 
