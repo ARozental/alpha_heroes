@@ -1721,8 +1721,62 @@ def multi_entry_terms(x, t, stronger, danger, known=None):
 
 
 def army_entry_terms(x, t, known):
-	"""The collector of ARMY's entry terms (logits onto each entry [B, HD, A, HD, AMOUNTS] or 0): less GI's idle moves."""
-	return -_feature_idle_army(x, t, known.town_danger)
+	"""The collector of ARMY's entry terms (logits onto each entry [B, HD, A, HD, AMOUNTS] or 0): less GI's idle moves,
+	less main_keeps' cost on the top hero's army into a garrison."""
+	return -_feature_idle_army(x, t, known.town_danger) - _feature_main_keeps_army(x, t, known)
+
+
+KEEP_WEIGHT = 1.0  # (main_keeps, e5 2026-11-27 03:53: 0..4 from 1; a fixed start in the arms, not learned there)
+
+
+def _top_hero(x, known):
+	"""(main_keeps) the hero of ours with the largest army at the decision (f.hero_gold), a tie to the lower token: [B, HO] 1/0."""
+	HO = c.OWN_HEROES
+	ours = x["h_present"][:, :HO] & (x["h_owner"][:, :HO] == c.OWNER_SELF)
+	gold = torch.where(ours, known.hero_gold[:, :HO], torch.full_like(known.hero_gold[:, :HO], -1.0))
+	top = torch.nn.functional.one_hot(gold.argmax(dim=1), HO).to(gold.dtype)
+	return top * ours.any(dim=1, keepdim=True).to(gold.dtype)
+
+
+def _slot_unit_gold(x, t):
+	"""Each slot of our heroes' armies [B, HO, A]: one creature's gold (cost + u), and the stack's count."""
+	HO = c.OWN_HEROES
+	cr, n = x["h_army_creature"][:, :HO], x["h_army_count"][:, :HO].clamp(min=0).float()
+	index = vocab_index(cr, c.CREATURE_VOCAB)
+	return (t.creature_cost[index] + t.creature_unit[index]) * (cr >= 0), n * (cr >= 0)
+
+
+def _feature_main_keeps_army(x, t, known):
+	"""(switch main_keeps, e5 for the user 2026-11-27 03:53) ARMY's entries from the top hero (_top_hero) into a town's
+	garrison (no garrison hero there) cost KEEP_WEIGHT x value_logit(the worth that leaves it: the stack, half of it rounded
+	up, or one creature) x (1 - the town's danger): the base's top hero put 2.8k of its army a game into garrisons, which
+	the value reads as a speed gain; that army is what meets Nullkiller2's main hero. Free under threat. [B, HD, A, HD,
+	AMOUNTS] logits, or 0 off."""
+	if not getattr(t, "main_keeps_on", False):
+		return 0.0
+	HO, TO, HD = c.OWN_HEROES, c.OWN_TOWNS, c.N_HOLDERS
+	unit, n = _slot_unit_gold(x, t)  # [B, HO, A]
+	amounts = torch.stack([n, torch.ceil(n / 2), (n > 0).float()], dim=-1)  # [B, HO, A, AMOUNTS] (ALL, HALF, ONE)
+	worth = unit.unsqueeze(-1) * amounts
+	keep = (1.0 - known.town_danger[:, :TO].clamp(0.0, 1.0)) * (own_towns(x) & (x["t_garrison_hero"][:, :TO] < 0)).float()  # [B, TO]
+	cost = KEEP_WEIGHT * value_logit(worth) * _top_hero(x, known)[:, :, None, None]  # [B, HO, A, AMOUNTS]
+	out = torch.zeros(x["g_day"].shape[0], HD, worth.shape[2], HD, worth.shape[3], device=worth.device, dtype=worth.dtype)
+	out[:, :HO, :, HO : HO + TO, :] = cost[:, :, :, None, :] * keep[:, None, None, :, None]
+	return out
+
+
+def main_keeps_drop_cost(x, t, known):
+	"""(switch main_keeps) DROP_SLOW's and DROP_FOREIGN's cost [B, HO, 2] for the top hero where the stacks go into the
+	garrison of the town it visits (h_drop_kept): KEEP_WEIGHT x value_logit(their worth) x (1 - that town's danger); 0 off."""
+	HO, TO = c.OWN_HEROES, c.OWN_TOWNS
+	if not getattr(t, "main_keeps_on", False):
+		return torch.zeros(x["g_day"].shape[0], HO, 2, device=x["g_day"].device)
+	unit, n = _slot_unit_gold(x, t)
+	worth = (x["h_drop"][:, :HO].bool().float() * (unit * n).unsqueeze(2)).sum(dim=-1)  # [B, HO, 2]
+	town = x["h_town"][:, :HO]
+	danger = known.town_danger[:, :TO].gather(1, town.clamp(0, TO - 1).long()) * (town >= 0)  # [B, HO]
+	kept = x["h_drop_kept"][:, :HO].float()
+	return KEEP_WEIGHT * value_logit(worth) * (1.0 - danger.clamp(0.0, 1.0)).unsqueeze(-1) * _top_hero(x, known).unsqueeze(-1) * kept
 
 
 def move_entry_terms(t, mover_gold, other_gold, reach, flags, ferry, fits=None):
