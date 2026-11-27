@@ -1160,8 +1160,8 @@ class CustomFeatures(nn.Module):
 		win = ft.win_chance(ratios[:, 1], ft.bounded(self.fight_sharpness, 0.5, 8.0, 4.0, CORRECTION_STEP))
 		loss = ft.expected_loss(ratios[:, 1], torch.ones_like(win))
 		obj = x["d_object"]
-		if getattr(self, "fight_measured_on", False):  # (fight_measured: the question's guards are hero-less unless a hero's or a town's)
-			heroless = (obj != ft.OBJ_HERO) & (obj != ft.OBJ_TOWN)
+		if getattr(self, "fight_measured_on", False):  # (fight_measured: a wandering monster's question only; a bank's guards as before, e5 07:22)
+			heroless = obj == ft.OBJ_MONSTER
 			win = torch.where(heroless, ft.win_chance_measured(ratios[:, 1]), win)
 			loss = torch.where(heroless, ft.expected_loss_measured(ratios[:, 1], torch.ones_like(win)), loss)
 		# A bank's reward (a mine's, a dwelling's): never a monster's question's (a join; d_object the monster, or our hero
@@ -1849,7 +1849,7 @@ class CustomFeatures(nn.Module):
 		loss, win = ft.expected_loss(ratio, has_enemy), ft.win_chance(ratio, sharpness)
 		measured = getattr(self, "fight_measured_on", False)
 		if measured:  # (fight_measured: a hero-less army as our battles measured it; an enemy hero and a town as before)
-			heroless = has_enemy & ~on_hero & ~on_town
+			heroless = has_enemy & ~on_hero & ~on_town & ~bank  # (a bank's guards as before: e5 07:22, the mask by kind)
 			loss = torch.where(heroless, ft.expected_loss_measured(ratio, has_enemy), loss)
 			win = torch.where(heroless, ft.win_chance_measured(ratio), win)
 		gain = their_gold * self.gain(self.enemy_value) + ft.experience_value(ours(x["h_exp"].clamp(min=0).float())[:, None, None], their_health, ours(f.level_gain)[:, None, None], self)
