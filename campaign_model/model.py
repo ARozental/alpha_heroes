@@ -1849,7 +1849,7 @@ class CustomFeatures(nn.Module):
 		loss, win = ft.expected_loss(ratio, has_enemy), ft.win_chance(ratio, sharpness)
 		measured = getattr(self, "fight_measured_on", False)
 		if measured:  # (fight_measured: a hero-less army as our battles measured it; an enemy hero and a town as before)
-			heroless = has_enemy & ~on_hero & ~on_town & ~bank  # (a bank's guards as before: e5 07:22, the mask by kind)
+			heroless = has_enemy & ~on_hero & ~on_town & ~bank & ~armed_here.any(dim=-1)  # (a bank's guards and a garrison as before: e5 07:22, the mask by kind; no garrison battle in the calibration)
 			loss = torch.where(heroless, ft.expected_loss_measured(ratio, has_enemy), loss)
 			win = torch.where(heroless, ft.win_chance_measured(ratio), win)
 		gain = their_gold * self.gain(self.enemy_value) + ft.experience_value(ours(x["h_exp"].clamp(min=0).float())[:, None, None], their_health, ours(f.level_gain)[:, None, None], self)

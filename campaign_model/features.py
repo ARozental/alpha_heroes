@@ -853,7 +853,9 @@ def win_chance(ratio, sharpness):
 # garrison) P(win) and a won fight's loss share as our own battles measured them (b1_work/armygap/calfight.py: the battles
 # we started, matched to the MOVE's entry, in the prior's own ratio): win = sigmoid(a + b ratio), loss = min(1, c exp(-d ratio)).
 # ALPHA_FIGHT_MEASURED "a,b,c,d" overrides (a replay's); an enemy hero and a town as before
-FIGHT_MEASURED = (1.50, 3.78, 0.29, 1.10)
+# (calfight 2026-11-27 07:28, 682 battles of every arm's full records vs NK2: P(win) from the battles the old prior gave under
+# 0.6 (n 40: a 1.311, b 3.274, a little under the pooled 1.547 / 4.211; e5's rule: the lower curve), the loss share pooled (655 won)
+FIGHT_MEASURED = (1.311, 3.274, 0.308, 1.000)
 
 
 def fight_measured_constants():
