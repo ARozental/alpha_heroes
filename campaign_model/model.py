@@ -2198,7 +2198,7 @@ class PairBias(nn.Module):
 TAKE_LEAD_MARGIN = 1.0  # (config.take_best_leads: TAKE_BEST's lead over GIVE_ALL in starting preference, at least)
 EXCHANGE_CLOSE_START = 1.6  # (END's starting preference in an EXCHANGE decision: set from a fresh model's dialogs, 2026-11-18)
 
-LEAVE_WEIGHT = 1.5  # (leave_behind: the logits a unit of value_logit(pending) costs; e5 2026-11-27: 0..4, sized by replay)
+LEAVE_WEIGHT = 2.0  # (leave_behind: the logits a unit of value_logit(pending) costs; e5 2026-11-27: 0..4; sized by lsize.py on the base's 96 day-1 rows: P(the opening AND the buy before the starter's first MOVE, a race at the first decision with each on offer) 0.208 / 0.582 / 0.860 / 0.991 at 1 / 1.5 / 2 / 3; e5 wanted about 0.8)
 FRONTIER_SHARE = 0.2  # (F1 / F2: a tile with explore >= this is frontier: 24 of a sight's 121 tiles unrevealed around it)
 PAUSE_SHARE_START = 0.75  # (arm U: pause_share_weight's start, e5 2026-11-26)
 OPENING_START = 2.0  # (opening_weight's start; e5 for the user 2026-11-24 10:06: 2, the replay's P(the opening before the first MOVE) 0.60, 25 of 36 seats; 5 was arm NCO's)
