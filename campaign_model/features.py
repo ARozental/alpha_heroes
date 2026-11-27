@@ -734,7 +734,11 @@ def town_night(x, hero_strength, manned, unmanned, stakes, decision, hero, foes,
 		q = near * torch.sigmoid(2 * (theirs - without.unsqueeze(-1)))  # [K, TO, E]
 		fpos, fstr, fpres = foes
 		match = (pos.unsqueeze(2) == fpos.unsqueeze(1)).all(dim=-1) & fpres.unsqueeze(1)  # [K, N, E]
-		q_excl = torch.where(match.unsqueeze(1), torch.zeros_like(q).unsqueeze(2), q.unsqueeze(2)).amax(dim=-1)  # [K, TO, N]
+		# (lean, b1 2026-11-27: the others' max per foe group [K, TO, E], read at each tile's foe, in place of [K, TO, N, E])
+		same = (fpos.unsqueeze(2) == fpos.unsqueeze(1)).all(dim=-1) & fpres.unsqueeze(1) & fpres.unsqueeze(2)  # [K, E, E']
+		q_group = torch.where(same.unsqueeze(1), torch.zeros_like(q).unsqueeze(2), q.unsqueeze(2)).amax(dim=-1)  # [K, TO, E]
+		first = match.float().argmax(dim=-1)  # [K, N]: a tile's (first) foe; its group is the tile's foes
+		q_excl = torch.where(match.any(dim=-1).unsqueeze(1), q_group.gather(2, first.unsqueeze(1).expand(-1, q.shape[1], -1)), q.amax(dim=-1, keepdim=True))  # [K, TO, N]
 		f_str = (match.float() * fstr.unsqueeze(1)).amax(dim=-1)  # [K, N]
 		w = torch.sigmoid(2 * (strength.gather(1, me) - f_str)) * match.any(dim=-1)  # [K, N]
 		p_out = w.unsqueeze(1) * q_excl + (1 - w.unsqueeze(1)) * p_without.unsqueeze(-1)  # [K, TO, N]
@@ -2638,6 +2642,18 @@ def town_plan_state(x, t, known):
 	visiting place's stead). None off."""
 	if not (getattr(t, "town_plan_on", False) and getattr(t, "loss_linear_on", False)):  # (it requires loss_linear: its costs are on the same scale)
 		return None
+	# (lean, b1 2026-11-27: once a forward, shared by MOVE, TRAVEL, END and the gate meeting: kept in known's instance
+	# __dict__, not its items, for this x)
+	cached = known.__dict__.get("_town_plan_state") if hasattr(known, "__dict__") else None
+	if cached is not None and cached[0] is x:
+		return cached[1]
+	st = _town_plan_state(x, t, known)
+	if hasattr(known, "__dict__"):
+		object.__setattr__(known, "_town_plan_state", (x, st))
+	return st
+
+
+def _town_plan_state(x, t, known):
 	HO, TO, W, R = c.OWN_HEROES, c.OWN_TOWNS, c.WINDOW, c.WINDOW_RADIUS
 	b = x["g_day"].shape[0]
 	heroes = torch.arange(HO, device=x["g_day"].device)
@@ -2729,33 +2745,43 @@ def town_plan_move(x, t, known):
 	slot_hero = slot_heroes(x).long()  # [B, HO]
 	ext = x["w_extra"][:, :HO] if "w_extra" in x else torch.zeros_like(slot_hero)
 	centre = torch.where((ext > 0).unsqueeze(-1), x["w_extra_pos"][:, :HO] if "w_extra_pos" in x else x["h_pos"][:, :HO], x["h_pos"][:, :HO].gather(1, slot_hero.unsqueeze(-1).expand(-1, -1, 3)))
-	offsets = torch.arange(W, device=centre.device) - R
-	tx = centre[..., 0, None, None] + offsets[None, None, None, :]  # [B, HO, 1, W]
-	ty = centre[..., 1, None, None] + offsets[None, None, :, None]  # [B, HO, W, 1]
+	b = slot_hero.shape[0]
 	tpos = x["t_pos"][:, :TO]
-	at = (tx.unsqueeze(-1) == tpos[:, None, None, None, :, 0]) & (ty.unsqueeze(-1) == tpos[:, None, None, None, :, 1]) & (centre[..., 2, None, None, None] == tpos[:, None, None, None, :, 2])  # [B, HO, W, W, TO]
 	per = lambda v: v.gather(1, slot_hero)  # noqa: E731 ([B, HO] by hero -> by slot)
 	slot_savior_cost = (cost_t.unsqueeze(-1) * is_savior).gather(2, slot_hero.unsqueeze(1).expand(-1, TO, -1)).permute(0, 2, 1)  # [B, slot, TO]: the cost this slot's hero carries as T's savior
 	slot_gate = gate.gather(2, slot_hero.unsqueeze(1).expand(-1, TO, -1)).permute(0, 2, 1)  # [B, slot, TO]
-	at_f = at.to(cost_h.dtype)
-	exempt = (at_f * slot_savior_cost[:, :, None, None, :]).sum(dim=-1)  # (its entry onto the town it saves keeps its gain)
-	gate_cost = (at_f * slot_gate[:, :, None, None, :]).sum(dim=-1)
+
+	def onto_window(pos, values, add):  # (lean, b1 2026-11-27) values [B, slot, N] at positions pos [B, N, 3] -> [B, slot, W, W]: 2-D rows (the ONNX 3-D scatter note)
+		dx = pos[:, None, :, 0] - centre[..., 0, None] + R  # [B, slot, N]
+		dy = pos[:, None, :, 1] - centre[..., 1, None] + R
+		inside = (dx >= 0) & (dx < W) & (dy >= 0) & (dy < W) & (pos[:, None, :, 2] == centre[..., 2, None])
+		index = torch.where(inside, dy * W + dx, torch.full_like(dx, W * W)).long().reshape(b * HO, -1)
+		grid = values.new_zeros(b * HO, W * W + 1)
+		grid = grid.scatter_add(1, index, values.reshape(b * HO, -1)) if add else grid.scatter(1, index, values.reshape(b * HO, -1))
+		return grid[:, : W * W].reshape(b, HO, W, W)
+
+	exempt = onto_window(tpos, slot_savior_cost, True)  # (its entry onto the town it saves keeps its gain)
+	gate_cost = onto_window(tpos, slot_gate, True)
 	sortie = 0.0
 	if getattr(t, "town_sortie_on", False):  # (town_sortie, e5 05:19: the savior's entry onto a listed foe's tile pays unit x max(p_e - p_with(S), 0) x stake in place of unit x need x stake, p_e = w x p_now without that foe + (1 - w) x p_now)
-		E = c.N_HEROES - HO
+		# (lean, b1 2026-11-27: each listed foe's tile computed once a slot [B, slot, E] and put onto the window, in place of
+		# every window tile against every foe [B, slot, W, W, E] and every town [.., TO]: the same values, the foes on one tile
+		# as one group (the strongest of them, the others' parts excluded together))
 		fpos = x["h_pos"][:, HO:]  # [B, E, 3]
 		fpres = x["h_present"][:, HO:] & (x["h_owner"][:, HO:] != c.OWNER_SELF)
-		match = (tx.unsqueeze(-1) == fpos[:, None, None, None, :, 0]) & (ty.unsqueeze(-1) == fpos[:, None, None, None, :, 1]) & (centre[..., 2, None, None, None] == fpos[:, None, None, None, :, 2]) & fpres[:, None, None, None, :]  # [B, slot, W, W, E]
-		any_match = match.any(dim=-1)
-		f_str = torch.where(match, known.hero_strength[:, None, None, None, HO:].expand_as(match.float()), torch.full_like(match.float(), -30.0)).amax(dim=-1)  # [B, slot, W, W]
+		same = (fpos.unsqueeze(2) == fpos.unsqueeze(1)).all(dim=-1) & fpres.unsqueeze(1) & fpres.unsqueeze(2)  # [B, E, E']: e' on e's tile
+		fstr = known.hero_strength[:, HO:]
+		f_str = torch.where(same, fstr.unsqueeze(1).expand_as(same.float()), torch.full_like(same.float(), -30.0)).amax(dim=-1)  # [B, E]
 		mine = known.hero_strength[:, :HO].gather(1, slot_hero)  # [B, slot]
-		w = torch.sigmoid(2 * (mine[:, :, None, None] - f_str)) * any_match
-		q = st["q_now"]  # [B, TO, E]
-		q_excl = torch.where(match.unsqueeze(4), torch.zeros_like(q)[:, None, None, None], q[:, None, None, None]).amax(dim=-1)  # [B, slot, W, W, TO]
-		p_e = w.unsqueeze(-1) * q_excl + (1 - w.unsqueeze(-1)) * st["p_now"][:, None, None, None, :]
+		w = torch.sigmoid(2 * (mine[:, :, None] - f_str[:, None, :]))  # [B, slot, E]
+		q = st["q_now"]  # [B, TO, E']
+		q_excl = torch.where(same.unsqueeze(1), torch.zeros_like(q).unsqueeze(2), q.unsqueeze(2)).amax(dim=-1)  # [B, TO, E]
+		p_e = w.unsqueeze(-1) * q_excl.permute(0, 2, 1)[:, None] + (1 - w.unsqueeze(-1)) * st["p_now"][:, None, None, :]  # [B, slot, E, TO]
 		is_sv = (cost_t.unsqueeze(-1) * is_savior > 0).gather(2, slot_hero.unsqueeze(1).expand(-1, TO, -1)).permute(0, 2, 1)  # [B, slot, TO]: this slot's hero the savior of T
-		tile_cost = (st["unit"][:, None, None, None, None] * (p_e - st["best"][:, None, None, None, :]).clamp(min=0.0) * st["stake"][:, None, None, None, :] * is_sv[:, :, None, None, :]).sum(dim=-1)
-		sortie = any_match.to(cost_h.dtype) * (per(cost_h)[:, :, None, None] - tile_cost)  # (the flat cost replaced by the entry's own on a foe's tile)
+		tile_cost = (st["unit"][:, None, None, None] * (p_e - st["best"][:, None, None, :]).clamp(min=0.0) * st["stake"][:, None, None, :] * is_sv[:, :, None, :]).sum(dim=-1)  # [B, slot, E]
+		value = (per(cost_h)[:, :, None] - tile_cost) * fpres[:, None, :]  # (an absent foe: its index sends 0 nowhere useful; masked)
+		fpos_listed = torch.where(fpres.unsqueeze(-1), fpos, torch.full_like(fpos, -(10**6)))  # (an absent foe never on the window)
+		sortie = onto_window(fpos_listed, value, False)  # (the flat cost replaced by the entry's own on a foe's tile)
 	return -per(cost_h)[:, :, None, None] + exempt - gate_cost + per(gain_h)[:, :, None, None] + sortie
 
 
