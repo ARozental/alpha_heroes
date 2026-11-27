@@ -1929,7 +1929,7 @@ class CustomFeatures(nn.Module):
 			k = windows.shape[0]
 			mover = torch.remainder(heroes, HO)
 			xk = {n: x[n].index_select(0, decision) for n in ("h_army_creature", "h_army_count")}
-			fit = ft._fits_gold(xk, self, mover[:, None].expand(k, HO), torch.arange(HO, device=mover.device)[None, :].expand(k, HO))  # [K, HO]
+			fit = ft._fits_gold(xk, self, mover[:, None].expand(k, HO), torch.arange(HO, device=mover.device)[None, :].expand(k, HO), less_kept=True)  # [K, HO]
 			fit = fit * (torch.arange(HO, device=mover.device)[None, :] != mover[:, None])
 			fits = (on_tile(x["h_pos"][:, :HO], ft.own_heroes(x)).float() * fit[:, None, None, :]).amax(dim=-1)
 		rest_prior = rest_prior + ft.move_entry_terms(self, ours(f.hero_gold), of(on_tile(x["h_pos"][:, :HO], ft.own_heroes(x)), f.hero_gold[:, :HO]), pick("w_turns"), flags, ferry_weight * pulls[..., 2], fits)  # (the collector of MOVE's prior terms: 0 with their switches off)

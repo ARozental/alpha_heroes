@@ -1655,9 +1655,11 @@ def _feature_swap_opens_hire(x, t, known):
 	return out
 
 
-def _fits_gold(x, t, giver, taker):
+def _fits_gold(x, t, giver, taker, less_kept=False):
 	"""(NCT) the gold (cost + u) of the giver hero's army that fits the taker's [B, TO] (giver, taker: hero tokens [B, TO]):
-	the stacks of a creature the taker has, and the most valuable others up to the taker's free slots."""
+	the stacks of a creature the taker has, and the most valuable others up to the taker's free slots. less_kept
+	(bring_fits, e5 2026-11-27 03:47): less the one creature a giver keeps when all of it would go (bulk_kept, as
+	multi_gain), so a one-creature scout fits 0."""
 	HO = c.OWN_HEROES
 	def slots(name, token):
 		return x[name][:, :HO].gather(1, token.clamp(0, HO - 1).long().unsqueeze(-1).expand(-1, -1, x[name].shape[-1]))
@@ -1669,7 +1671,12 @@ def _fits_gold(x, t, giver, taker):
 	free = (v_cr < 0).sum(dim=-1, keepdim=True)
 	others = present & ~same
 	rank = torch.argsort(torch.argsort(torch.where(others, -gold, torch.full_like(gold, 1e9)), dim=-1), dim=-1)
-	return (gold * (same | (others & (rank < free)))).sum(dim=-1)
+	moves = same | (others & (rank < free))
+	fit = (gold * moves).sum(dim=-1)
+	if less_kept:
+		kept = bulk_kept(g_cr, g_n, moves, t)
+		fit = fit - (kept * (t.creature_cost[index] + t.creature_unit[index]) * present).sum(dim=-1)
+	return fit.clamp(min=0.0)
 
 
 def _feature_pile_in_town(x, t):
