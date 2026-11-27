@@ -1855,7 +1855,10 @@ def _feature_hall_delay_hire(x, t):
 		return 0.0
 	price = torch.full_like(x["g_resources"][:, 6].float(), 2500.0)
 	lost = hall_delay(x, t, price)[0]
-	return t.delay_weight() * lost / price
+	# (arm PH, e5 for the user 2026-11-27 04:23, the user's 11-24 design as worded: never on day 1 (the day-1 ruling: the
+	# second hero first, the hall chain after), never for a seat with no hero of ours (it must be able to rehire))
+	heroes = (x["h_present"][:, : c.OWN_HEROES] & (x["h_owner"][:, : c.OWN_HEROES] == c.OWNER_SELF)).any(dim=1)
+	return t.delay_weight() * lost / price * (x["g_day"] > 1).float() * heroes.float()
 
 
 def _feature_spend_pause(t, pause):
@@ -2497,11 +2500,11 @@ def _feature_top_army_multi(x, t, known):
 	ggold, gunit = _stacks_gold(ucr, un, t)
 	gathered = (ggold * taken).sum(-1) - (gunit * gkept).sum(-1)  # [B, TO]
 	g1 = (ghero.clamp(0, HO - 1).long().unsqueeze(-1) == heroes).float() * (ghero >= 0).unsqueeze(-1).float()
-	out[..., c.MultiKind.GATHER] = top_after(gathered.unsqueeze(-1) * vis1 - gathered.unsqueeze(-1) * g1) * visited
+	priced = torch.zeros_like(out)  # (the terms already logits, added after out's dT in gold is priced)
+	priced[..., c.MultiKind.GATHER] = _top_logit(top_after(gathered.unsqueeze(-1) * vis1 - gathered.unsqueeze(-1) * g1)) * visited * danger  # (e5 04:23: any hero-and-town move x (1 - the town's danger), both ways)
 	bought = known["recruit_hero_worth"] if "recruit_hero_worth" in known else torch.zeros_like(gathered)
 	into_hero = top_after(bought.unsqueeze(-1) * vis1).clamp(min=0.0)
 	where = x["multi_mask"][:, :TO, c.MultiKind.RECRUIT_ALL_HERO].bool() & visited
-	priced = torch.zeros_like(out)  # (the terms already logits, added after out's dT in gold is priced)
 	priced[..., c.MultiKind.RECRUIT_ALL] = -_top_logit(into_hero) * danger * where
 	# the hero's rows (OWN_HEROES = OWN_TOWNS rows)
 	hgold, _ = _stacks_gold(x["h_army_creature"][:, :HO], x["h_army_count"][:, :HO], t)
@@ -2514,7 +2517,7 @@ def _feature_top_army_multi(x, t, known):
 		dT = top_after(-dropped[:, :, j, None] * self1)  # [B, HO]
 		factor = kept_drop[:, :, j] * hdanger + (1.0 - kept_drop[:, :, j])
 		priced[:, :HO, kind] = _top_logit(dT) * factor * ours
-	return _top_logit(out) + priced  # (out: the exchange's and GATHER's dT in gold)
+	return _top_logit(out) + priced  # (out: the exchange's dT in gold)
 
 
 def _feature_top_army_army(x, t, known):
@@ -2541,8 +2544,13 @@ def _feature_top_army_army(x, t, known):
 	logits = _top_logit(dT)
 	danger = torch.ones(b, HD, device=w.device)
 	danger[:, HO : HO + TO] = 1.0 - known.town_danger[:, :TO].clamp(0.0, 1.0)
-	from_hero = (torch.arange(HD, device=w.device) < HO).float()
-	factor = 1.0 - from_hero[None, :, None, None, None] * (1.0 - danger[:, None, None, :, None])
+	holders = torch.arange(HD, device=w.device)
+	hero, town = holders < HO, (holders >= HO) & (holders < HO + TO)
+	# (e5 04:23: any hero-and-town move, both directions, x (1 - the town's danger): defence is free both ways; danger
+	# above holds 1 - the town's danger on the town holders, 1 elsewhere)
+	to_town = (hero[:, None] & town[None, :]).float()[None, :, None, :, None]
+	from_town = (town[:, None] & hero[None, :]).float()[None, :, None, :, None]
+	factor = (1.0 - to_town - from_town) + to_town * danger[:, None, None, :, None] + from_town * danger[:, :, None, None, None]
 	return logits * factor
 
 
