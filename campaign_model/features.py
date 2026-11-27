@@ -1597,7 +1597,7 @@ def _feature_take_stronger(x, t, stronger):
 	return out
 
 
-def _feature_bring_army(t, mover_gold, other_gold, reach, flags, ferry):
+def _feature_bring_army(t, mover_gold, other_gold, reach, flags, ferry, fits=None):
 	"""(G2, switch bring_army, e5 for the user 2026-11-23 19:03) a MOVE of the weaker of two heroes of ours onto the stronger
 	one's tile reached today (w_turns 0), the pair changed since its last exchange (schema 21's TILE_PAIR_UNCHANGED off):
 	bring_weight (0..2 from 1) x value_logit(the mover's army in gold), in place of the ferry pull on that tile (ferry: its
@@ -1608,6 +1608,9 @@ def _feature_bring_army(t, mover_gold, other_gold, reach, flags, ferry):
 		return 0.0
 	on = (other_gold > mover_gold[:, None, None]) & (reach == 0) & ~bit(flags, c.TILE_PAIR_UNCHANGED)
 	bring = t.bring_weight() * value_logit(mover_gold)[:, None, None]
+	if getattr(t, "bring_fits_on", False) and fits is not None:  # (bring_fits, e5 2026-11-27 03:42: by the gold of the mover's army that FITS the hero on the tile (_fits_gold's rule), on only where some fits: a scout's leftovers that cannot move pulled it back at ~+3 after every change of the main's army, 11-24's churn)
+		on = on & (fits > 0)
+		bring = t.bring_weight() * value_logit(fits)
 	return torch.where(on, bring - ferry, torch.zeros_like(ferry))
 
 
@@ -1715,9 +1718,10 @@ def army_entry_terms(x, t, known):
 	return -_feature_idle_army(x, t, known.town_danger)
 
 
-def move_entry_terms(t, mover_gold, other_gold, reach, flags, ferry):
-	"""The collector of MOVE's prior terms (logits onto each window tile [K, W, W] or 0): G2's bring the army."""
-	return _feature_bring_army(t, mover_gold, other_gold, reach, flags, ferry)
+def move_entry_terms(t, mover_gold, other_gold, reach, flags, ferry, fits=None):
+	"""The collector of MOVE's prior terms (logits onto each window tile [K, W, W] or 0): G2's bring the army (fits: the
+	gold of the mover's army that fits the hero on each tile [K, W, W], bring_fits)."""
+	return _feature_bring_army(t, mover_gold, other_gold, reach, flags, ferry, fits)
 
 
 def _hall_need(x, t):

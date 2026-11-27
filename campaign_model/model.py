@@ -266,9 +266,10 @@ PRESETS = {
 	"h6cot": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True},  # (arm T, e5's, 2026-11-26 21:43: h6co + G1's take into the stronger at an exchange; no bring_army; Mac arms tree only)
 	"h6cof1t": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "plain_frontier_own": True, "take_stronger": True},  # (arm F1T, e5's: F1 + take_stronger; Mac arms tree only)
 	"h6cotb2": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True},  # (arm B2, e5's, 2026-11-27 03:36/03:42: h6cot with take_stronger's gain off TAKE_BEST_FAST (take_best_only) + G2's bring_army at bring_two's weight 0..4 from 2, 11-24's NCG2 on h6co; Mac arms tree only)
+	"h6cotb3": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True},  # (arm B3, e5's, 2026-11-27 03:42: B2 + pair_plain + bring_fits; Mac arms tree only)
 	"h5g": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "group_table_only": True},  # (h5 + the groups one option in the table only, if other36 picks it)
 }
-SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
+SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
 
 
 class CustomFeatures(nn.Module):
@@ -1660,7 +1661,7 @@ class CustomFeatures(nn.Module):
 		entered = (on_tile(x["t_pos"][:, :TO], own).float() * garrison[:, None, None, :]).amax(dim=-1)
 		return (met + entered) * self.gain(self.meeting_gain)
 
-	def plain_grouped(self, x, logits, obj, fights, on_tile, ours_here, legal, fight=None, explore=None):
+	def plain_grouped(self, x, logits, obj, fights, on_tile, ours_here, legal, fight=None, explore=None, flags=None):
 		"""(config.move_plain_group, e5 for the user 2026-11-23 05:1x) the MOVE prior's logits with a hero window's plain
 		tiles (no object, no fight, no hero or town of ours on it) counted together as one option: each of them less
 		log(the number of legal plain tiles in that window), so "walk to open ground" weighs what its average tile weighs
@@ -1674,6 +1675,8 @@ class CustomFeatures(nn.Module):
 			return logits
 		own_heroes = on_tile(x["h_pos"][:, :HO], x["h_present"][:, :HO] & (x["h_owner"][:, :HO] == c.OWNER_SELF)).any(dim=-1)
 		plain = (obj < 0) & ~fights & ~own_heroes & ~ours_here.any(dim=-1)
+		if getattr(self, "pair_plain_on", False) and flags is not None:  # (pair_plain, e5 2026-11-27 03:42: a hero of ours that holds what the pair's last exchange left (TILE_PAIR_UNCHANGED) is plain ground, not an option of its own: its meeting term ~0, 1.4 such walks a player-day in T. The tile's object is the hero (OBJ_HERO), so obj < 0 never takes it: added here. A town of ours on it stays out (ours_here); bring_army's pull is never on such a tile, it requires the flag off)
+			plain = plain | (own_heroes & (obj == ft.OBJ_HERO) & ft.bit(flags, c.TILE_PAIR_UNCHANGED) & ~fights & ~ours_here.any(dim=-1))
 		own_front, group_front = getattr(self, "plain_frontier_own_on", False), getattr(self, "plain_frontier_group_on", False)
 		if (own_front or group_front) and explore is not None:  # (F1 / F2, e5's arms 2026-11-26 21:32: a plain tile with land to reveal left out of the plain group)
 			frontier = plain & (explore >= FRONTIER_SHARE)
@@ -1921,7 +1924,15 @@ class CustomFeatures(nn.Module):
 
 		rest, mains_here, main, pulls = pulled(f.army_main)  # (the network's input, MOVE's features, the views: the strongest army's hero as the main)
 		rest_prior = pulled(f.main)[0] if self.main_on else rest  # (M: the MOVE prior's pulls by the new main)
-		rest_prior = rest_prior + ft.move_entry_terms(self, ours(f.hero_gold), of(on_tile(x["h_pos"][:, :HO], ft.own_heroes(x)), f.hero_gold[:, :HO]), pick("w_turns"), flags, ferry_weight * pulls[..., 2])  # (the collector of MOVE's prior terms: 0 with their switches off)
+		fits = None
+		if getattr(self, "bring_fits_on", False):  # (bring_fits: the gold of the window's hero's army that fits each hero of ours, on that hero's tile [K, W, W])
+			k = windows.shape[0]
+			mover = torch.remainder(heroes, HO)
+			xk = {n: x[n].index_select(0, decision) for n in ("h_army_creature", "h_army_count")}
+			fit = ft._fits_gold(xk, self, mover[:, None].expand(k, HO), torch.arange(HO, device=mover.device)[None, :].expand(k, HO))  # [K, HO]
+			fit = fit * (torch.arange(HO, device=mover.device)[None, :] != mover[:, None])
+			fits = (on_tile(x["h_pos"][:, :HO], ft.own_heroes(x)).float() * fit[:, None, None, :]).amax(dim=-1)
+		rest_prior = rest_prior + ft.move_entry_terms(self, ours(f.hero_gold), of(on_tile(x["h_pos"][:, :HO], ft.own_heroes(x)), f.hero_gold[:, :HO]), pick("w_turns"), flags, ferry_weight * pulls[..., 2], fits)  # (the collector of MOVE's prior terms: 0 with their switches off)
 		prior = ft.value_logit(value) + rest  # (the network's input, as before the night term)
 		value_prior = value + meeting_shift if meeting_shift is not None else value
 		logits = ft.value_logit(value_prior - danger_value + night_value) + rest_prior  # (the MOVE prior's logits: tile_prior)
@@ -1970,7 +1981,7 @@ class CustomFeatures(nn.Module):
 			dim=-1,
 		)  # CELL_FEATURES
 		return {
-			"tile_value": value, "tile_prior": self.plain_grouped(x, logits, obj, fights, on_tile, ours_here, pick("move_mask"), fight, explore=explore), "tile_prior_raw": logits, "tile_prior_view": view, "tile_night": night, "tile_shift": logits - prior, "move_features": move, "cell_features": cells, "tile_object_gold": object_gold, "tile_fight_gold": fight, "tile_fight_ratio": fight_ratio, "tile_fights": fights.float(),
+			"tile_value": value, "tile_prior": self.plain_grouped(x, logits, obj, fights, on_tile, ours_here, pick("move_mask"), fight, explore=explore, flags=flags), "tile_prior_raw": logits, "tile_prior_view": view, "tile_night": night, "tile_shift": logits - prior, "move_features": move, "cell_features": cells, "tile_object_gold": object_gold, "tile_fight_gold": fight, "tile_fight_ratio": fight_ratio, "tile_fights": fights.float(),
 			"tile_stacks": (monster | guarded).float(),  # (a wandering monster or its zone: model_v2's battle head)
 			"move_strength": ft.strength_view(torch.cat([this_hero, main_army], dim=-1)), "move_relative": relative,  # (model_v2: MOVE_STRENGTH, MOVE_RELATIVE)
 			"move_rate": rate,  # (model_v2: the MOVE pair's gain-per-movement and IRR views, MOVE_RATE)
