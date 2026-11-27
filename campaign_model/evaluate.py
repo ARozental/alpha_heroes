@@ -39,7 +39,7 @@ from . import constants as c
 from .empire import EVAL_EMPIRE, EVAL_EMPIRE_VERSION, STATUS_INGAME, STATUS_LOST, empire_value
 from .failures import NAMES as FAILURES, failure_counts, failure_modes
 from .labels import COLORS, share_at, share_table
-from .play import make_map, nk2_settings, play, time_scale, window_settings
+from .play import make_map, nk2_settings, play, time_scale, walled_in_players, window_settings
 
 EVAL_SEED = 20261027
 STATUS_WON = 2  # EPlayerStatus::WINNER
@@ -146,6 +146,15 @@ def setups(count):
 # and seed made 3 maps in 3 runs; the PC's eval maps shared no surface tile with the Mac's, so its scores were not the
 # Mac's), so every machine plays these, the Mac's set that v1-v36 were scored on
 EVAL_MAPS = Path(__file__).resolve().parent / "eval_maps"
+# (spec M, e5 2026-11-27 10:51: the kept maps' seats the generator walled in, read by play.walled_in_players at import: map
+# name -> colours; 5 blue, 6 red, 20 green, 22 blue of the 24 setups. The kept maps stay: the series stays comparable)
+WALLED_KEPT = {path.stem: tuple(walled_in_players(path)) for path in sorted(EVAL_MAPS.glob("*.vmap"))}
+
+
+def live_games(games):
+	"""The games whose OUR seat is not walled in by its kept map (WALLED_KEPT; a map not kept counts as live: make_map
+	regenerates a walled one since spec M)."""
+	return [g for g in games if str(g.get("color", "")).lower() not in WALLED_KEPT.get(str(g.get("map", "")).rsplit("/", 1)[-1], ())]
 
 
 def eval_map(seed, players, config, roads=False):
@@ -460,6 +469,9 @@ def evaluate(config, server, battle, version, epoch, stop=None, model="current",
 	}
 	if arms[0][1] == "own":  # (a split evaluation)
 		row.update(split_row(played))
+	scored = [r for r in played if r.get("arm") == "own"] if arms[0][1] == "own" else played
+	live = live_games(scored)  # (spec M: beside the score over every setup, the setups whose OUR seat is not walled in; not eval.csv columns: its header unchanged)
+	row["games_live"], row["score_live"], row["eliminated_live"] = len(live), mean([r["score"] for r in live]), sum(bool(r["eliminated"]) for r in live)
 	return row
 
 
@@ -590,7 +602,7 @@ def log(row, path, writer=None):
 		csv.writer(f).writerow([round(row[k], 5) if isinstance(row.get(k, ""), float) else row.get(k, "") for k in COLUMNS])
 	if writer is not None:
 		on_set = write_set_charts(writer, row, evals)  # (a named set's: its own charts, the old ones without its points)
-		for key in ("score_own_d7", "score_own_d14"):  # (outside COLUMNS: the csv's header unchanged)
+		for key in ("score_own_d7", "score_own_d14", "score_live", "eliminated_live"):  # (outside COLUMNS: the csv's header unchanged)
 			if isinstance(row.get(key), float) and row[key] == row[key]:
 				writer.add_scalar(f"campaign_eval/{key}", row[key], row["version"])
 		for key in COLUMNS[2:]:
@@ -612,6 +624,7 @@ def log(row, path, writer=None):
 			f"campaign eval {row['version']:4d}  OWN (its choice hidden) {row['score_own']:.3f} ± {row['score_own_se']:.3f} on {row['games_own']} games (day 7: {row.get('score_own_d7', float('nan')):.3f}, day 14: {row.get('score_own_d14', float('nan')):.3f}, day 28: {row['score_own_d28']:.3f}), eliminated {row['eliminated_own']}, won {row['won_own']}"
 			f"  FOLLOW (shown) {row['score_follow']:.3f} ± {row['score_follow_se']:.3f} on {row['games_follow']}, eliminated {row['eliminated_follow']}, won {row['won_follow']}"
 			f"  follow - own on the same setups {row['follow_minus_own']:+.3f} ± {row['follow_minus_own_se']:.3f}  OWN vs the previous OWN {row['own_vs_previous']:+.3f} ± {row['own_vs_previous_se']:.3f}"
+			f"  live seats {row.get('score_live', float('nan')):.3f} on {row.get('games_live', 0)}, eliminated {row.get('eliminated_live', 0)}"
 			f"  short {row['short']}  failed {row['failed']}  {row['seconds']:.0f}s",
 			flush=True,
 		)
@@ -620,6 +633,6 @@ def log(row, path, writer=None):
 		f"campaign eval {row['version']:4d}  SCORE {row['score']:.3f} ± {row['score_se']:.3f} (1 = an average player; Nullkiller2 elsewhere; day 28: {row['score_d28']:.3f})"
 		f"  paired: vs the previous eval {row['vs_previous']:+.3f} ± {row['vs_previous_se']:.3f}, vs the first {row['vs_first']:+.3f} ± {row['vs_first_se']:.3f}"
 		f"  Φ ours {row['phi']:.0f} vs Nullkiller2 {row['phi_nullkiller']:.0f}  heroes {row['heroes']:.2f} vs {row['heroes_nullkiller']:.2f}"
-		f"  eliminated {row['eliminated']}  short {row['short']}  failed {row['failed']}  {row['seconds']:.0f}s",
+		f"  eliminated {row['eliminated']}  live seats {row.get('score_live', float('nan')):.3f} on {row.get('games_live', 0)}, eliminated {row.get('eliminated_live', 0)}  short {row['short']}  failed {row['failed']}  {row['seconds']:.0f}s",
 		flush=True,
 	)
