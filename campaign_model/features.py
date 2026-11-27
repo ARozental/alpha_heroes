@@ -1717,13 +1717,13 @@ def multi_entry_terms(x, t, stronger, danger, known=None):
 	"""The collector of MULTI's entry terms (logits onto each entry [B, TO, N_MULTI] or 0): G1's take into the stronger hero,
 	less GI's idle drops (rows: our heroes, OWN_HEROES = OWN_TOWNS), plus NCT's town chain (known: the features, for the
 	hire's worth)."""
-	return _feature_take_stronger(x, t, stronger) - _feature_idle_drop(x, t, danger) + town_chain_terms(x, t, danger, known)
+	return _feature_take_stronger(x, t, stronger) - _feature_idle_drop(x, t, danger) + town_chain_terms(x, t, danger, known) + (_feature_top_army_multi(x, t, known) if known is not None else 0.0)
 
 
 def army_entry_terms(x, t, known):
 	"""The collector of ARMY's entry terms (logits onto each entry [B, HD, A, HD, AMOUNTS] or 0): less GI's idle moves,
 	less main_keeps' cost on the top hero's army into a garrison."""
-	return -_feature_idle_army(x, t, known.town_danger) - _feature_main_keeps_army(x, t, known)
+	return -_feature_idle_army(x, t, known.town_danger) - _feature_main_keeps_army(x, t, known) + _feature_top_army_army(x, t, known)
 
 
 KEEP_WEIGHT = 1.0  # (main_keeps, e5 2026-11-27 03:53: 0..4 from 1; a fixed start in the arms, not learned there)
@@ -1882,7 +1882,7 @@ def hall_mark(x, t):
 def recruit_entry_terms(x, t, known):
 	"""The collector of RECRUIT's entry terms (logits onto each entry [B, TO, LV, AM, TARGETS] or 0): T's take before
 	leaving, less A1's idle charge."""
-	return _feature_take_before_leaving(x, t, known.town_danger) - _feature_idle_recruit(x, t, known.town_danger)
+	return _feature_take_before_leaving(x, t, known.town_danger) - _feature_idle_recruit(x, t, known.town_danger) + _feature_top_army_recruit(x, t, known)
 
 
 def build_charges(x, t, known):
@@ -2407,3 +2407,161 @@ def danger_features(x, t, f):
 		],
 		dim=-1,
 	)
+
+TOP_ARMY = 0.5  # (top_army, e5 for the user 2026-11-27 04:02: the share of the top army's change an entry's prior logit reads)
+
+
+def _stacks_gold(creatures, counts, t):
+	"""Each stack's gold (count x (cost + u)) [..., A] and one creature's [..., A]."""
+	index = vocab_index(creatures, c.CREATURE_VOCAB)
+	unit = (t.creature_cost[index] + t.creature_unit[index]) * (creatures >= 0)
+	return counts.clamp(min=0).float() * unit, unit
+
+
+def _top_army_state(x, t):
+	"""(top_army) our heroes' armies' worth w [B, HO] (cost + u, exact counts; 0 for a slot not ours) and T, its largest [B]."""
+	HO = c.OWN_HEROES
+	ours = x["h_present"][:, :HO] & (x["h_owner"][:, :HO] == c.OWNER_SELF)
+	gold, _ = _stacks_gold(x["h_army_creature"][:, :HO], x["h_army_count"][:, :HO], t)
+	w = gold.sum(dim=-1) * ours
+	return w, w.amax(dim=1)
+
+
+def _top_logit(dT):
+	return value_logit(TOP_ARMY * dT)
+
+
+def _upper_army(x):
+	"""Each town of ours' upper army (multi_gain's: its garrison hero's when one is there, else the town's) [B, TO, A] and its
+	garrison hero's token [B, TO] (-1 none)."""
+	TO, A = c.OWN_TOWNS, c.ARMY_SLOTS
+	g = x["t_garrison_hero"][:, :TO]
+	upper = g.clamp(min=0).long().unsqueeze(-1).expand(-1, -1, A)
+	in_hero = (g >= 0).unsqueeze(-1)
+	cr = torch.where(in_hero, x["h_army_creature"].gather(1, upper), x["t_garrison_creature"][:, :TO])
+	n = torch.where(in_hero, x["h_army_count"].gather(1, upper), x["t_garrison_count"][:, :TO])
+	return cr, n, g
+
+
+def _feature_top_army_multi(x, t, known):
+	"""(switch top_army) MULTI's entries [B, TO, N_MULTI]: + value_logit(TOP_ARMY x dT), dT the change of our largest hero
+	army (_top_army_state) the entry makes. Exchange rows (x_heroes' first, second as the receiver): GIVE_ALL (the giver's
+	army VCMI's bulk move takes, less the creature it keeps), TAKE_BEST and TAKE_BEST_FAST (both armies after, x_take_*);
+	a town's row: GATHER (the upper army's stacks the bulk move takes into the visitor, a garrison hero's kept creature
+	left); RECRUIT_ALL_HERO nothing, RECRUIT_ALL (into the garrison) pays value_logit(TOP_ARMY x the top army's gain had it
+	gone into the visitor) x (1 - the town's danger) where RECRUIT_ALL_HERO is legal: where the creatures go, not whether
+	to buy (a type's offer can only fall); a hero's row: DROP_SLOW and DROP_FOREIGN (the hero less what it drops), x (1 -
+	the town's danger) where it goes into a garrison. 0 off."""
+	b = x["g_day"].shape[0]
+	HO, TO, A, M = c.OWN_HEROES, c.OWN_TOWNS, c.ARMY_SLOTS, c.N_MULTI
+	out = torch.zeros(b, TO, M, device=x["g_day"].device)
+	if not getattr(t, "top_army_on", False):
+		return out
+	w, top = _top_army_state(x, t)
+	heroes = torch.arange(HO, device=w.device)
+	danger = (1.0 - known.town_danger[:, :TO].clamp(0.0, 1.0))  # [B, TO]
+	def top_after(changes):  # changes [B, ..., HO] added to w -> dT [B, ...]
+		return (w.reshape((b,) + (1,) * (changes.dim() - 2) + (HO,)) + changes).amax(dim=-1) - top.reshape((b,) + (1,) * (changes.dim() - 2))
+	# the exchange
+	exchange = (x["g_kind"] == c.DecisionKind.EXCHANGE) & (x["x_heroes"] > 0).all(dim=1)
+	pair = (x["x_heroes"] - 1).clamp(min=0).long()  # [B, 2]
+	onehot = (pair.unsqueeze(-1) == heroes).float()  # [B, 2, HO]
+	for kind, k in ((c.MultiKind.TAKE_BEST, 0), (c.MultiKind.TAKE_BEST_FAST, 1)):
+		recv, _ = _stacks_gold(x["x_take_creature"][:, :, k, 0], x["x_take_count"][:, :, k, 0], t)
+		other, _ = _stacks_gold(x["x_take_creature"][:, :, k, 1], x["x_take_count"][:, :, k, 1], t)
+		after = torch.stack([recv.sum(-1), other.sum(-1)], dim=-1)  # [B, row, (receiver, other)]
+		now = torch.einsum("bh,bph->bp", w, onehot)  # [B, 2]
+		rows = []
+		for r in range(2):
+			change = (after[:, r, 0] - now[:, r])[:, None] * onehot[:, r] + (after[:, r, 1] - now[:, 1 - r])[:, None] * onehot[:, 1 - r]
+			rows.append(top_after(change))
+		out[:, :2, kind] = torch.stack(rows, dim=1) * exchange[:, None]
+	pc = x["h_army_creature"][:, :HO].gather(1, pair.unsqueeze(-1).expand(-1, -1, A))
+	pn = x["h_army_count"][:, :HO].gather(1, pair.unsqueeze(-1).expand(-1, -1, A))
+	giver_c, giver_n = pc.flip(1), pn.flip(1)  # [B, 2, A]: row r's giver
+	moved = bulk_moves(pc, giver_c)
+	kept = bulk_kept(giver_c, giver_n, moved, t)
+	gold, unit = _stacks_gold(giver_c, giver_n, t)
+	moves = (gold * moved).sum(-1) - (unit * kept).sum(-1)  # [B, 2]
+	give = torch.stack([top_after(moves[:, r, None] * onehot[:, r] - moves[:, r, None] * onehot[:, 1 - r]) for r in range(2)], dim=1)
+	out[:, :2, c.MultiKind.GIVE_ALL] = give * exchange[:, None]
+	# the town's rows
+	visitor = x["t_visiting"][:, :TO]
+	ours = x["h_present"][:, :HO] & (x["h_owner"][:, :HO] == c.OWNER_SELF)
+	visited = own_towns(x) & (visitor >= 0) & (visitor < HO) & ours.gather(1, visitor.clamp(0, HO - 1).long())
+	vis1 = (visitor.clamp(0, HO - 1).long().unsqueeze(-1) == heroes).float() * visited.unsqueeze(-1)  # [B, TO, HO]
+	ucr, un, ghero = _upper_army(x)
+	vcr = x["h_army_creature"][:, :HO].gather(1, visitor.clamp(0, HO - 1).long().unsqueeze(-1).expand(-1, -1, A))
+	taken = bulk_moves(vcr, ucr)
+	gkept = bulk_kept(ucr, un, taken, t) * (ghero >= 0).unsqueeze(-1).float()
+	ggold, gunit = _stacks_gold(ucr, un, t)
+	gathered = (ggold * taken).sum(-1) - (gunit * gkept).sum(-1)  # [B, TO]
+	g1 = (ghero.clamp(0, HO - 1).long().unsqueeze(-1) == heroes).float() * (ghero >= 0).unsqueeze(-1).float()
+	out[..., c.MultiKind.GATHER] = top_after(gathered.unsqueeze(-1) * vis1 - gathered.unsqueeze(-1) * g1) * visited
+	bought = known["recruit_hero_worth"] if "recruit_hero_worth" in known else torch.zeros_like(gathered)
+	into_hero = top_after(bought.unsqueeze(-1) * vis1).clamp(min=0.0)
+	where = x["multi_mask"][:, :TO, c.MultiKind.RECRUIT_ALL_HERO].bool() & visited
+	priced = torch.zeros_like(out)  # (the terms already logits, added after out's dT in gold is priced)
+	priced[..., c.MultiKind.RECRUIT_ALL] = -_top_logit(into_hero) * danger * where
+	# the hero's rows (OWN_HEROES = OWN_TOWNS rows)
+	hgold, _ = _stacks_gold(x["h_army_creature"][:, :HO], x["h_army_count"][:, :HO], t)
+	dropped = (x["h_drop"][:, :HO].bool().float() * hgold.unsqueeze(2)).sum(-1)  # [B, HO, 2]
+	self1 = torch.eye(HO, device=w.device)  # [HO(row), HO]
+	town = x["h_town"][:, :HO]
+	hdanger = (1.0 - known.town_danger[:, :TO].clamp(0.0, 1.0).gather(1, town.clamp(0, TO - 1).long()) * (town >= 0))
+	kept_drop = x["h_drop_kept"][:, :HO].float()
+	for kind, j in ((c.MultiKind.DROP_SLOW, 0), (c.MultiKind.DROP_FOREIGN, 1)):
+		dT = top_after(-dropped[:, :, j, None] * self1)  # [B, HO]
+		factor = kept_drop[:, :, j] * hdanger + (1.0 - kept_drop[:, :, j])
+		priced[:, :HO, kind] = _top_logit(dT) * factor * ours
+	return _top_logit(out) + priced  # (out: the exchange's and GATHER's dT in gold)
+
+
+def _feature_top_army_army(x, t, known):
+	"""(switch top_army) ARMY's entries [B, HD, A, HD, AMOUNTS]: + value_logit(TOP_ARMY x dT) for the amount a stack moves
+	(the whole, half rounded up, one creature) from a hero or a town's upper army to another: the hero it leaves less it, the
+	hero it joins (a town's garrison hero for a town holder) plus it; a hero's into a town's garrison x (1 - the town's
+	danger). 0 off."""
+	if not getattr(t, "top_army_on", False):
+		return 0.0
+	HO, TO, A, HD = c.OWN_HEROES, c.OWN_TOWNS, c.ARMY_SLOTS, c.N_HOLDERS
+	b = x["g_day"].shape[0]
+	w, top = _top_army_state(x, t)
+	heroes = torch.arange(HO, device=w.device)
+	ucr, un, ghero = _upper_army(x)
+	cr = torch.cat([x["h_army_creature"][:, :HO], ucr, torch.full_like(ucr[:, :1], -1)], dim=1)  # [B, HD, A]
+	n = torch.cat([x["h_army_count"][:, :HO], un, torch.zeros_like(un[:, :1])], dim=1).clamp(min=0).float()
+	_, unit = _stacks_gold(cr, n, t)
+	amount = unit.unsqueeze(-1) * torch.stack([n, torch.ceil(n / 2), (n > 0).float()], dim=-1)  # [B, HD, A, AMOUNTS]
+	hero_of = torch.cat([heroes.expand(b, HO), ghero.long(), torch.full_like(ghero[:, :1].long(), -1)], dim=1)  # [B, HD]: the hero whose army a holder is
+	one = (hero_of.unsqueeze(-1) == heroes) & (hero_of >= 0).unsqueeze(-1)  # [B, HD, HO]
+	one = one.float()
+	change = -amount[:, :, :, None, :, None] * one[:, :, None, None, None, :] + amount[:, :, :, None, :, None] * one[:, None, None, :, None, :]  # [B, HDf, A, HDg, AM, HO]
+	dT = (w[:, None, None, None, None, :] + change).amax(dim=-1) - top[:, None, None, None, None]
+	logits = _top_logit(dT)
+	danger = torch.ones(b, HD, device=w.device)
+	danger[:, HO : HO + TO] = 1.0 - known.town_danger[:, :TO].clamp(0.0, 1.0)
+	from_hero = (torch.arange(HD, device=w.device) < HO).float()
+	factor = 1.0 - from_hero[None, :, None, None, None] * (1.0 - danger[:, None, None, :, None])
+	return logits * factor
+
+
+def _feature_top_army_recruit(x, t, known):
+	"""(switch top_army) RECRUIT's garrison-target entries [B, TO, LV, AM, TARGETS] where the hero-target entry is legal and the
+	visitor's army with what it buys would raise our top army: - value_logit(TOP_ARMY x that rise) x (1 - the town's
+	danger); the hero-target entries unchanged (where the creatures go, not whether to buy: the offer can only fall). 0 off."""
+	if not getattr(t, "top_army_on", False):
+		return 0.0
+	HO, TO = c.OWN_HEROES, c.OWN_TOWNS
+	w, top = _top_army_state(x, t)
+	visitor = x["t_visiting"][:, :TO]
+	ours = x["h_present"][:, :HO] & (x["h_owner"][:, :HO] == c.OWNER_SELF)
+	visited = own_towns(x) & (visitor >= 0) & (visitor < HO) & ours.gather(1, visitor.clamp(0, HO - 1).long())
+	wv = w.gather(1, visitor.clamp(0, HO - 1).long()) * visited  # [B, TO]
+	bought = recruit_worth(x, t, known.recruit_short)  # [B, TO, LV, AM]
+	rise = (torch.maximum(top[:, None, None, None], wv[:, :, None, None] + bought) - top[:, None, None, None]) * visited[:, :, None, None]
+	legal = x["recruit_mask"][:, :TO, ..., 1].bool()
+	charge = _top_logit(rise) * (1.0 - known.town_danger[:, :TO].clamp(0.0, 1.0))[:, :, None, None] * legal
+	out = torch.zeros_like(x["recruit_mask"][:, :TO], dtype=charge.dtype)
+	out[..., 0] = -charge
+	return out
