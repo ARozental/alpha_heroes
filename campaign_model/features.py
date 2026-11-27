@@ -1847,7 +1847,7 @@ def entry_prices(x, t, cannot):
 	return build, recruit, torch.full_like(have[:, 0], 2500.0)
 
 
-def _feature_hall_delay_hire(x, t):
+def _feature_hall_delay_hire(x, t, known=None):
 	"""(R, switch hall_delay_charge, off) a hire's share of the pending hall's income it delays, in the start policy: delay_weight
 	(0..12 from 6, learnable) x lost / its price (2,500); no hero count anywhere (the user, 2026-11-23 21:10: "making the
 	alternative cost easily seeable ... is better" than punishing more heroes). The logits off a hire [B], 0 off."""
@@ -1855,10 +1855,15 @@ def _feature_hall_delay_hire(x, t):
 		return 0.0
 	price = torch.full_like(x["g_resources"][:, 6].float(), 2500.0)
 	lost = hall_delay(x, t, price)[0]
-	# (arm PH, e5 for the user 2026-11-27 04:23, the user's 11-24 design as worded: never on day 1 (the day-1 ruling: the
-	# second hero first, the hall chain after), never for a seat with no hero of ours (it must be able to rehire))
+	# (arm PH, e5 for the user 2026-11-27 04:23/04:27, the user's 11-24 design as worded, "making the alternative cost easily
+	# seeable": the cost in the hire's own gain, in gold, no weight of ours: each tavern hero's charge is value_logit(its
+	# hire_gain) - value_logit(hire_gain - lost) [B, N_TAVERN] (delay_weight unused; its parameter stays, checkpoints carry
+	# it); never on day 1 (the day-1 ruling: the second hero first, the hall chain after), never for a seat with no hero of
+	# ours (it must be able to rehire))
 	heroes = (x["h_present"][:, : c.OWN_HEROES] & (x["h_owner"][:, : c.OWN_HEROES] == c.OWNER_SELF)).any(dim=1)
-	return t.delay_weight() * lost / price * (x["g_day"] > 1).float() * heroes.float()
+	gate = (lost * (x["g_day"] > 1).float() * heroes.float())[:, None]  # [B, 1]
+	gain = known.hire_gain  # [B, N_TAVERN]
+	return value_logit(gain) - value_logit(gain - gate)
 
 
 def _feature_spend_pause(t, pause):
@@ -1915,9 +1920,11 @@ def hire_charges(x, t, known):
 	"""The collector of HIRE's entry terms (logits off each entry [B, 1, 1] or 0): N2's pause on a hire past the first scout.
 	The plain spend pause stays off HIRE (e5 for the user, 2026-11-23 18:44): hires before a second hero equal Nullkiller2's,
 	and pausing every hire cut them from 0.14 to 0.04 a player-day."""
-	paused = _feature_pause_hire(x, t, known.recruit_pause) + _feature_hall_delay_hire(x, t)
+	paused = _feature_pause_hire(x, t, known.recruit_pause)
 	paused = paused if isinstance(paused, float) else paused[:, None, None]
-	return paused - _feature_opening_order(x, t)
+	delay = _feature_hall_delay_hire(x, t, known)  # (PH: [B, N_TAVERN], per tavern hero, broadcast over the towns)
+	delay = delay if isinstance(delay, float) else delay[:, None, :]
+	return paused + delay - _feature_opening_order(x, t)
 
 
 def first_day_free(x, t):
