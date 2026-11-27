@@ -870,7 +870,7 @@ def win_chance_measured(ratio):
 
 def expected_loss_measured(ratio, has_enemy):
 	_, _, cc, d = fight_measured_constants()
-	return has_enemy * torch.clamp(cc * torch.exp(-d * ratio), max=1.0)
+	return has_enemy * torch.minimum(torch.clamp(cc * torch.exp(-d * ratio), max=1.0), torch.exp(-2 * torch.relu(ratio)))  # (never above the old formula: e5 07:38, an easy fight not priced worse than before)
 
 
 def town_take_chance(x, hero_strength, town_strength, sharpness, areas):
