@@ -127,18 +127,18 @@ def time_scale(size):
 	return side * side
 
 
-def make_map(seed, players=2, size=36, levels=2, water="random", attempts=5, cpus=""):
+def make_map(seed, players=2, size=36, levels=2, water="random", attempts=5, cpus="", roads=False):
 	"""Write a random map into the VCMI user data folder; returns (map name, template). A map where a player has no
 	starting town is generated again from the next seed (seed + 1000003 x attempt). cpus (a CPU list, Linux): the
 	generator kept on them (taskset; the same map), the pinned clients' whole list. Never ONE CPU: the generator's main
 	thread spins waiting for jobs only TBB's worker threads run, and TBB starts none on a one-CPU mask."""
 	for attempt in range(attempts):
 		this_seed = seed + 1_000_003 * attempt
-		name = f"{MAP_DIR}/s{size}-p{players}-l{levels}-{water}-{this_seed}"
+		name = f"{MAP_DIR}/s{size}-p{players}-l{levels}-{water}-{this_seed}" + ("-roads" if roads else "")  # (roads: the tool's 8th argument, the lobby's three road types; e5 / b1 2026-11-27: every generated map of ours was road-less; its own name, never over a road-less one)
 		out = USER_DIR / (name + ".vmap")
 		out.parent.mkdir(parents=True, exist_ok=True)
 		env = {**os.environ, "VCMI_USER_DIR": str(battle_play._map_builder_dir())}
-		command = [str(ROOT / "build" / "bin" / "alpha_make_random_map"), str(out), str(this_seed), str(size), str(players), str(levels), water]
+		command = [str(ROOT / "build" / "bin" / "alpha_make_random_map"), str(out), str(this_seed), str(size), str(players), str(levels), water] + (["", "roads"] if roads else [])
 		command = ["nice", "-n", "10"] + command  # (the games' own nice: e5 2026-11-20, the generator showed at nice 0 beside them; the same map)
 		if cpus and shutil.which("taskset"):  # (else it inherits the loader worker's CPUs: the trainer's, under campaign.learner_cpus)
 			command = ["taskset", "-c", str(cpus)] + command

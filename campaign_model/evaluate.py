@@ -148,9 +148,17 @@ def setups(count):
 EVAL_MAPS = Path(__file__).resolve().parent / "eval_maps"
 
 
-def eval_map(seed, players, config):
+def eval_map(seed, players, config, roads=False):
 	"""The game's map: the kept one (EVAL_MAPS, copied into VCMI's maps when missing or different there), else one
-	generated and kept on this machine."""
+	generated and kept on this machine. roads (e5 / b1 2026-11-27, Mac arms only): a map with the lobby's roads, generated
+	under its own name ("-roads"); the kept maps are road-less and VCMI's generator gives another map from the same seed, so
+	a roads arm is NOT the kept set with roads added."""
+	if roads:
+		for attempt in range(5):
+			name = f"Maps/alpha_random/s{config.eval_size}-p{players}-l{config.levels}-{config.water}-{seed + 1_000_003 * attempt}-roads"
+			if (battle_play.USER_DIR / (name + ".vmap")).exists():
+				return name
+		return make_map(seed, players, config.eval_size, config.levels, config.water, roads=True)[0]
 	for attempt in range(5):  # (make_map's next seeds when a player was left without a town)
 		name = f"Maps/alpha_random/s{config.eval_size}-p{players}-l{config.levels}-{config.water}-{seed + 1_000_003 * attempt}"
 		kept, there = EVAL_MAPS / (name.rsplit("/", 1)[-1] + ".vmap"), battle_play.USER_DIR / (name + ".vmap")
