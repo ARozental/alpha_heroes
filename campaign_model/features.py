@@ -698,7 +698,7 @@ def shelter_open(x, decision, hero):
 	return (garrison == me) | ((garrison < 0) & ((visitor < 0) | (visitor == me)))
 
 
-def town_night(x, hero_strength, manned, unmanned, stakes, decision, hero, foes, pos, last=None):
+def town_night(x, hero_strength, manned, unmanned, stakes, decision, hero, foes, pos, last=None, sortie=False):
 	"""What a hero of ours ending its day at pos [K, N, 3] (K: its decision, decision [K], and slot, hero [K]; foes enemies()
 	of the decisions) changes in our towns' expected loss tonight [K, N] (gold; above 0 it lowers it): over our towns,
 	(P(taken) as they stand - P(taken) after) x town_stakes, P the reach of the enemy heroes we see x P(it beats the
@@ -730,6 +730,15 @@ def town_night(x, hero_strength, manned, unmanned, stakes, decision, hero, foes,
 	p_now = torch.where(inside, p_with, p_without)
 	after = (pos.unsqueeze(2) == tpos.unsqueeze(1)).all(dim=-1) & shelter_open(x, decision, hero).unsqueeze(1)  # [K, N, TO]
 	p_after = torch.where(after, p_with.unsqueeze(1), p_without.unsqueeze(1))
+	if sortie:  # (town_sortie, e5 for the user 2026-11-27 05:19: an entry onto a listed foe's tile attacks it, and a win removes it: P(taken) after it w x the max over the other foes + (1 - w) x as before, w = sigmoid(2 x (our log strength - its)); the town's term charged the attack as leaving the town)
+		q = near * torch.sigmoid(2 * (theirs - without.unsqueeze(-1)))  # [K, TO, E]
+		fpos, fstr, fpres = foes
+		match = (pos.unsqueeze(2) == fpos.unsqueeze(1)).all(dim=-1) & fpres.unsqueeze(1)  # [K, N, E]
+		q_excl = torch.where(match.unsqueeze(1), torch.zeros_like(q).unsqueeze(2), q.unsqueeze(2)).amax(dim=-1)  # [K, TO, N]
+		f_str = (match.float() * fstr.unsqueeze(1)).amax(dim=-1)  # [K, N]
+		w = torch.sigmoid(2 * (strength.gather(1, me) - f_str)) * match.any(dim=-1)  # [K, N]
+		p_out = w.unsqueeze(1) * q_excl + (1 - w.unsqueeze(1)) * p_without.unsqueeze(-1)  # [K, TO, N]
+		p_after = torch.where(after, p_with.unsqueeze(1), p_out.permute(0, 2, 1))
 	own = own_towns(x)
 	stake = stakes[:, :to]
 	if last is not None:
@@ -2623,7 +2632,9 @@ def town_plan_state(x, t, known):
 			return (near * torch.sigmoid(2 * (theirs - defence.unsqueeze(-1)))).amax(dim=-1)
 		return (near.unsqueeze(2) * torch.sigmoid(2 * (theirs.unsqueeze(2) - defence.unsqueeze(-1)))).amax(dim=-1)
 
-	p_now = taken(torch.where(any_occ, log_add(m, occ), u)) * own
+	defence_now = torch.where(any_occ, log_add(m, occ), u)
+	q_now = near * torch.sigmoid(2 * (theirs - defence_now.unsqueeze(-1)))  # [B, TO, E] (town_sortie: each foe's part)
+	p_now = taken(defence_now) * own
 	occupant = ((vis.unsqueeze(-1) == heroes) & vis_ours.unsqueeze(-1)) | ((gar.unsqueeze(-1) == heroes) & gar_ours.unsqueeze(-1))  # [B, TO, HO]
 	p_with = torch.where(occupant, p_now.unsqueeze(-1), taken(log_add(log_add(m, occ).unsqueeze(-1), s.unsqueeze(1))))
 	# the town's tile in each hero's own window: legal there?
@@ -2647,7 +2658,7 @@ def town_plan_state(x, t, known):
 	meeting = legal & ~shelter & ~occupant & vis_ours.unsqueeze(-1)
 	p_sub = taken(log_add(log_add(m, sg).unsqueeze(-1), s.unsqueeze(1)))  # (the hero in the visiting place's stead, the garrison hero kept)
 	return {"p_now": p_now, "p_with": p_with, "entry": entry, "best": best, "savior": savior, "need": need, "stake": stake, "unit": unit,
-		"meeting": meeting, "p_sub": p_sub, "vis": vis, "vis_ours": vis_ours, "gar": gar, "m": m, "sg": sg, "sv": sv, "near": near, "theirs": theirs, "any_occ": any_occ, "occ": occ}
+		"meeting": meeting, "p_sub": p_sub, "q_now": q_now, "vis": vis, "vis_ours": vis_ours, "gar": gar, "m": m, "sg": sg, "sv": sv, "near": near, "theirs": theirs, "any_occ": any_occ, "occ": occ}
 
 
 def _feature_town_plan_hero(st):
@@ -2697,7 +2708,23 @@ def town_plan_move(x, t, known):
 	at_f = at.to(cost_h.dtype)
 	exempt = (at_f * slot_savior_cost[:, :, None, None, :]).sum(dim=-1)  # (its entry onto the town it saves keeps its gain)
 	gate_cost = (at_f * slot_gate[:, :, None, None, :]).sum(dim=-1)
-	return -per(cost_h)[:, :, None, None] + exempt - gate_cost + per(gain_h)[:, :, None, None]
+	sortie = 0.0
+	if getattr(t, "town_sortie_on", False):  # (town_sortie, e5 05:19: the savior's entry onto a listed foe's tile pays unit x max(p_e - p_with(S), 0) x stake in place of unit x need x stake, p_e = w x p_now without that foe + (1 - w) x p_now)
+		E = c.N_HEROES - HO
+		fpos = x["h_pos"][:, HO:]  # [B, E, 3]
+		fpres = x["h_present"][:, HO:] & (x["h_owner"][:, HO:] != c.OWNER_SELF)
+		match = (tx.unsqueeze(-1) == fpos[:, None, None, None, :, 0]) & (ty.unsqueeze(-1) == fpos[:, None, None, None, :, 1]) & (centre[..., 2, None, None, None] == fpos[:, None, None, None, :, 2]) & fpres[:, None, None, None, :]  # [B, slot, W, W, E]
+		any_match = match.any(dim=-1)
+		f_str = torch.where(match, known.hero_strength[:, None, None, None, HO:].expand_as(match.float()), torch.full_like(match.float(), -30.0)).amax(dim=-1)  # [B, slot, W, W]
+		mine = known.hero_strength[:, :HO].gather(1, slot_hero)  # [B, slot]
+		w = torch.sigmoid(2 * (mine[:, :, None, None] - f_str)) * any_match
+		q = st["q_now"]  # [B, TO, E]
+		q_excl = torch.where(match.unsqueeze(4), torch.zeros_like(q)[:, None, None, None], q[:, None, None, None]).amax(dim=-1)  # [B, slot, W, W, TO]
+		p_e = w.unsqueeze(-1) * q_excl + (1 - w.unsqueeze(-1)) * st["p_now"][:, None, None, None, :]
+		is_sv = (cost_t.unsqueeze(-1) * is_savior > 0).gather(2, slot_hero.unsqueeze(1).expand(-1, TO, -1)).permute(0, 2, 1)  # [B, slot, TO]: this slot's hero the savior of T
+		tile_cost = (st["unit"][:, None, None, None, None] * (p_e - st["best"][:, None, None, None, :]).clamp(min=0.0) * st["stake"][:, None, None, None, :] * is_sv[:, :, None, None, :]).sum(dim=-1)
+		sortie = any_match.to(cost_h.dtype) * (per(cost_h)[:, :, None, None] - tile_cost)  # (the flat cost replaced by the entry's own on a foe's tile)
+	return -per(cost_h)[:, :, None, None] + exempt - gate_cost + per(gain_h)[:, :, None, None] + sortie
 
 
 def town_plan_travel(x, t, known):
