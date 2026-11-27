@@ -9,6 +9,7 @@ value_logit maps gold to a logit for the fixed priors. The game's rules used her
 is the hit points of the creatures killed, +500 for beating a hero or taking a town (BattleResultProcessor.cpp).
 """
 import math
+import os
 
 import torch
 from torch.nn import functional as F
@@ -846,6 +847,28 @@ def expected_loss(ratio, has_enemy):
 def win_chance(ratio, sharpness):
 	"""P(we win) from the log-ratio of the strengths (ours / theirs): 1/2 when even."""
 	return torch.sigmoid(sharpness * ratio)
+
+
+# fight_measured (e5 for the user, 2026-11-27 06:28): against a HERO-LESS army (wandering monsters, a guard, a bank, a
+# garrison) P(win) and a won fight's loss share as our own battles measured them (b1_work/armygap/calfight.py: the battles
+# we started, matched to the MOVE's entry, in the prior's own ratio): win = sigmoid(a + b ratio), loss = min(1, c exp(-d ratio)).
+# ALPHA_FIGHT_MEASURED "a,b,c,d" overrides (a replay's); an enemy hero and a town as before
+FIGHT_MEASURED = (1.50, 3.78, 0.29, 1.10)
+
+
+def fight_measured_constants():
+	value = os.environ.get("ALPHA_FIGHT_MEASURED")
+	return tuple(float(v) for v in value.split(",")) if value else FIGHT_MEASURED
+
+
+def win_chance_measured(ratio):
+	a, b, _, _ = fight_measured_constants()
+	return torch.sigmoid(a + b * ratio)
+
+
+def expected_loss_measured(ratio, has_enemy):
+	_, _, cc, d = fight_measured_constants()
+	return has_enemy * torch.clamp(cc * torch.exp(-d * ratio), max=1.0)
 
 
 def town_take_chance(x, hero_strength, town_strength, sharpness, areas):

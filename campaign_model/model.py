@@ -288,7 +288,7 @@ PRESETS = {
 	"h6cok3": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True},  # (arm K3, e5's, 2026-11-27 06:17: K2 with save_past_city off, the save before the City Hall too; with ALPHA_MAP_SAVE_FIRST on in its arm; Mac arms tree only)
 	"h5g": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "group_table_only": True},  # (h5 + the groups one option in the table only, if other36 picks it)
 }
-SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits", "leave_behind", "first_day_free", "main_keeps", "top_army", "loss_linear", "town_plan", "town_sortie", "capitol_need", "save_gate", "pause_per_town", "hire_danger_free")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
+SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits", "leave_behind", "first_day_free", "main_keeps", "top_army", "loss_linear", "town_plan", "town_sortie", "capitol_need", "save_gate", "pause_per_town", "hire_danger_free", "fight_measured")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
 
 
 class CustomFeatures(nn.Module):
@@ -1160,6 +1160,10 @@ class CustomFeatures(nn.Module):
 		win = ft.win_chance(ratios[:, 1], ft.bounded(self.fight_sharpness, 0.5, 8.0, 4.0, CORRECTION_STEP))
 		loss = ft.expected_loss(ratios[:, 1], torch.ones_like(win))
 		obj = x["d_object"]
+		if getattr(self, "fight_measured_on", False):  # (fight_measured: the question's guards are hero-less unless a hero's or a town's)
+			heroless = (obj != ft.OBJ_HERO) & (obj != ft.OBJ_TOWN)
+			win = torch.where(heroless, ft.win_chance_measured(ratios[:, 1]), win)
+			loss = torch.where(heroless, ft.expected_loss_measured(ratios[:, 1], torch.ones_like(win)), loss)
 		# A bank's reward (a mine's, a dwelling's): never a monster's question's (a join; d_object the monster, or our hero
 		# itself on a step into its zone, or a town: object_gold of a hero was -760, a fake loss on 41 of 69 questions)
 		holds = (obj >= 0) & (obj != ft.OBJ_MONSTER) & (obj != ft.OBJ_HERO) & (obj != ft.OBJ_TOWN) & ~x["o_join"].any(dim=-1)
@@ -1843,6 +1847,11 @@ class CustomFeatures(nn.Module):
 		# The fight's expected return (gold): win it and gain its experience and the enemy's loss, minus what it costs
 		sharpness = ft.bounded(self.fight_sharpness, 0.5, 8.0, 4.0, CORRECTION_STEP)
 		loss, win = ft.expected_loss(ratio, has_enemy), ft.win_chance(ratio, sharpness)
+		measured = getattr(self, "fight_measured_on", False)
+		if measured:  # (fight_measured: a hero-less army as our battles measured it; an enemy hero and a town as before)
+			heroless = has_enemy & ~on_hero & ~on_town
+			loss = torch.where(heroless, ft.expected_loss_measured(ratio, has_enemy), loss)
+			win = torch.where(heroless, ft.win_chance_measured(ratio), win)
 		gain = their_gold * self.gain(self.enemy_value) + ft.experience_value(ours(x["h_exp"].clamp(min=0).float())[:, None, None], their_health, ours(f.level_gain)[:, None, None], self)
 		# What a lost battle takes besides the army: the hero's worth (a fresh one's HERO_BASE and what it has gained since)
 		# and the rest of a hire's price (a fresh hero's loss: a hire's 2,500, as before skills were priced)
@@ -1872,6 +1881,8 @@ class CustomFeatures(nn.Module):
 		unseen = guarded & ~ft.next_to_monster(monster)
 		unseen_ratio = ft.window_worst(ratio, monster, UNSEEN_GUARD_RATIO)
 		unseen_loss, unseen_win = ft.expected_loss(unseen_ratio, unseen), ft.win_chance(unseen_ratio, sharpness)
+		if measured:  # (an unseen guard is a monster: hero-less)
+			unseen_loss, unseen_win = ft.expected_loss_measured(unseen_ratio, unseen), ft.win_chance_measured(unseen_ratio)
 		fight_ratio = torch.where(unseen, unseen_ratio, fight_ratio)
 		fight = torch.where(unseen, ft.fight_return(unseen_win, unseen_loss, ours(f.hero_gold)[:, None, None], hero[:, None, None], 0.0), fight)
 		loss, win = torch.where(unseen, unseen_loss, loss), torch.where(unseen, unseen_win, win)
@@ -2063,6 +2074,7 @@ class CustomFeatures(nn.Module):
 		)  # CELL_FEATURES
 		return {
 			"tile_value": value, "tile_prior": self.plain_grouped(x, logits, obj, fights, on_tile, ours_here, pick("move_mask"), fight, explore=explore, flags=flags), "tile_prior_raw": logits, "tile_prior_view": view, "tile_night": night, "tile_shift": logits - prior, "move_features": move, "cell_features": cells, "tile_object_gold": object_gold, "tile_fight_gold": fight, "tile_fight_ratio": fight_ratio, "tile_fights": fights.float(),
+			"tile_fight_win": win, "tile_fight_loss": loss, "tile_fight_behind": behind,  # (readings: the fight's parts as the prior prices them, e5 11-27 07:03)
 			"tile_stacks": (monster | guarded).float(),  # (a wandering monster or its zone: model_v2's battle head)
 			"move_strength": ft.strength_view(torch.cat([this_hero, main_army], dim=-1)), "move_relative": relative,  # (model_v2: MOVE_STRENGTH, MOVE_RELATIVE)
 			"move_rate": rate,  # (model_v2: the MOVE pair's gain-per-movement and IRR views, MOVE_RATE)
