@@ -1223,13 +1223,26 @@ CRITIC_OOM_FLOOR = 64  # the critic's steps halve on running out of the GPU's me
 CRITIC_PREPASS_CHUNKS = 2  # (was 4: 512 rows a call asked one 6.3-6.5 GiB block, more than the card had free beside the step graph's pool from each process's second update, joint9 v13 x8, 2026-11-18; 256 rows ~3.3 GiB, halved on running out: critic_states) # the prepass's chunks the critic's trunk takes at once (eager: its cost was its launches, 3x the policy's prepass at 128 rows a call, joint9's first updates)
 
 
+def out_of_memory(error):
+	"""Whether a RuntimeError is the GPU's memory running out. CUDA raises torch.OutOfMemoryError; Apple's GPU a plain
+	RuntimeError "MPS backend out of memory" (e5 2026-11-28: joint10c's first update on the Mac died in critic_day_starts,
+	the halving below never tried). Empties Apple's cache when it is (it keeps blocks of every size it saw)."""
+	if not (isinstance(error, torch.OutOfMemoryError) or "out of memory" in str(error)):
+		return False
+	if torch.backends.mps.is_available():
+		torch.mps.empty_cache()
+	return True
+
+
 def trunk_in_halves(critic, inputs, oom=None, floor=None):
 	"""critic.trunk(inputs) (no gradient: the caller's); out of the GPU's memory, the cache emptied and the rows in two
 	halves, each again, down to `floor` rows (CRITIC_OOM_FLOOR), their outputs joined (oom["retries"] counted)."""
 	floor = CRITIC_OOM_FLOOR if floor is None else floor
 	try:
 		return critic.trunk(inputs)
-	except torch.OutOfMemoryError:
+	except RuntimeError as error:
+		if not out_of_memory(error):
+			raise
 		if torch.cuda.is_available():
 			torch.cuda.empty_cache()
 		n = next(iter(inputs.values())).shape[0]
@@ -1253,7 +1266,9 @@ def critic_states(cm, pending, hidden_all, link_all, phi_all, oom=None):
 		with torch.no_grad():
 			link, hidden, phi = cm.trunk(inputs)
 		hidden_all[index], link_all[index], phi_all[index] = hidden.float(), link.float(), phi.float()
-	except torch.OutOfMemoryError:
+	except RuntimeError as error:
+		if not out_of_memory(error):
+			raise
 		inputs = link = hidden = phi = None
 		if torch.cuda.is_available():
 			torch.cuda.empty_cache()

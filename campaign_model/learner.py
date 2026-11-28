@@ -5167,7 +5167,7 @@ CRITIC_LINE = (  # (the log's "campaign critic:" line; _raw: the cross-entropy b
 	"link_loss", "policy", "last_kl", "kl_target",
 )
 CRITIC_HELDOUT_ROWS = 1024  # the held-out tenth of the NK2 pool's rows read an update (no gradient): critic_unexplained_pool_heldout
-CRITIC_DAY_START_BATCH = 256  # (was 64: ~80 eager trunk calls an update under the model lock; 512 would ask the 6.5 GiB block that failed joint9 v13: 256 as the prepass, ~3.3 GiB)
+CRITIC_DAY_START_BATCH = int(os.environ.get("ALPHA_DAY_START_BATCH", "") or 256)  # (the env: the Mac's, e5 2026-11-28; unset 256)  # (was 64: ~80 eager trunk calls an update under the model lock; 512 would ask the 6.5 GiB block that failed joint9 v13: 256 as the prepass, ~3.3 GiB)
 
 
 DAY_STARTS_WIRE = True  # (critic_day_starts on CUDA: the wire bytes, converted on the card)
