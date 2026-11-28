@@ -62,6 +62,7 @@ from .labeler import Labeler
 from .model import build_model
 from .play import choice_hidden
 from .records import NO_EFFECT, TEACHER, decode_fields, decode_inputs
+from .train import out_of_memory as is_out_of_memory
 from .train import GRAD_GROUPS, HEAD_SCALE_RAMP, _prefetched, keeps_cache, fit_moments, load_optimizer, make_optimizer, migrate_subtypes, model_kwargs, pooled_evidence, ppo_update, segment_shrinkage, usable
 
 TYPES = [a.name.lower() for a in c.ActionType]
@@ -1607,7 +1608,9 @@ class CampaignLearner:
 			with self.model_lock, CampaignLearner._credit_critic(self):  # (joint_mix: the critic's running average serves the credit)
 				try:
 					metrics, self.lr_scale = ppo_update(self.model, self.optimizer, decisions, targets, returns, replace(self.config, nk2_gather_weight=gather_weight, target_kl=self.config.target_kl * valve_k, **({"value_weight": 0.0, "privileged_critic": False} if getattr(self, "critic", None) is not None else {}), **({"passes": 0} if getattr(self.config, "stage", "joint") == "critic_own" else {})), critic=self._critic_batch(critic_parts, critic_rows) if getattr(self, "critic", None) is not None else None, device=self.device, lr_scale=self.lr_scale, weights=self.labels.weights, advantages=advantages, growth=growth, labels=labels, end=end, foresight=foresight, growth_real=np.concatenate(growth_real), daily_real=(np.concatenate(daily_t), np.concatenate(daily_z)) if daily_t else None, belly_value=self.belly_rule.belly if getattr(self, "belly_rule", None) is not None else None, attributed=attributed, teacher=self.teacher, teacher_weight=self.loss_weights()["teacher"], share_trust=CampaignLearner.credit_trust(self), growth_trust=self.grade_trust().get("G7", 0.0), teacher_sets=sets, loss_weights=self.loss_weights() if getattr(self.config, "loss_shares", False) else None, head_scale=self._head_scale() if getattr(self.config, "head_scale", False) else None, measure_noise=bool(self.config.noise_every) and self.version % self.config.noise_every == 0, streams=(np.concatenate(streams[0]), np.concatenate(streams[1])), clips=self.grad_clips if self.config.grad_clip_by_group else None, privileged={name: np.concatenate([part[name] for part in privileged]) for name in privileged[0]} if privileged else None, hidden=np.concatenate(hidden) if hidden else None, segment_k=self.segment_k if getattr(self.config, "credit_segments", False) else None, credit_gate=(getattr(self.config, "credit_horizons", False) or getattr(self.config, "credit_belly", False)) and getattr(self, "policy_updates", 0) == 0)
-				except torch.OutOfMemoryError as error:  # (handled below, once the error's frames, and their tensors, are gone)
+				except RuntimeError as error:  # (handled below, once the error's frames, and their tensors, are gone)
+					if not is_out_of_memory(error):  # (Apple's GPU raises a plain RuntimeError: train.out_of_memory, e5 2026-11-28)
+						raise
 					import traceback
 
 					where = " < ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(traceback.extract_tb(error.__traceback__)[-5:]))
@@ -3630,7 +3633,9 @@ class CampaignLearner:
 		try:
 			try:
 				metrics = train_critic(self.critic, crit, self.config, none, *([None] * 12), lambda chunks: iter(()), None, self.device, head_scale=scale, marks=mark)
-			except torch.OutOfMemoryError as first:
+			except RuntimeError as first:
+				if not is_out_of_memory(first):  # (Apple's GPU raises a plain RuntimeError: train.out_of_memory, e5 2026-11-28)
+					raise
 				if getattr(self.config, "stage", "joint") != "joint_mix":
 					raise
 				# (joint_mix, e5 2026-11-24 12:00, "an out-of-memory halves, never drops": every recorded graph let go, the
@@ -3648,7 +3653,9 @@ class CampaignLearner:
 			if mix_line is not None:  # (stage 3: the take's line, the held-outs against their baselines, the hold rule)
 				print(f"campaign: stage critic_mix take (version {self.version + 1}): {mix_line}", flush=True)
 				CampaignLearner._mix_readings(self, metrics)
-		except torch.OutOfMemoryError as error:  # (its rows were taken: used once, never again)
+		except RuntimeError as error:  # (its rows were taken: used once, never again)
+			if not is_out_of_memory(error):  # (Apple's GPU raises a plain RuntimeError: train.out_of_memory, e5 2026-11-28)
+				raise
 			card.stop()
 			torch.cuda.empty_cache()
 			print(f"campaign critic update {self.version + 1}: out of GPU memory, its {len(groups)} game-days dropped: {str(error)[:300]}", flush=True)
