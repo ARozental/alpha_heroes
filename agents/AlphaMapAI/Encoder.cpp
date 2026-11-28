@@ -134,6 +134,20 @@ bool unseenExitsShown()
 	return shown;
 }
 
+// ALPHA_MAP_SAVE_FIRST (e5 / b1 2026-11-27, arm K3): "1" offers the hall target's SAVE entry in place of its build by trades
+// where the hall is short of GOLD alone (every other resource of its cost at hand): the City Hall stalled 8 to 12 days a
+// game with the gold 3 days away, and the save, offered only past our trades, was never on offer in that band. Unset or
+// anything else: as before, bit for bit
+bool saveFirst()
+{
+	static const bool on = []
+	{
+		const char * value = std::getenv("ALPHA_MAP_SAVE_FIRST");
+		return value && std::string(value) == "1";
+	}();
+	return on;
+}
+
 // B1b's rules (AlphaMapAI::emptyVisit), each its own bit of ALPHA_MAP_EMPTY_VISITS (all of them unless set; 0 none), so
 // one can be turned off without a build if a diagnosis asks
 constexpr int EMPTY_REWARDABLE = 1; // (a rewardable object, its rule public or the object scouted)
@@ -446,8 +460,14 @@ int AlphaMapAI::owner(PlayerColor color) const
 	return OWNER_SELF + 1 + (color.getNum() - playerID.getNum() - 1 + PlayerColor::PLAYER_LIMIT_I) % PlayerColor::PLAYER_LIMIT_I;
 }
 
-Decision AlphaMapAI::encode(DecisionKind kind, ObjectInstanceID exchangeFirst, ObjectInstanceID exchangeSecond)
+Decision AlphaMapAI::encode(DecisionKind kind, ObjectInstanceID exchangeFirst, ObjectInstanceID exchangeSecond, bool light)
 {
+	// (b1 2026-11-28, crash code 139 and the malloc aborts: two encodes at once raced on revealChecked, a member map this function
+	// clears and fills: the turn task's exchange (makeTurn -> execute -> openingHire -> exchange, 650a942) against a level-up
+	// answered by runAsync (heroGotLevel -> levelUpQuestion). 9 of 9 crash reports with the fault in that map had the other
+	// thread inside encode. One encode at a time; a function static, so AlphaMapAI's layout (every object's) is unchanged)
+	static std::recursive_mutex encodeLock;
+	std::scoped_lock encodeGuard(encodeLock);
 	Decision decision;
 	decision.kind = kind;
 	decision.inputs.at(In::g_kind) = static_cast<int>(kind);
@@ -499,12 +519,18 @@ Decision AlphaMapAI::encode(DecisionKind kind, ObjectInstanceID exchangeFirst, O
 
 	PathfinderCache paths(cb.get(), PathfinderOptions(*cb));
 	revealChecked.clear();
-	encodeGlobal(decision);
-	encodeTowns(decision);
-	encodeHeroes(decision, paths);
-	encodeWindows(decision, paths);
-	encodeMap(decision, ours);
-	encodeTiles(decision);
+	if(!light) // (a light decision: only what matching needs, AlphaMapAI.h encode)
+	{
+		encodeGlobal(decision);
+		encodeTowns(decision);
+		encodeHeroes(decision, paths);
+	}
+	encodeWindows(decision, paths, light);
+	if(!light)
+	{
+		encodeMap(decision, ours);
+		encodeTiles(decision);
+	}
 	if(kind == DecisionKind::TURN)
 	{
 		encodeTurnActions(decision, paths);
@@ -857,7 +883,7 @@ void AlphaMapAI::encodeHeroes(Decision & decision, PathfinderCache & paths)
 	}
 }
 
-void AlphaMapAI::encodeWindows(Decision & decision, PathfinderCache & paths)
+void AlphaMapAI::encodeWindows(Decision & decision, PathfinderCache & paths, bool light)
 {
 	auto & in = decision.inputs;
 	const bool turn = decision.kind == DecisionKind::TURN;
@@ -881,10 +907,24 @@ void AlphaMapAI::encodeWindows(Decision & decision, PathfinderCache & paths)
 				int64_t flags = TILE_ON_MAP;
 				if(!cb->isVisible(pos))
 				{
-					in.at(In::w_flags, slot, row, column) = flags;
+					if(!light)
+						in.at(In::w_flags, slot, row, column) = flags;
 					continue;
 				}
 				flags |= TILE_REVEALED;
+				const auto * node = info.getPathInfo(pos);
+				if(light) // (MOVE's mask alone: the matching's; encode's light)
+				{
+					if(node && node->reachable())
+					{
+						if(canMove && pos == standing && revisitUseful(h))
+							in.at(In::move_mask, slot, row, column) = 1;
+						if(canMove && node->turns == 0 && pos != standing && node->action != EPathNodeAction::UNKNOWN
+							&& std::none_of(earlier.begin(), earlier.end(), [&](const int3 & c) { return inside(pos, c); }))
+							in.at(In::move_mask, slot, row, column) = 1;
+					}
+					continue;
+				}
 				const auto * tile = cb->getTile(pos, false);
 				in.at(In::w_terrain, slot, row, column) = tile->getTerrainID().getNum();
 				in.at(In::w_road, slot, row, column) = tile->getRoadID().getNum();
@@ -918,7 +958,6 @@ void AlphaMapAI::encodeWindows(Decision & decision, PathfinderCache & paths)
 						}
 				}
 				in.at(In::w_flags, slot, row, column) = flags;
-				const auto * node = info.getPathInfo(pos);
 				if(node && node->reachable())
 				{
 					in.at(In::w_turns, slot, row, column) = node->turns;
@@ -961,7 +1000,7 @@ void AlphaMapAI::encodeWindows(Decision & decision, PathfinderCache & paths)
 			continue;
 		const auto center = h->visitablePos();
 		const auto info = paths.getPathsInfo(h);
-		const bool canMove = turn && !h->isGarrisoned();
+		const bool canMove = turn && (!h->isGarrisoned() || (opening && !teacher && garrisonCanLeave(h))); // (ALPHA_MAP_OPENING: the swap first)
 		decision.windowHero[i] = i;
 		fill(i, h, center, *info, canMove, {});
 		if(!canMove || furtherWindowsAllowed() <= 0)
@@ -1541,7 +1580,7 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 	for(int i = 0; i < OWN_HEROES; ++i)
 	{
 		const auto * h = cb->getHero(decision.heroes[i]);
-		if(decision.heroes[i] == ObjectInstanceID() || !h || h->isGarrisoned())
+		if(decision.heroes[i] == ObjectInstanceID() || !h || (h->isGarrisoned() && !(opening && !teacher && garrisonCanLeave(h))))
 			continue;
 		bool canMove = false;
 		for(int w = 0; w < OWN_HEROES && !canMove; ++w)
@@ -1605,12 +1644,20 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 		const auto * town = cb->getTown(decision.towns[t]);
 		if(decision.towns[t] == ObjectInstanceID() || !town)
 			continue;
+		// Batch 2 (e5 for the user, 2026-11-23): the hall chain's target; a town that saved today gets no BUILD or RECRUIT
+		// entries until tomorrow
+		const BuildingID hall = hallNext(town);
+		if(hall != BuildingID::NONE && hall.getNum() >= 0 && hall.getNum() < N_BUILDINGS)
+			in.at(In::hall_next, t, hall.getNum()) = 1;
+		const bool saving = savingToday.count(town->id) > 0;
+		if(saving)
+			in.at(In::t_saving, t) = 1;
 		// BUILD: the server's rules (CGameHandler::buildStructure): canBuildStructure for normal buildings; automatic and
 		// special ones are never built by hand; the grail's needs a visiting hero with the grail (canBuildStructure
 		// does not check that). One short of resources only is built too when our market's trades of what it leaves
 		// over cover the rest (tradesFor; the entry's d: payByTrades first; the user, 2026-11-04: build+trade, no amount
 		// for the model to set), still build_short: the model's prior prices the trades
-		for(int b = 0; b < N_BUILDINGS; ++b)
+		for(int b = 0; !saving && b < N_BUILDINGS; ++b)
 		{
 			// (BUILD's SHIP is a boat, below, by the boat's own rules: VCMI's building 20, "ship" (buildingsLibrary.json),
 			// is a hidden building of no cost that canBuildStructure allows whenever the shipyard stands, and its entry
@@ -1632,16 +1679,33 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 			else if(mode == CBuilding::BUILD_NORMAL && state == EBuildingState::NO_RESOURCES)
 			{
 				in.at(In::build_short, t, b) = 1; // the engine's word: buildable but for resources
-				if(tradesFor(market, found->second->resources, resources, prices))
+				const auto & cost = found->second->resources;
+				bool goldOnly = true; // (short of gold alone: every other resource of its cost at hand)
+				for(int r = 0; r < N_RESOURCES; ++r)
+					if(r != EGameResID::GOLD && cost[GameResID(r)] > resources[GameResID(r)])
+						goldOnly = false;
+				if(saveFirst() && hall.getNum() == b && goldOnly) // (ALPHA_MAP_SAVE_FIRST: the save in place of the build by trades)
+				{
+					in.at(In::build_mask, t, b) = 1;
+					in.at(In::build_save, t, b) = 1;
+					decision.entries[static_cast<int>(ActionType::BUILD)][t * N_BUILDINGS + b] = Entry{town->id, {}, b, 0, 0, 2};
+				}
+				else if(tradesFor(market, found->second->resources, resources, prices))
 				{
 					in.at(In::build_mask, t, b) = 1;
 					decision.entries[static_cast<int>(ActionType::BUILD)][t * N_BUILDINGS + b] = Entry{town->id, {}, b, 0, 0, 1};
+				}
+				else if(hall.getNum() == b) // (batch 2: the hall target past our trades: a save, d 2)
+				{
+					in.at(In::build_mask, t, b) = 1;
+					in.at(In::build_save, t, b) = 1;
+					decision.entries[static_cast<int>(ActionType::BUILD)][t * N_BUILDINGS + b] = Entry{town->id, {}, b, 0, 0, 2};
 				}
 			}
 		}
 		// A boat at the town's shipyard (the user, 2026-11-04: another thing to build where the town can), BUILD's SHIP
 		// entry: the shipyard built, its water free (IShipyard::shipyardStatus), its price ours (getBoatCost)
-		if(const auto * yard = dynamic_cast<const IShipyard *>(town); yard && town->hasBuilt(BuildingID::SHIPYARD) && BuildingID::SHIP < N_BUILDINGS)
+		if(const auto * yard = dynamic_cast<const IShipyard *>(town); !saving && yard && town->hasBuilt(BuildingID::SHIPYARD) && BuildingID::SHIP < N_BUILDINGS)
 		{
 			TResources price;
 			yard->getBoatCost(price);
@@ -1655,7 +1719,7 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 		// it, the model's choice (2026-10-28, the user: "buy and give it to the hero" in one decision, not two)
 		const CGHeroInstance * visitor = town->getVisitingHero();
 		const std::array<const CArmedInstance *, N_RECRUIT_TARGETS> into = {town->getUpperArmy(), visitor && visitor->tempOwner == playerID ? visitor : nullptr};
-		for(int level = 0; level < std::min<int>(town->creatures.size(), N_LEVELS); ++level)
+		for(int level = 0; level < std::min<int>(town->creatures.size(), N_LEVELS); ++level) // (a saving town recruits still: the save blocks its BUILD only, e5 for the user 2026-11-23 10:2x; the model's switch save_blocks_recruit blocks them on its side)
 		{
 			const auto & [count, ids] = town->creatures[level];
 			if(ids.empty() || count <= 0)
@@ -1701,7 +1765,11 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 		}
 		// HIRE
 		const auto & gameSettings = cb->getSettings();
-		if(town->hasBuilt(BuildingID::TAVERN) && !town->getVisitingHero() && gold >= GameConstants::HERO_GOLD_COST
+		// (ALPHA_MAP_OPENING: also with our hero visiting, the garrison-hero slot free and the swap legal: GARRISON_SWAP's
+		// own rule; the entry's d = 1, openingHire. Never in a teacher game)
+		const auto * openingVisitor = opening && !teacher ? town->getVisitingHero() : nullptr;
+		const bool inTown = openingVisitor && openingVisitor->tempOwner == playerID && !town->getGarrisonHero() && openingVisitor->canBeMergedWith(*town);
+		if(town->hasBuilt(BuildingID::TAVERN) && (!town->getVisitingHero() || inTown) && gold >= GameConstants::HERO_GOLD_COST
 			&& cb->howManyHeroes(false) < gameSettings.getInteger(EGameSettings::HEROES_PER_PLAYER_ON_MAP_CAP)
 			&& cb->howManyHeroes(true) < gameSettings.getInteger(EGameSettings::HEROES_PER_PLAYER_TOTAL_CAP))
 		{
@@ -1709,7 +1777,7 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 			for(int s = 0; s < std::min<int>(heroes.size(), N_TAVERN); ++s)
 			{
 				in.at(In::hire_mask, t, s) = 1;
-				decision.entries[static_cast<int>(ActionType::HIRE)][t * N_TAVERN + s] = Entry{town->id, heroes[s]->id, s};
+				decision.entries[static_cast<int>(ActionType::HIRE)][t * N_TAVERN + s] = Entry{town->id, heroes[s]->id, s, 0, 0, inTown ? 1 : 0};
 			}
 		}
 	}
@@ -1989,4 +2057,59 @@ void AlphaMapAI::encodeQuestionGuards(Decision & decision, const std::string & t
 			in.at(In::d_guard_creature, i) = stack->getId().getNum();
 			in.at(In::d_guard_count, i++) = static_cast<int>(stack->getQuantityID());
 		}
+}
+
+
+BuildingID AlphaMapAI::hallNext(const CGTownInstance * town) const
+{
+	// Batch 2 (e5 for the user, 2026-11-23): the first of Town Hall, City Hall, Capitol not built; while its prerequisites
+	// are missing (PREREQUIRES), the cheapest missing one at the market's resource values (NK2's BuildAnalyzer walk,
+	// getFulfillmentCandidates), down to a building that is allowed, short of resources or built today's limit away; none
+	// when the chain is done or blocked otherwise (a Capitol elsewhere, forbidden)
+	BuildingID target;
+	for(const auto hall : {BuildingID::TOWN_HALL, BuildingID::CITY_HALL, BuildingID::CAPITOL})
+		if(!town->hasBuilt(hall))
+		{
+			target = hall;
+			break;
+		}
+	for(int depth = 0; target != BuildingID::NONE && depth < 8; ++depth)
+	{
+		if(!town->getTown()->buildings.count(target))
+			return BuildingID::NONE;
+		const auto state = cb->canBuildStructure(town, target);
+		if(state == EBuildingState::ALLOWED || state == EBuildingState::NO_RESOURCES || state == EBuildingState::CANT_BUILD_TODAY)
+			return target;
+		if(state != EBuildingState::PREREQUIRES)
+			return BuildingID::NONE;
+		const auto missing = town->genBuildingRequirements(target, false).getFulfillmentCandidates([&](const BuildingID & id) -> bool { return town->hasBuilt(id); });
+		BuildingID cheapest;
+		int64_t best = std::numeric_limits<int64_t>::max();
+		for(const auto & id : missing)
+		{
+			const auto found = town->getTown()->buildings.find(id);
+			if(found == town->getTown()->buildings.end())
+				continue;
+			const int64_t value = found->second->resources.marketValue();
+			if(value < best)
+			{
+				best = value;
+				cheapest = id;
+			}
+		}
+		target = cheapest;
+	}
+	return BuildingID::NONE;
+}
+
+bool AlphaMapAI::garrisonCanLeave(const CGHeroInstance * hero) const
+{
+	// (ALPHA_MAP_OPENING) a hero of ours in a town's garrison slot may leave it as GARRISON_SWAP allows: out (below the cap of
+	// heroes on the map) with the visiting place empty, or swapped with our hero visiting
+	const auto * town = hero ? hero->getVisitedTown() : nullptr;
+	if(!town || town->tempOwner != playerID || town->getGarrisonHero() != hero)
+		return false;
+	const auto * visitor = town->getVisitingHero();
+	const int cap = cb->getSettings().getInteger(EGameSettings::HEROES_PER_PLAYER_ON_MAP_CAP);
+	return visitor ? visitor->tempOwner == playerID : cb->howManyHeroes(false) < cap;
 }

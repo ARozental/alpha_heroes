@@ -247,6 +247,10 @@ INPUTS = (
 	_i("m_empty", (MO,), "bit h: a visit by our hero token h would give nothing, by what we know (AlphaMapAI::emptyVisit, B1b; TILE_EMPTY_FOR_HERO's in the windows)"),
 	# Schema 21 (2026-11-14; at the end, older records read as 0: no exchange of the pair today)
 	_i("x_pair_today", (2,), "an exchange of two heroes of ours: this pair has ended one exchange today (0/1), two or more (0/1); 0 at a turn decision"),
+	# Schema 22 (batch 2, e5 for the user 2026-11-23; at the end, older records read as 0: no hall target, no save entry, no town saving)
+	_m("hall_next", (TO, c.N_BUILDINGS), "each town of ours' hall chain target: the first of Town Hall, City Hall, Capitol not built, else (its prerequisites missing) the cheapest missing prerequisite, down to one that is allowed or short of resources (AlphaMapAI::hallNext, NK2's BuildAnalyzer walk)"),
+	_m("build_save", (TO, c.N_BUILDINGS), "a BUILD entry that is a save: the hall target short of resources that our market's trades cannot cover; choosing it builds nothing and the town buys nothing (BUILD, RECRUIT) for the rest of the day"),
+	_m("t_saving", (TO,), "this town of ours saved today (no BUILD or RECRUIT entries of it until tomorrow)"),
 )
 
 

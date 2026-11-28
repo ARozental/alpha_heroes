@@ -11,6 +11,7 @@ import json
 import os
 import random
 import socket
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
@@ -37,6 +38,37 @@ class GameInfo:
 	run_dir: str
 	run_mb: float  # the run directory (logs) on disk
 	host: str = ""  # the machine that played it (socket.gethostname(); "" in a GameInfo from before the field, 2026-11-14)
+
+
+def cpu_list(text):
+	"""A CPU list ("2-23", "0,1", "4-7,10") as its CPUs in order; [] for ""."""
+	cpus = []
+	for part in str(text or "").replace(" ", "").split(","):
+		if not part:
+			continue
+		if "-" in part:
+			lo, hi = part.split("-", 1)
+			cpus += list(range(int(lo), int(hi) + 1))
+		else:
+			cpus.append(int(part))
+	return cpus
+
+
+def client_cpu_settings(config, slot):
+	"""(config.nk2_client_cpus) a slot's client kept on one CPU of the list (the slot's, round), as a game's environment."""
+	cpus = cpu_list(getattr(config, "nk2_client_cpus", ""))
+	return (("ALPHA_CLIENT_CPUS", str(cpus[slot % len(cpus)])),) if cpus else ()
+
+
+def teacher_keep_settings(config, seed):
+	"""(config.nk2_teacher_keep) the teacher client's draw of r records a player-day as a game's environment: r, the
+	draw's seed (the game's: each player's own stream in the client) and the shadow test's switch; () with r 0."""
+	r = int(getattr(config, "nk2_teacher_keep", 0) or 0)
+	if r <= 0:
+		return ()
+	return (("ALPHA_MAP_TEACHER_KEEP", str(r)), ("ALPHA_MAP_TEACHER_SEED", str(int(seed) * 7919 + 23)), ("ALPHA_MAP_TEACHER_SHADOW", "1" if getattr(config, "nk2_teacher_shadow", False) else "0"),
+		("ALPHA_MAP_TEACHER_LIGHT", "1" if getattr(config, "nk2_teacher_light", False) else "0"),
+		("ALPHA_MAP_TEACHER_PAIRS", "1" if getattr(config, "stage", "joint") == "scorer" else "0"))  # (the move scorer: each kept TURN record with its next, RECORD_PARTNER)
 
 
 def nk2_settings(config, seed=None):
@@ -73,7 +105,8 @@ def window_settings(config):
 	other would see inputs it never trained on."""
 	return (("ALPHA_MAP_FURTHER_WINDOWS", str(int(config.further_windows))), ("ALPHA_MAP_UNSEEN_EXITS", "1" if config.unseen_exits else "0"),
 		("ALPHA_MAP_EXCHANGE_ACTIONS", str(int(getattr(config, "exchange_actions", 8)))),  # (the fresh run's one action a meeting: 1; 8 as before)
-		("ALPHA_MAP_TAKE_MORALE", f"{float(getattr(config, 'take_morale', 1.0)):g}"))  # (the fresh run's morale at half in TAKE_BEST: 0.5; 1 as before)
+		("ALPHA_MAP_TAKE_MORALE", f"{float(getattr(config, 'take_morale', 1.0)):g}"),  # (the fresh run's morale at half in TAKE_BEST: 0.5; 1 as before)
+		("ALPHA_MAP_OPENING", "1" if getattr(config, "opening", False) else "0"))  # (the day-1 opening, arm NCO: HIRE with our hero visiting, a garrison hero's moves; never in a teacher game: the client's teacher flag)
 
 
 def players_without_a_town(path):
@@ -87,6 +120,109 @@ def players_without_a_town(path):
 	return sorted(color for color, player in header.get("players", {}).items() if not player.get("mainTown"))
 
 
+WALLED_TILES = 100  # (walled_in_players: a main town that reaches fewer tiles on foot, with no shipyard or boat there)
+_MAP_REMOVED = ("monster", "randomMonster", "resource", "randomResource", "artifact", "randomArtifact", "treasureChest", "campfire", "pandoraBox", "spellScroll", "seaChest", "flotsam", "shipwreckSurvivor", "oceanBottle", "grail", "hero", "randomHero", "prison", "heroPlaceholder")
+_MAP_TELEPORT = ("monolithTwoWay", "monolithOneWayEntrance", "monolithOneWayExit", "subterraneanGate", "whirlpool")
+
+
+def _vmap_json(z, name):
+	"""One of a .vmap's JSON files (VCMI's: comment lines, trailing commas)."""
+	import re
+
+	text = "\n".join(line for line in z.read(name).decode().split("\n") if not line.strip().startswith("//"))
+	return json.loads(re.sub(r",(\s*[}\]])", r"\1", text))
+
+
+def _map_kind(o):
+	t = o.get("type", "")
+	return next((k for k in _MAP_REMOVED + _MAP_TELEPORT if t.startswith(k)), t)
+
+
+def _mask_tiles(o):
+	"""(x, y, char) of an object's mask characters that are not empty; the mask's bottom-right corner is the object's (x, y)."""
+	mask = (o.get("template") or {}).get("mask") or []
+	return [(o["x"] - (len(line) - 1 - col), o["y"] - (len(mask) - 1 - row), ch.upper()) for row, line in enumerate(mask) for col, ch in enumerate(line) if ch != "0"]
+
+
+def walled_in_players(path, limit=WALLED_TILES):
+	"""(e5 2026-11-27 10:51, spec M: the generator walls some seats in, 0.11 of s36 maps) the colours of a generated map (.vmap)
+	whose main town reaches fewer than limit tiles ON FOOT and has no shipyard or boat on that land: a flood over land (8
+	neighbours) from the free tiles beside the town's gate; rock, water and objects' blocking masks (B, H) stop it, as do
+	visitable objects that stay (mines, dwellings, towns ...); monsters and pickups are walked through (a fight or a visit
+	removes them); teleporters join their partners (two-way monoliths of a subtype, one-way entrances to their exits, a
+	subterranean gate to the nearest gate on the other level). Islands (a shipyard or boat on the land) are the game and stay."""
+	import zipfile
+	from collections import deque
+
+	z = zipfile.ZipFile(path)
+	header, objects = _vmap_json(z, "header.json"), _vmap_json(z, "objects.json")
+	objects = list(objects.values()) if isinstance(objects, dict) else objects
+	levels = [_vmap_json(z, "surface_terrain.json")] + ([_vmap_json(z, "underground_terrain.json")] if "underground_terrain.json" in z.namelist() else [])
+	height, width = len(levels[0]), len(levels[0][0])
+	blocked, visit = set(), {}
+	for o in objects:
+		for x, y, ch in _mask_tiles(o):
+			if ch in ("B", "H"):
+				blocked.add((x, y, o["l"]))
+			elif ch in ("A", "T"):
+				visit[(x, y, o["l"])] = o
+	tele = [p for p, o in visit.items() if _map_kind(o) in _MAP_TELEPORT]
+
+	def land(p):
+		return levels[p[2]][p[1]][p[0]][:2] not in ("rc", "wt")
+
+	def partners(p):
+		o, k = visit[p], _map_kind(visit[p])
+		if k == "subterraneanGate":
+			return sorted((q for q in tele if _map_kind(visit[q]) == k and q[2] != p[2]), key=lambda q: abs(q[0] - p[0]) + abs(q[1] - p[1]))[:1]
+		if k == "monolithTwoWay":
+			return [q for q in tele if q != p and _map_kind(visit[q]) == k and visit[q].get("subtype") == o.get("subtype")]
+		if k == "monolithOneWayEntrance":
+			return [q for q in tele if _map_kind(visit[q]) == "monolithOneWayExit" and visit[q].get("subtype") == o.get("subtype")]
+		return []
+
+	def on_foot(starts):  # (the tiles reached, whether a shipyard or boat stands on that land)
+		seen, queue, boats = set(starts), deque(starts), False
+		while queue:
+			x, y, l = queue.popleft()
+			for dx in (-1, 0, 1):
+				for dy in (-1, 0, 1):
+					q = (x + dx, y + dy, l)
+					if (dx, dy) == (0, 0) or not (0 <= q[0] < width and 0 <= q[1] < height) or q in seen or q in blocked or not land(q):
+						continue
+					o = visit.get(q)
+					k = _map_kind(o) if o else None
+					if o is None or k in _MAP_REMOVED:
+						seen.add(q)
+						queue.append(q)
+					elif k in _MAP_TELEPORT:
+						seen.add(q)
+						for e in partners(q):
+							if e not in seen:
+								seen.add(e)
+								queue.append(e)
+					elif k in ("shipyard", "boat"):
+						boats = True
+		return seen, boats
+
+	walled = []
+	for color, player in sorted(header.get("players", {}).items()):
+		main = player.get("mainTown")
+		towns = [o for o in objects if _map_kind(o) in ("town", "randomTown") and (o.get("options") or {}).get("owner") == color]
+		if main:
+			towns = [o for o in towns if (o["x"], o["y"], o["l"]) == (main["x"], main["y"], main["l"])] or towns
+		if not towns:
+			continue
+		o = towns[0]
+		gates = [(x, y, o["l"]) for x, y, ch in _mask_tiles(o) if ch in ("A", "T")]
+		starts = [(gx + dx, gy + dy, l) for gx, gy, l in gates for dx in (-1, 0, 1) for dy in (0, 1) if 0 <= gx + dx < width and 0 <= gy + dy < height]
+		starts = [p for p in starts if p not in blocked and p not in visit and land(p)]
+		tiles, boats = on_foot(starts)
+		if len(tiles) < limit and not boats:
+			walled.append(color)
+	return walled
+
+
 def time_scale(size):
 	"""A game's time limit's factor for a map size a side: its area in the model's blocks (1 up to 36 x 36, 16 on 144 x
 	144: docs/map_size_plan.md), the day caps the same."""
@@ -94,24 +230,29 @@ def time_scale(size):
 	return side * side
 
 
-def make_map(seed, players=2, size=36, levels=2, water="random", attempts=5):
+def make_map(seed, players=2, size=36, levels=2, water="random", attempts=5, cpus="", roads=False):
 	"""Write a random map into the VCMI user data folder; returns (map name, template). A map where a player has no
-	starting town is generated again from the next seed (seed + 1000003 x attempt)."""
+	starting town is generated again from the next seed (seed + 1000003 x attempt). cpus (a CPU list, Linux): the
+	generator kept on them (taskset; the same map), the pinned clients' whole list. Never ONE CPU: the generator's main
+	thread spins waiting for jobs only TBB's worker threads run, and TBB starts none on a one-CPU mask."""
 	for attempt in range(attempts):
 		this_seed = seed + 1_000_003 * attempt
-		name = f"{MAP_DIR}/s{size}-p{players}-l{levels}-{water}-{this_seed}"
+		name = f"{MAP_DIR}/s{size}-p{players}-l{levels}-{water}-{this_seed}" + ("-roads" if roads else "")  # (roads: the tool's 8th argument, the lobby's three road types; e5 / b1 2026-11-27: every generated map of ours was road-less; its own name, never over a road-less one)
 		out = USER_DIR / (name + ".vmap")
 		out.parent.mkdir(parents=True, exist_ok=True)
 		env = {**os.environ, "VCMI_USER_DIR": str(battle_play._map_builder_dir())}
-		command = [str(ROOT / "build" / "bin" / "alpha_make_random_map"), str(out), str(this_seed), str(size), str(players), str(levels), water]
+		command = [str(ROOT / "build" / "bin" / "alpha_make_random_map"), str(out), str(this_seed), str(size), str(players), str(levels), water] + (["", "roads"] if roads else [])
+		command = ["nice", "-n", "10"] + command  # (the games' own nice: e5 2026-11-20, the generator showed at nice 0 beside them; the same map)
+		if cpus and shutil.which("taskset"):  # (else it inherits the loader worker's CPUs: the trainer's, under campaign.learner_cpus)
+			command = ["taskset", "-c", str(cpus)] + command
 		result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
 		if result.returncode != 0 or not out.exists():
 			raise RuntimeError(f"generating the map failed:\n{result.stdout[-1500:]}\n{result.stderr[-1500:]}")
 		template = result.stdout.rsplit("template ", 1)[-1].strip().rstrip(")") if "template " in result.stdout else "?"
-		if not players_without_a_town(out):
+		if not players_without_a_town(out) and not walled_in_players(out):  # (spec M, e5 2026-11-27: a seat walled in by the map, made again too)
 			return name, template
 		out.unlink(missing_ok=True)
-	raise RuntimeError(f"{attempts} maps from seed {seed} ({players} players, {size}x{size}) each left a player without a town")
+	raise RuntimeError(f"{attempts} maps from seed {seed} ({players} players, {size}x{size}) each left a player without a town or walled in")
 
 
 def ledgers(messages):
@@ -229,7 +370,7 @@ class GameRun:
 		return game, GameInfo(self.map_name, "", seconds, self.status, str(run), directory_mb(run), socket.gethostname())
 
 
-def play(socket_path, map_name, days, seed, max_seconds=170, max_mb=300, battle_ai="BattleAI", game_key="g0", settings=(), niceness=0, temperature=1.0, ours=None, our_battle_ai="AlphaBattleAI", stop=None, neutral_ai="BattleAI", difficulty=None, teacher=False):
+def play(socket_path, map_name, days, seed, max_seconds=170, max_mb=300, battle_ai="BattleAI", game_key="g0", settings=(), niceness=0, temperature=1.0, ours=None, our_battle_ai="AlphaBattleAI", stop=None, neutral_ai="BattleAI", difficulty=None, teacher=False, watch=None):
 	"""Play one game against the inference server at socket_path; returns (records.Game, GameInfo).
 
 	battle_ai plays the players' battles, neutral_ai the wandering monsters' (the game's AI, as in a real game; the
@@ -243,6 +384,9 @@ def play(socket_path, map_name, days, seed, max_seconds=170, max_mb=300, battle_
 	run = GameRun(socket_path, map_name, days, seed, max_seconds, max_mb, battle_ai, game_key, settings, niceness, temperature, ours, our_battle_ai, neutral_ai, difficulty, teacher)
 	while not run.poll(stop):
 		time.sleep(0.25)
+		if watch is not None and watch(run):  # (watch(run) True: the game ended now, e.g. evaluate's memory guard)
+			run.terminate()
+			break
 	return run.result()
 
 

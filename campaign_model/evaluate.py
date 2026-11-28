@@ -39,7 +39,7 @@ from . import constants as c
 from .empire import EVAL_EMPIRE, EVAL_EMPIRE_VERSION, STATUS_INGAME, STATUS_LOST, empire_value
 from .failures import NAMES as FAILURES, failure_counts, failure_modes
 from .labels import COLORS, share_at, share_table
-from .play import make_map, nk2_settings, play, time_scale, window_settings
+from .play import make_map, nk2_settings, play, time_scale, walled_in_players, window_settings
 
 EVAL_SEED = 20261027
 STATUS_WON = 2  # EPlayerStatus::WINNER
@@ -62,6 +62,8 @@ SHOWN_ONLY = ("score", "score_se", "vs_previous", "vs_previous_se", "vs_first", 
 # (c // 3 + c % 3 + 3) mod 4) the one nearest the 48's mean on both 48-setup evals: v1 0.141 against 0.144, v11 0.171
 # against 0.141 (every fourth, 0 mod 4: 0.000 and 0.066, its 2-player games all at seat 0 and its 4-player at seat 2)
 EVAL_SETS = {"rep12": (1, 3, 11, 14, 16, 18, 29, 31, 33, 36, 44, 46)}
+EVAL_SETS["close2"] = (11, 14)  # (e5 2026-11-24 01:50, arms E1: the close maps, where days 2-5 decide; Mac arms only)
+EVAL_SETS["other36"] = tuple(i for i in range(48) if i not in EVAL_SETS["rep12"])  # (e5 for the user, 2026-11-23 12:3x: the adopted preset confirmed on the setups it was not chosen on)
 # (the charts a named set writes: tb_filter.SET_CHARTS, served as eval_<set>/<name>; one basis a line, the old eval/
 # line kept on its own)
 
@@ -87,8 +89,29 @@ def plan(config):
 	if named:  # (config.eval_own_set: a named set, every one of its setups within eval_own_games)
 		chosen = EVAL_SETS[named]
 		assert max(chosen) < own, f"eval_own_set {named} needs eval_own_games > {max(chosen)}"
-		return [(i, "own") for i in chosen] + [(i, "shown") for i in sorted(i for chosen in by_players.values() for i in chosen)]
-	return [(i, "own") for i in range(own) if i % every == 0] + [(i, "shown") for i in sorted(i for chosen in by_players.values() for i in chosen)]
+		own_setups = list(chosen)
+	else:
+		own_setups = [i for i in range(own) if i % every == 0]
+	reps = max(1, int(getattr(config, "eval_own_replicates", 1) or 1))  # (config.eval_own_replicates: each OWN setup this many times, replicate 0 first)
+	return [(i, "own") for _ in range(reps) for i in own_setups] + [(i, "shown") for i in sorted(i for chosen in by_players.values() for i in chosen)]
+
+
+REPLICATE_STEP = 1_000_033  # (a replicate's game seeds: the setup's moved by this a replicate; its map stays the setup's)
+
+
+def replicate_seed(seed, replicate):
+	"""The game seed of a setup's replicate (config.eval_own_replicates): the setup's own for replicate 0 (every
+	evaluation before the replicates plays exactly as it did), moved for the others; the map is always the setup's."""
+	return seed if replicate <= 0 else (seed + REPLICATE_STEP * replicate) % (2**31 - 1) or 1
+
+
+def replicates(arms):
+	"""Each game's replicate index in plan's list: its (setup, arm)'s count among the games before it."""
+	seen, out = {}, []
+	for key in arms:
+		out.append(seen.get(key, 0))
+		seen[key] = out[-1] + 1
+	return out
 
 
 def eval_score(row):
@@ -123,11 +146,28 @@ def setups(count):
 # and seed made 3 maps in 3 runs; the PC's eval maps shared no surface tile with the Mac's, so its scores were not the
 # Mac's), so every machine plays these, the Mac's set that v1-v36 were scored on
 EVAL_MAPS = Path(__file__).resolve().parent / "eval_maps"
+# (spec M, e5 2026-11-27 10:51: the kept maps' seats the generator walled in, read by play.walled_in_players at import: map
+# name -> colours; 5 blue, 6 red, 20 green, 22 blue of the 24 setups. The kept maps stay: the series stays comparable)
+WALLED_KEPT = {path.stem: tuple(walled_in_players(path)) for path in sorted(EVAL_MAPS.glob("*.vmap"))}
 
 
-def eval_map(seed, players, config):
+def live_games(games):
+	"""The games whose OUR seat is not walled in by its kept map (WALLED_KEPT; a map not kept counts as live: make_map
+	regenerates a walled one since spec M)."""
+	return [g for g in games if str(g.get("color", "")).lower() not in WALLED_KEPT.get(str(g.get("map", "")).rsplit("/", 1)[-1], ())]
+
+
+def eval_map(seed, players, config, roads=False):
 	"""The game's map: the kept one (EVAL_MAPS, copied into VCMI's maps when missing or different there), else one
-	generated and kept on this machine."""
+	generated and kept on this machine. roads (e5 / b1 2026-11-27, Mac arms only): a map with the lobby's roads, generated
+	under its own name ("-roads"); the kept maps are road-less and VCMI's generator gives another map from the same seed, so
+	a roads arm is NOT the kept set with roads added."""
+	if roads:
+		for attempt in range(5):
+			name = f"Maps/alpha_random/s{config.eval_size}-p{players}-l{config.levels}-{config.water}-{seed + 1_000_003 * attempt}-roads"
+			if (battle_play.USER_DIR / (name + ".vmap")).exists():
+				return name
+		return make_map(seed, players, config.eval_size, config.levels, config.water, roads=True)[0]
 	for attempt in range(5):  # (make_map's next seeds when a player was left without a town)
 		name = f"Maps/alpha_random/s{config.eval_size}-p{players}-l{config.levels}-{config.water}-{seed + 1_000_003 * attempt}"
 		kept, there = EVAL_MAPS / (name.rsplit("/", 1)[-1] + ".vmap"), battle_play.USER_DIR / (name + ".vmap")
@@ -157,6 +197,8 @@ def score(game, color, players, days, empire=EVAL_EMPIRE):
 	return {
 		"score": share * players,
 		"score_d28": share_at(table, color, min(28, days), last) * players,
+		"score_d7": share_at(table, color, min(7, days), last) * players,  # (e5 for the user, 2026-11-24 13:28: the standing at days 7 and 14 as at 28)
+		"score_d14": share_at(table, color, min(14, days), last) * players,
 		"players": players,
 		"share": share,
 		"phi": empire_value(ours[0], empire)["total"] if ours else 0.0,
@@ -169,6 +211,43 @@ def score(game, color, players, days, empire=EVAL_EMPIRE):
 		"ai_errors": sum(s.get("errors", 0) for s in game.done.values()),
 		**major_battle(game, color),  # (2026-11-16: the major battle, a line a game in eval_games.jsonl)
 	}
+
+
+def major_whole(game, color, day, theirs, kind, worth):
+	"""(e5 2026-11-26, the army gap; an eval-only reading: it changes no play and no training) both sides' whole armies on
+	the ledger of the day before the major battle (the one major_battle reads for at_town): every hero's army plus every
+	town's garrison at army_worth (EVAL_EMPIRE, major_ours' valuation), each side's hero count, and its largest single
+	hero's army over its whole (the concentration, whether or not that hero fought). The rival: against a hero, the player
+	whose hero's army that day is nearest the battle's (major_rival_by "hero"); against a town, the strongest rival by
+	whole army ("strongest"). None where the ledger has nothing."""
+	out = {k: None for k in ("major_whole_ours", "major_whole_theirs", "major_heroes_ours", "major_heroes_theirs", "major_top_share_ours", "major_top_share_theirs", "major_rival_by")}
+	before = [d for d in sorted(game.ledgers) if d < day]
+	if not before:
+		return out
+	players = game.ledgers[before[-1]]["players"]
+
+	def side(p):
+		heroes = [worth(h.get("army", [])) for h in p.get("heroes", [])]
+		total = sum(heroes) + sum(worth(t.get("garrison", [])) for t in p.get("towns", []))
+		return total, len(heroes), (max(heroes) / total if heroes and total > 0 else None)
+
+	mine = [p for p in players if COLORS[p["color"]] == color]
+	rivals = [p for p in players if COLORS[p["color"]] != color and p.get("status") != STATUS_LOST]
+	if mine:
+		out["major_whole_ours"], out["major_heroes_ours"], out["major_top_share_ours"] = side(mine[0])
+	if rivals:
+		if kind == "rival hero" and any(p.get("heroes") for p in rivals):
+			rival = min((p for p in rivals if p.get("heroes")), key=lambda p: min(abs(worth(h.get("army", [])) - theirs) for h in p["heroes"]))
+			out["major_rival_by"] = "hero"
+		else:
+			rival = max(rivals, key=lambda p: side(p)[0])
+			out["major_rival_by"] = "strongest"
+		out["major_whole_theirs"], out["major_heroes_theirs"], out["major_top_share_theirs"] = side(rival)
+	for k in ("major_whole_ours", "major_whole_theirs"):
+		out[k] = round(out[k], 1) if out[k] is not None else None
+	for k in ("major_top_share_ours", "major_top_share_theirs"):
+		out[k] = round(out[k], 4) if out[k] is not None else None
+	return out
 
 
 def major_battle(game, color):
@@ -186,7 +265,8 @@ def major_battle(game, color):
 	major_max_level_ours / major_max_level_theirs over the days before the major battle's (None without one)."""
 	from .empire import army_worth
 
-	keys = ("major_day", "major_kind", "major_ours", "major_theirs", "major_level_ours", "major_level_theirs", "major_attacked", "major_won", "major_at_town", "max_level_ours", "max_level_theirs", "major_max_level_ours", "major_max_level_theirs")
+	keys = ("major_day", "major_kind", "major_ours", "major_theirs", "major_level_ours", "major_level_theirs", "major_attacked", "major_won", "major_at_town", "max_level_ours", "max_level_theirs", "major_max_level_ours", "major_max_level_theirs",
+		"major_whole_ours", "major_whole_theirs", "major_heroes_ours", "major_heroes_theirs", "major_top_share_ours", "major_top_share_theirs", "major_rival_by")
 	empty = {k: None for k in keys}
 	try:
 		worth = lambda stacks: float(army_worth([(int(a), int(n)) for a, n in (stacks or []) if a >= 0 and n > 0], EVAL_EMPIRE))  # noqa: E731
@@ -241,7 +321,8 @@ def major_battle(game, color):
 				near = [max(abs(int(pos[0]) - int(t[0])), abs(int(pos[1]) - int(t[1]))) for k, t in enumerate(x["t_pos"][0]) if x["t_present"][0, k] and x["t_owner"][0, k] == c.OWNER_SELF and int(t[2]) == int(pos[2])]
 				at_town = bool(near) and min(near) <= 1
 		level = lambda h: int(h["level"]) if h and "level" in h else None  # noqa: E731
-		return {"major_day": day, "major_kind": kind, "major_ours": round(a, 1), "major_theirs": round(b, 1), "major_level_ours": level(heroes[side]), "major_level_theirs": level(heroes[1 - side] if len(heroes) > 1 else None),
+		whole = major_whole(game, color, day, b, kind, worth)
+		return {**whole, "major_day": day, "major_kind": kind, "major_ours": round(a, 1), "major_theirs": round(b, 1), "major_level_ours": level(heroes[side]), "major_level_theirs": level(heroes[1 - side] if len(heroes) > 1 else None),
 			"major_attacked": side == 0, "major_won": int(battle["winner"]) == side, "major_at_town": at_town, **levels,
 			**dict(zip(("major_max_level_ours", "major_max_level_theirs"), max_levels(before=day)))}
 	except Exception as error:  # noqa: BLE001
@@ -256,14 +337,42 @@ def count_waiting(shared, change):
 			shared.eval_waiting.value += change
 
 
-def evaluate(config, server, battle, version, epoch, stop=None, model="current"):
+class MemoryGuard:
+	"""An eval game's memory cap (config.eval_game_gb; play's watch): every supply.NK2_MEMORY_EVERY seconds the game's
+	process tree (supply.tree_rss_gb); over the cap, its report into its run directory (memory_trip.txt: the map, the
+	process tree, the logs' tails; supply.nk2_trip_report) and the game ended. e5, 2026-11-19 20:12: Nullkiller2's
+	ResourceTrader can loop on a trade the server rejects (~350 a second, 2.8 GB in 31 s on a stage A teacher game),
+	and an eval seat is the same AI."""
+
+	def __init__(self, cap, spec, map_name):
+		self.cap, self.spec, self.map_name, self.over, self.checked = float(cap), spec, map_name, None, time.monotonic()
+
+	def __call__(self, run):
+		if self.cap <= 0 or time.monotonic() - self.checked < supply.NK2_MEMORY_EVERY:
+			return False
+		self.checked = time.monotonic()
+		held = supply.tree_rss_gb(run.process.pid)
+		if held is None or held <= self.cap:
+			return False
+		self.over = held
+		try:
+			supply.nk2_trip_report(run, self.spec, self.map_name, held, self.cap, time.time() - getattr(run, "started", time.time()), name="memory_trip.txt")
+		except Exception as error:  # noqa: BLE001
+			print(f"campaign eval: the memory trip report failed ({type(error).__name__}: {str(error)[:160]})", flush=True)
+		return True
+
+
+def evaluate(config, server, battle, version, epoch, stop=None, model="current", per_game=None, replicate=0):
 	"""Play the evaluation games at once; returns the eval row. server: the campaign model's inference server, model:
 	the name it serves the evaluated weights under; battle: the battle learner's actors (actors.ActorPool.eval_settings:
-	our battles, greedy, unrecorded)."""
+	our battles, greedy, unrecorded); per_game (game, color) -> dict: more of each game's own columns (the move
+	scorer's evals: its fallbacks and type mix from the game's records)."""
 	started = time.time()
 	arms = plan(config)
+	reps = [r + int(replicate) for r in replicates(arms)]  # (replicate: the first replicate's index, 0 as before; the scorer's paired arms play replicate k each, e5 2026-11-23)
 	games = setups(max(config.eval_games, max(i for i, _ in arms) + 1))
 	results = [None] * len(arms)
+	memory_out = []  # (games ended over their memory cap: MemoryGuard)
 	slots = threading.Semaphore(max(1, config.eval_parallel))
 	lock, playing = threading.Lock(), [0]  # (eval games playing now)
 
@@ -286,29 +395,40 @@ def evaluate(config, server, battle, version, epoch, stop=None, model="current")
 			with lock:
 				playing[0] += 1
 			try:
-				play_one(j, i, arm, seed, players, color)
+				play_one(j, i, arm, seed, players, color, reps[j])
 			finally:
 				with lock:
 					playing[0] -= 1
 
-	def play_one(j, i, arm, seed, players, color):  # (j: the game's slot in this evaluation, i: its setup)
+	def play_one(j, i, arm, seed, players, color, replicate=0):  # (j: the game's slot in this evaluation, i: its setup)
 		try:
-			name = eval_map(seed, players, config)
+			name = eval_map(seed, players, config)  # (the setup's map, whatever the replicate)
+			seed = replicate_seed(seed, replicate)  # (the game's seeds: the setup's for replicate 0)
 			# A game the watchdog ended for silence is played again, then left out: it was scored at the last day it reached
 			# (as a time limit's is), and at a resume the inference was not ready yet: four games killed in their first
 			# minute stood in at day 1-3 (scores 0.28-0.72) and lifted v229's eval from 0.219 to 0.267 (2026-10-31)
 			for attempt in range(2):
+				guard = MemoryGuard(getattr(config, "eval_game_gb", 3.0), {"key": f"e{j}", "seed": seed, "players": players, "size": config.eval_size, "days": config.eval_days}, name)
 				game, info = play(
 					server.socket_for(j), name, config.eval_days, seed, max_seconds=config.eval_seconds * time_scale(config.eval_size), battle_ai="BattleAI", game_key=f"e{j}",
 					settings=battle.eval_settings(j) + (("ALPHA_MAP_MODEL", model),) + window_settings(config) + tuple(pair for pair in nk2_settings(config) if pair[0] != "ALPHA_MAP_NK2_CHOICE" or arm != "own") + arm_settings(arm), temperature=config.eval_temperature, ours=(color,), stop=stop,
-					niceness=config.eval_niceness,
+					niceness=config.eval_niceness, watch=guard,
 				)
+				if guard.over is not None:  # (over its memory cap: left out, counted, its run directory kept; never played again)
+					memory_out.append(j)
+					print(f"campaign eval: game {j} over its memory cap ({guard.over:.1f} GB > {guard.cap:g} GB): left out of the score, its run directory kept ({info.run_dir})", flush=True)
+					return
 				if not info.status.startswith(STALLED):
 					break
 				print(f"campaign eval: game {j} {info.status[:60]}" + (": played again" if not attempt else ": left out"), flush=True)
 			if info.status.startswith(STALLED):
 				raise RuntimeError(f"stalled twice ({info.status[:100]})")
-			results[j] = {**score(game, color, players, config.eval_days), "setup": i, "arm": arm, "seed": seed, "map": name, "color": color, "temperature": config.eval_temperature, "empire": EVAL_EMPIRE_VERSION, "seconds_limit": config.eval_seconds, "status": info.status, "seconds": round(info.seconds, 1), "failures": failure_counts(game.decisions)}
+			results[j] = {**score(game, color, players, config.eval_days), "setup": i, "arm": arm, "replicate": replicate, "seed": seed, "map": name, "color": color, "temperature": config.eval_temperature, "empire": EVAL_EMPIRE_VERSION, "seconds_limit": config.eval_seconds, "status": info.status, "seconds": round(info.seconds, 1), "failures": failure_counts(game.decisions)}
+			if per_game is not None:
+				try:
+					results[j].update(per_game(game, color) or {})
+				except Exception as error:  # noqa: BLE001 (a reading: the game is scored all the same)
+					print(f"campaign eval: game {j}'s own columns not read ({type(error).__name__}: {str(error)[:200]})", flush=True)
 			if info.status.startswith("stopped at day") or "exit code 0" in info.status:
 				shutil.rmtree(info.run_dir, ignore_errors=True)  # (a failed game's logs are kept)
 		except Exception as error:  # left out of the score, counted
@@ -325,6 +445,8 @@ def evaluate(config, server, battle, version, epoch, stop=None, model="current")
 		print(f"campaign eval: stopped with the run after {time.time() - started:.0f}s: no row", flush=True)
 		return None
 	played = [r for r in results if r is not None]
+	if memory_out:
+		print(f"campaign eval: {len(memory_out)} game{'s' if len(memory_out) > 1 else ''} over the memory cap left out of the score (games {', '.join(str(j) for j in sorted(memory_out))}); the score is the other {len(played)} games'", flush=True)
 	mean = lambda values: float(np.mean(values)) if len(values) else float("nan")  # noqa: E731
 	scores = [r["score"] for r in played]
 	row = {
@@ -340,12 +462,16 @@ def evaluate(config, server, battle, version, epoch, stop=None, model="current")
 		"short": sum(r["short"] for r in played),
 		"ai_errors": sum(r["ai_errors"] for r in played),
 		"failed": len(arms) - len(played),
+		"memory_out": len(memory_out),  # (of the failed: over the memory cap; not an eval.csv column, the line above says it)
 		"seconds": time.time() - started,
 		**{f"failure_{k}": v for k, v in failure_modes(counts={k: tuple(sum(r["failures"][k][j] for r in played) for j in (0, 1)) for k in FAILURES}).items()},
 		"per_game": played,  # (eval_games.jsonl)
 	}
 	if arms[0][1] == "own":  # (a split evaluation)
 		row.update(split_row(played))
+	scored = [r for r in played if r.get("arm") == "own"] if arms[0][1] == "own" else played
+	live = live_games(scored)  # (spec M: beside the score over every setup, the setups whose OUR seat is not walled in; not eval.csv columns: its header unchanged)
+	row["games_live"], row["score_live"], row["eliminated_live"] = len(live), mean([r["score"] for r in live]), sum(bool(r["eliminated"]) for r in live)
 	return row
 
 
@@ -358,12 +484,17 @@ def split_row(played):
 	for arm, name in (("own", "own"), ("shown", "follow")):
 		games = [r for r in played if r["arm"] == arm]
 		scores = [r["score"] for r in games]
+		out.update({f"score_{name}_d{d}": mean([r[f"score_d{d}"] for r in games if f"score_d{d}" in r]) for d in (7, 14)})  # (not in COLUMNS: eval.csv's header as it was; charted apart)
 		out.update({f"games_{name}": len(games), f"score_{name}": mean(scores), f"score_{name}_se": se(scores), f"score_{name}_d28": mean([r["score_d28"] for r in games]),
 			f"eliminated_{name}": sum(r["eliminated"] for r in games), f"won_{name}": sum(r["won"] for r in games)})
 		idle = [r["failures"]["idle_movement"] for r in games if "failures" in r]
 		out[f"idle_movement_{name}"] = sum(h for h, _ in idle) / sum(t for _, t in idle) if sum(t for _, t in idle) else float("nan")
 	out["phi_own"] = mean([r["phi"] for r in played if r["arm"] == "own"])
-	own = {r["setup"]: r["score"] for r in played if r["arm"] == "own"}
+	own_all = {}
+	for r in played:  # (a setup's OWN score: the mean of its replicates, config.eval_own_replicates)
+		if r["arm"] == "own":
+			own_all.setdefault(r["setup"], []).append(r["score"])
+	own = {i: float(np.mean(v)) for i, v in own_all.items()}
 	diff = [r["score"] - own[r["setup"]] for r in played if r["arm"] == "shown" and r["setup"] in own]
 	out["follow_minus_own"], out["follow_minus_own_se"] = mean(diff), se(diff)
 	return out
@@ -381,13 +512,19 @@ def set_of(games):
 def set_charts(games, chosen):
 	"""SET_CHARTS' values of an evaluation's OWN games on the setups `chosen` (an earlier, larger evaluation's recomputed
 	on a set's: its per-game records), or None when it lacks any of them."""
-	own = {g["setup"]: g for g in games if g.get("arm") == "own" and "setup" in g}
+	own = {}
+	for g in games:  # (every replicate of a setup: config.eval_own_replicates)
+		if g.get("arm") == "own" and "setup" in g:
+			own.setdefault(g["setup"], []).append(g)
 	if not all(i in own for i in chosen):
 		return None
-	picked = [own[i] for i in chosen]
+	picked = [g for i in chosen for g in own[i]]
 	scores = [float(g["score"]) for g in picked]
 	out = {"score_own": float(np.mean(scores)), "score_own_se": float(np.std(scores, ddof=1) / np.sqrt(len(scores))),
 		"score_own_d28": float(np.mean([g["score_d28"] for g in picked])), "eliminated_own": sum(bool(g["eliminated"]) for g in picked), "won_own": sum(bool(g["won"]) for g in picked)}
+	for d in (7, 14):  # (games played before 2026-11-24 have none: no point)
+		if all(f"score_d{d}" in g for g in picked):
+			out[f"score_own_d{d}"] = float(np.mean([g[f"score_d{d}"] for g in picked]))
 	for key in ("max_level_ours", "max_level_theirs", "major_won"):
 		values = [float(g[key]) for g in picked if isinstance(g.get(key), (int, float, bool)) and g.get(key) == g.get(key)]
 		if values:
@@ -465,6 +602,9 @@ def log(row, path, writer=None):
 		csv.writer(f).writerow([round(row[k], 5) if isinstance(row.get(k, ""), float) else row.get(k, "") for k in COLUMNS])
 	if writer is not None:
 		on_set = write_set_charts(writer, row, evals)  # (a named set's: its own charts, the old ones without its points)
+		for key in ("score_own_d7", "score_own_d14", "score_live", "eliminated_live"):  # (outside COLUMNS: the csv's header unchanged)
+			if isinstance(row.get(key), float) and row[key] == row[key]:
+				writer.add_scalar(f"campaign_eval/{key}", row[key], row["version"])
 		for key in COLUMNS[2:]:
 			if not on_set and isinstance(row.get(key), (int, float)) and row[key] == row[key]:
 				writer.add_scalar(f"campaign_eval/{key}", row[key], row["version"])
@@ -481,9 +621,10 @@ def log(row, path, writer=None):
 		writer.flush()
 	if split:
 		print(
-			f"campaign eval {row['version']:4d}  OWN (its choice hidden) {row['score_own']:.3f} ± {row['score_own_se']:.3f} on {row['games_own']} games (day 28: {row['score_own_d28']:.3f}), eliminated {row['eliminated_own']}, won {row['won_own']}"
+			f"campaign eval {row['version']:4d}  OWN (its choice hidden) {row['score_own']:.3f} ± {row['score_own_se']:.3f} on {row['games_own']} games (day 7: {row.get('score_own_d7', float('nan')):.3f}, day 14: {row.get('score_own_d14', float('nan')):.3f}, day 28: {row['score_own_d28']:.3f}), eliminated {row['eliminated_own']}, won {row['won_own']}"
 			f"  FOLLOW (shown) {row['score_follow']:.3f} ± {row['score_follow_se']:.3f} on {row['games_follow']}, eliminated {row['eliminated_follow']}, won {row['won_follow']}"
 			f"  follow - own on the same setups {row['follow_minus_own']:+.3f} ± {row['follow_minus_own_se']:.3f}  OWN vs the previous OWN {row['own_vs_previous']:+.3f} ± {row['own_vs_previous_se']:.3f}"
+			f"  live seats {row.get('score_live', float('nan')):.3f} on {row.get('games_live', 0)}, eliminated {row.get('eliminated_live', 0)}"
 			f"  short {row['short']}  failed {row['failed']}  {row['seconds']:.0f}s",
 			flush=True,
 		)
@@ -492,6 +633,6 @@ def log(row, path, writer=None):
 		f"campaign eval {row['version']:4d}  SCORE {row['score']:.3f} ± {row['score_se']:.3f} (1 = an average player; Nullkiller2 elsewhere; day 28: {row['score_d28']:.3f})"
 		f"  paired: vs the previous eval {row['vs_previous']:+.3f} ± {row['vs_previous_se']:.3f}, vs the first {row['vs_first']:+.3f} ± {row['vs_first_se']:.3f}"
 		f"  Φ ours {row['phi']:.0f} vs Nullkiller2 {row['phi_nullkiller']:.0f}  heroes {row['heroes']:.2f} vs {row['heroes_nullkiller']:.2f}"
-		f"  eliminated {row['eliminated']}  short {row['short']}  failed {row['failed']}  {row['seconds']:.0f}s",
+		f"  eliminated {row['eliminated']}  live seats {row.get('score_live', float('nan')):.3f} on {row.get('games_live', 0)}, eliminated {row.get('eliminated_live', 0)}  short {row['short']}  failed {row['failed']}  {row['seconds']:.0f}s",
 		flush=True,
 	)

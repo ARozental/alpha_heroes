@@ -211,6 +211,11 @@ def test_the_critics_day_starts_are_the_same_in_big_calls_and_after_running_out_
 		games.append(Game(decisions=decisions, ledgers={d: snapshot(d, 1000 + 300 * d, 1000) for d in range(1, 10)}, days=6))
 	small = critic_day_starts(critic, games, threading.Lock(), EmpireConfig(), batch=2)
 	big = critic_day_starts(critic, games, threading.Lock(), EmpireConfig())
+	by_wire = critic_day_starts(critic, games, threading.Lock(), EmpireConfig(), batch=2, wire=True)  # (e5 2026-11-24 21:00: the wire bytes, converted as on the card)
+	assert [sorted(a) for a in small] == [sorted(w) for w in by_wire]
+	for a, w in zip(small, by_wire):
+		for key in a:
+			assert all(np.allclose(np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64), atol=1e-5, equal_nan=True) for x, y in zip(a[key], w[key])), key
 	trunk, failed = critic.trunk, {"once": False}
 
 	def flaky(x):
@@ -610,6 +615,15 @@ def test_each_micro_batch_and_critic_step_has_its_loss_for_the_per_step_charts()
 	write_step_losses(one, {"policy_step_losses": [[0.1, 0.2], [0.3, 0.4]], "critic_step_sequence": [("own", 0.01), ("pool", 0.02)]})
 	assert one.writer.points == [("policy_steps/policy_loss", 11), ("policy_steps/link_loss", 11), ("policy_steps/policy_loss", 12), ("policy_steps/link_loss", 12), ("critic_steps/loss_own", 4), ("critic_steps/loss_pool", 5)]
 	assert one.step_counts == {"policy": 12, "critic": 5}
+	metrics = {"policy_step_losses": [[0.1, 0.2]], "critic_step_sequence": [("own", 0.01)]}
+	write_step_losses(one, metrics)  # (before the save) ...
+	write_step_losses(one, metrics)  # ... and the report's call after it: each step counted once
+	assert one.step_counts == {"policy": 13, "critic": 6}
+	import inspect
+	from campaign_model import learner
+	source = inspect.getsource(learner)
+	saves = source.count('self._save(self.out / "checkpoint_latest.pt")') - source.count('self._save(self.out / "checkpoint_latest.pt")  # (the scorer: no per-step charts)')
+	assert saves == 2 and source.count('write_step_losses(self, metrics)  # (before the save') == saves  # (rehearsal 4: the counts one update behind)
 
 
 def test_the_own_fit_median_of_five_starts_from_the_runs_line_in_progress_csv(tmp_path):
@@ -748,3 +762,108 @@ def test_one_init_the_critics_body_is_the_policys_tensor_for_tensor():
 		with torch.no_grad():
 			dict(critic.body.named_parameters())[first].add_(1.0)
 		assert torch.equal(policy.state_dict()[first], before)
+
+
+def test_stage_b_the_policy_takes_the_critics_body_and_the_link_reads_zero():
+	"""(e5 for the user, 2026-11-19, stage B) learner.policy_from_critic: every critic body tensor copied into the policy,
+	link_map at the identity: the link's prediction is the critic's own link state, its loss 0."""
+	from campaign_model.learner import policy_from_critic
+
+	cfg = CampaignConfig(**SMALL, critic_net=True)
+	torch.manual_seed(11)
+	policy = build_model(model_kwargs(cfg))
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	with torch.no_grad():  # (a trained critic: its body moved off any init)
+		for p in critic.body.parameters():
+			p.add_(0.01 * torch.randn_like(p))
+	n = policy_from_critic(policy, critic)
+	theirs, ours = critic.body.state_dict(), policy.state_dict()
+	assert n == len(theirs) and all(torch.equal(ours[k], v) for k, v in theirs.items())
+	assert torch.equal(policy.link_map.weight, torch.eye(policy.link_map.weight.shape[0])) and not policy.link_map.bias.any()
+	policy.eval().link_outputs = True
+	critic.eval()
+	with torch.no_grad():
+		after_again = policy(tensors(rich_inputs(6, seed=11)))["link_pred"]
+	policy.link_before_again = True  # (the link at the critic's point: config.link_before_again)
+	x = tensors(rich_inputs(6, seed=11))
+	with torch.no_grad():
+		pred = policy(x)["link_pred"]
+		link, _, _ = critic.trunk(x)
+	assert torch.allclose(pred, link.float(), atol=1e-5)
+	assert not torch.allclose(after_again, link.float(), atol=1e-3)  # (after the foresight's second pass: not the critic's state)
+
+
+def test_stage_b_a_frozen_critic_takes_no_step_and_the_policy_still_moves():
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=19)
+	p0, c0 = copy.deepcopy(policy), copy.deepcopy(critic)
+	torch.manual_seed(9)
+	np.random.seed(9)
+	optimizer = torch.optim.Adam(policy.parameters(), lr=1e-3)
+	crit = {"module": critic, "optimizer": critic_optimizer(critic, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None, "frozen": True}
+	metrics, _ = ppo_update(policy, optimizer, decisions, targets, None, cfg, decode=decode, advantages=np.linspace(-1, 1, len(decisions)).astype(np.float32), critic=crit)
+	assert metrics.get("critic_frozen") == 1.0 and "critic_loss_own_first" not in metrics
+	for key in ("critic_loss_own_mean", "critic_loss_visible_own_mean", "critic_fixed_six_own_mean", "critic_fixed_six_visible_own_mean"):  # (no end labels in this update: the end parts nan)
+		assert np.isfinite(metrics[key]), key  # (the frozen critic's fit to our games, read without a step)
+	assert all(torch.equal(a, b) for (_, a), (_, b) in zip(critic.named_parameters(), c0.named_parameters()))
+	assert any(not torch.equal(a, b) for (_, a), (_, b) in zip(policy.named_parameters(), p0.named_parameters()))
+
+
+def test_the_fixed_weight_losses_are_the_start_weights_ruler_whatever_head_scale_says():
+	"""(e5, 2026-11-19) train.fixed_losses: "six" and "end" at the start's weights recombine to critic_loss at no head
+	weights ((4.5 x six + end) / 5.5 with growth_weight 0.5); head weights never move them."""
+	from campaign_model.train import fixed_losses
+
+	g = torch.Generator().manual_seed(3)
+	n, k = 64, c.N_VALUE_OFFSETS
+	out = {"value_logit": torch.randn(n, k, generator=g), "growth_logit": torch.randn(n, k, generator=g), "end_logit": torch.randn(n, generator=g)}
+	phi = torch.rand(n, generator=g) * 5000 + 100
+	targets, share_valid = torch.rand(n, k, generator=g), torch.ones(n, k)
+	growth, growth_valid = torch.log(phi).unsqueeze(-1) + torch.randn(n, k, generator=g) * 0.3, torch.ones(n, k)
+	end, end_valid = torch.rand(n, generator=g), torch.ones(n)
+	six, ended = fixed_losses(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, 0.5)
+	whole = float(critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, None, 0.5))
+	assert whole == pytest.approx((4.5 * six + ended) / 5.5, rel=1e-5)
+	heavy = {"w:share": torch.tensor([3.0, 1.0, 1.0]), "w:growth": torch.tensor([2.0, 0.5, 0.2]), "w:end": torch.tensor([0.3])}
+	assert float(critic_loss(out, phi, targets, share_valid, growth, growth_valid, end, end_valid, heavy, 0.5)) != pytest.approx(whole, rel=1e-3)
+
+
+def test_stage_c_the_critic_learns_our_games_and_the_policy_takes_no_step():
+	"""(the user, 2026-11-19: "train the critic only on our policy") campaign.stage "critic_own": ppo_update with the
+	policy's passes at 0 and the critic not frozen: the critic moves on our rows, no policy weight does."""
+	from dataclasses import replace
+
+	cfg, policy, critic, decisions, targets, decode, none = _update_setup(seed=23)
+	p0, c0 = copy.deepcopy(policy), copy.deepcopy(critic)
+	torch.manual_seed(9)
+	np.random.seed(9)
+	optimizer = torch.optim.Adam(policy.parameters(), lr=1e-3)
+	crit = {"module": critic, "optimizer": critic_optimizer(critic, cfg), "rows": np.array([0, 3, 5], dtype=np.int64), **none, "pool": None}
+	metrics, _ = ppo_update(policy, optimizer, decisions, targets, None, replace(cfg, passes=0), decode=decode, advantages=np.linspace(-1, 1, len(decisions)).astype(np.float32), critic=crit)
+	assert metrics["steps"] == 0 and np.isfinite(metrics["critic_loss_own_first"])
+	assert all(torch.equal(a, b) for (_, a), (_, b) in zip(policy.named_parameters(), p0.named_parameters()))
+	assert any(not torch.equal(a, b) for (_, a), (_, b) in zip(critic.named_parameters(), c0.named_parameters()))
+
+
+def test_stage_d_reset_makes_both_optimizers_fresh_and_lr_scale_1_once_a_mark():
+	"""(the user, 2026-11-19: "kill the optimizer") learner.reset_optimizers: Adam's state empty for both networks, the
+	KL control's lr_scale 1, the mark kept (the learner's start compares it: a restart under the same mark keeps them)."""
+	from types import SimpleNamespace
+
+	from campaign_model.learner import reset_optimizers
+	from campaign_model.train import make_optimizer
+
+	cfg = CampaignConfig(**SMALL, critic_net=True)
+	torch.manual_seed(5)
+	policy = build_model(model_kwargs(cfg))
+	critic = Critic(**critic_kwargs(cfg, model_kwargs(cfg)))
+	learner = SimpleNamespace(config=cfg, model=policy, critic=critic, optimizer=make_optimizer(policy, cfg), critic_optimizer=critic_optimizer(critic, cfg), lr_scale=0.3, optimizers_reset="")
+	for opt, net in ((learner.optimizer, policy), (learner.critic_optimizer, critic)):  # (a step each: moments to throw away)
+		for p in net.parameters():
+			p.grad = torch.ones_like(p)
+		opt.step()
+	assert learner.optimizer.state and learner.critic_optimizer.state
+	old = (learner.optimizer, learner.critic_optimizer)
+	reset_optimizers(learner, "stageD")
+	assert not learner.optimizer.state and not learner.critic_optimizer.state and learner.lr_scale == 1.0 and learner.optimizers_reset == "stageD"
+	assert learner.optimizer is not old[0] and learner.critic_optimizer is not old[1]
+	assert [g["lr"] for g in learner.optimizer.param_groups] == [g["lr"] for g in make_optimizer(policy, cfg).param_groups]

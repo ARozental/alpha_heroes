@@ -8,6 +8,7 @@
 #include "Ledger.h"
 
 #include "lib/AsyncRunner.h"
+#include "lib/ConditionalWait.h" // (TerminationRequestedException: the turn task's catch)
 #include "lib/CConfigHandler.h"
 #include "lib/CCreatureHandler.h"
 #include "lib/IGameSettings.h"
@@ -147,7 +148,8 @@ void AlphaMapAI::initGameInterface(std::shared_ptr<Environment> environment, std
 	cb->unlockGsWhenWaiting = true;
 
 	const auto color = boost::to_upper_copy(playerID.toString());
-	modelName = ::env("ALPHA_MAP_MODEL", "current");
+	// (e5 / b1 2026-11-27, the head-to-head arms: ALPHA_MAP_MODEL_<COLOUR> serves this seat its own model, else ALPHA_MAP_MODEL)
+	modelName = ::env("ALPHA_MAP_MODEL_" + color, ::env("ALPHA_MAP_MODEL", "current"));
 	recordSocket = ::env("ALPHA_MAP_RECORD_SOCKET");
 	recordsPerDecision = ::env("ALPHA_MAP_RECORD_FORMAT", "1") == "2";
 	gameKey = sessionKey(::env("ALPHA_MAP_GAME_KEY", "game"));
@@ -222,13 +224,29 @@ void AlphaMapAI::yourTurn(QueryID queryID)
 	runAsync("answering the turn", [this, queryID]() { answer(queryID, 0); });
 	asyncTasks->run([this]() noexcept
 	{
+		// (b1 2026-11-28, crash code 134: an exception leaving this noexcept task is std::terminate. When the game is decided while
+		// the turn runs, VCMI's shutdown throws TerminationRequestedException out of the callback's calls (makeTurn's own try
+		// does not cover its sendRecords / endTurn): about 1 game in 80 died with "Disaster happened. Reason: Thread termination
+		// requested" after "Player ... won". The result was whole; the process aborted)
+		try
 		{
-			std::unique_lock lock(statusMutex);
-			while(!stopping && !isFree())
-				statusChanged.wait_for(lock, std::chrono::milliseconds(10));
+			{
+				std::unique_lock lock(statusMutex);
+				while(!stopping && !isFree())
+					statusChanged.wait_for(lock, std::chrono::milliseconds(10));
+			}
+			std::shared_lock gsLock(CGameState::mutex);
+			makeTurn();
 		}
-		std::shared_lock gsLock(CGameState::mutex);
-		makeTurn();
+		catch(const TerminationRequestedException &)
+		{
+			// (the game ended under the turn: nothing left to do)
+		}
+		catch(const std::exception & e)
+		{
+			logAi->error("AlphaMapAI %s: the turn task failed: %s", playerID.toString(), e.what());
+			++errors;
+		}
 	});
 }
 
@@ -245,6 +263,7 @@ void AlphaMapAI::makeTurn()
 			seenToday.clear(); // (bundle 60's loop guard: a new day's states)
 			loopsToday.clear();
 			futile.clear();
+			savingToday.clear(); // (batch 2: a new day's purchases)
 		}
 		activeHero = ObjectInstanceID(); // the dialogs' context: no hero yet this turn (a question before our first
 		activeTarget = int3(-1, -1, -1); // move, a start-of-turn event, got yesterday's last hero: 2026-10-28 review)
@@ -265,7 +284,7 @@ void AlphaMapAI::makeTurn()
 			std::optional<PlanTargets> plan; // (and its plan there: labels both, never inputs)
 			std::vector<std::pair<int, int>> accept; // (and our other entries that follow it)
 			adviceFallback = false;
-			if(nk2Inputs || adviceDrawn()) // (its view as inputs: its plan at every turn decision, before our forward)
+			if(!sdayStep() && (nk2Inputs || adviceDrawn())) // (its view as inputs: its plan at every turn decision, before our forward; an S-day step asks none: phase 2.1)
 				advice = advise(decision, plan, accept);
 			if(nk2Inputs)
 			{
@@ -586,9 +605,82 @@ void AlphaMapAI::connectInference(bool waiting)
 	}
 }
 
+void AlphaMapAI::refreshArmDay()
+{
+	if(armEvery <= 0)
+		return;
+	const int today = cb->getDate(Date::DAY);
+	if(today == armDay)
+		return;
+	armDay = today;
+	const bool dayKinds = armArms.find_first_of("DME") != std::string::npos;
+	const bool armToday = (today + playerID.getNum()) % armEvery == 0;
+	if(dayKinds && armToday) // (the kind first, among the mask's letters: a day kind from the day's first decision on)
+	{
+		char kind = armArms[std::uniform_int_distribution<size_t>(0, armArms.size() - 1)(armRng)];
+		const bool hasD = armArms.find('D') != std::string::npos, hasE = armArms.find('E') != std::string::npos;
+		if(armSdayShare >= 0 && (hasD || hasE)) // (phase 2.1's play share: an S-day at that chance (D or E, armDsplit), else the others alike)
+		{
+			std::string rest;
+			for(const char k : armArms)
+				if(k != 'D' && k != 'E')
+					rest += k;
+			const bool sday = std::uniform_real_distribution<double>(0.0, 1.0)(armRng) < armSdayShare;
+			const char scorerDay = hasD && hasE ? (std::uniform_real_distribution<double>(0.0, 1.0)(armRng) < armDsplit ? 'D' : 'E') : hasD ? 'D' : 'E';
+			kind = sday || rest.empty() ? scorerDay : rest[std::uniform_int_distribution<size_t>(0, rest.size() - 1)(armRng)];
+		}
+		if(kind == 'D' || kind == 'M' || kind == 'E')
+		{
+			dayKind = kind == 'D' ? 3 : kind == 'M' ? 4 : 5;
+			dayKindDate = today;
+			armAt = -1;
+		}
+		else
+		{
+			dayArm = std::string("SRN").find(kind);
+			armAt = std::uniform_int_distribution<int>(0, armSpan - 1)(armRng);
+		}
+	}
+	else
+		armAt = armToday ? std::uniform_int_distribution<int>(0, armSpan - 1)(armRng) : -1;
+}
+
+bool AlphaMapAI::sdayStep()
+{
+	if(armEvery <= 0)
+		return false;
+	refreshArmDay();
+	return (dayKind == 3 || dayKind == 5) && dayKindDate == cb->getDate(Date::DAY);
+}
+
 Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & advice, const std::optional<PlanTargets> & plan, const std::vector<std::pair<int, int>> & accept)
 {
 	Choice choice;
+	int arm = -1; // (the move scorer's measurement arm this decision: 0 S, 1 R, 2 N; -1 none)
+	if(armEvery > 0 && decision.kind == DecisionKind::TURN)
+	{
+		const int today = cb->getDate(Date::DAY);
+		const bool dayKinds = armArms.find_first_of("DME") != std::string::npos;
+		refreshArmDay();
+		if(dayKindDate == today && dayKind >= 3)
+			arm = dayKind == 4 && !advice ? -1 : dayKind; // (an M step without the advice in this state: not one)
+		else if(dayKinds && armAt >= 0 && decisionsToday == armAt)
+		{
+			arm = static_cast<int>(dayArm);
+			armAt = -1;
+			if(arm == 2 && !advice)
+				arm = -1;
+		}
+		else if(armAt >= 0 && decisionsToday == armAt)
+		{
+			arm = std::uniform_int_distribution<int>(0, 2)(armRng);
+			armAt = -1;
+			if(armArms.find("SRN"[arm]) == std::string::npos)
+				arm = -1; // (an arm off: ALPHA_MAP_ARM_ARMS)
+			if(arm == 2 && !advice)
+				arm = -1; // (no null arm without the advice in this state)
+		}
+	}
 	try
 	{
 		decision.inputs.values[static_cast<size_t>(In::mem)] = memory;
@@ -611,7 +703,7 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 				std::scoped_lock lock(inferenceMutex);
 				if(!inference)
 					throw std::runtime_error("no model");
-				version = inference->request(modelName, 1, inputs, reply);
+				version = inference->request(arm == 0 || arm == 3 ? std::string("scorer") : arm == 5 ? std::string("scorer_sampled") : modelName, 1, inputs, reply);
 				break;
 			}
 			catch(const std::exception & e)
@@ -647,8 +739,35 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 			for(size_t i = 0; i < memory.size() && i < next.size(); ++i)
 				memory[i] = std::llround(std::clamp(next[i], -1.0f, 1.0f) * MEMORY_SCALE);
 		}
-		choice = sample(decision, outputs);
-		if(advice && followAdvice > 0 && std::uniform_real_distribution<double>(0.0, 1.0)(followRng) < followAdvice)
+		if(arm == 1) // (R: the type uniform over the legal ones of ALPHA_MAP_ARM_TYPES, the scorer arm's option set; then every draw uniform over the legal entries)
+		{
+			Outputs limited = outputs;
+			if(!armTypes.empty())
+			{
+				auto & types = limited.values[static_cast<size_t>(Out::type_logp)];
+				for(size_t t = 0; t < types.size(); ++t)
+					if(std::find(armTypes.begin(), armTypes.end(), static_cast<int>(t)) == armTypes.end())
+						types[t] = -std::numeric_limits<float>::infinity();
+			}
+			bool any = false;
+			for(const float v : limited[Out::type_logp])
+				any = any || std::isfinite(v);
+			const double kept = temperature;
+			if(any)
+			{
+				temperature = 1e9;
+				choice = sample(decision, limited);
+				temperature = kept;
+			}
+			else
+			{
+				arm = -1; // (no allowed legal type here: not an arm)
+				choice = sample(decision, outputs);
+			}
+		}
+		else
+			choice = sample(decision, outputs);
+		if(advice && (arm == 2 || arm == 4 || (arm < 0 && followAdvice > 0 && std::uniform_real_distribution<double>(0.0, 1.0)(followRng) < followAdvice))) // (N and M always the advice; S, R and D never)
 		{
 			// (a test's only, ALPHA_MAP_FOLLOW_ADVICE: its choice played at this chance instead of ours; the sample drawn all
 			// the same and the chance from a generator of its own, so the arms' draws stay in step)
@@ -656,6 +775,13 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 			choice.index = advice->index;
 			choice.cell = advice->cell;
 			choice.logp = 0;
+		}
+		bool capped = false;
+		if(arm == 3 && armDcap > 0 && decisionsToday >= armDcap - 1) // (a D day's cap: its armDcap-th TURN decision ends the day, flagged)
+		{
+			choice = Choice();
+			choice.type = static_cast<int>(ActionType::END);
+			capped = true;
 		}
 		Record entry;
 		entry.day = cb->getDate(Date::DAY);
@@ -668,6 +794,8 @@ Choice AlphaMapAI::decide(Decision & decision, const std::optional<Choice> & adv
 			entry.advice = advice;
 			entry.flags |= RECORD_ADVICE | (adviceFallback ? RECORD_FALLBACK : 0);
 		}
+		if(arm >= 0)
+			entry.flags |= (arm == 0 ? RECORD_ARM_S : arm == 1 ? RECORD_ARM_R : arm == 2 ? RECORD_ARM_N : arm == 3 ? RECORD_ARM_SDAY : arm == 4 ? RECORD_ARM_MDAY : RECORD_ARM_EDAY) | (capped ? RECORD_ARM_DCAP : 0);
 		if(plan)
 		{
 			entry.plan = plan;
@@ -810,7 +938,9 @@ std::string AlphaMapAI::teacherJson() const
 	std::string unmatched;
 	for(const auto & [kind, count] : teacherUnmatched)
 		unmatched += (unmatched.empty() ? "\"" : ", \"") + kind + "\": " + std::to_string(count);
-	return ", \"teacher\": {\"matched\": " + std::to_string(teacherMatched) + ", \"approximate\": " + std::to_string(teacherApproximate) + ", \"unmatched\": {" + unmatched + "}}";
+	const auto keep = teacherKeep > 0 ? ", \"keep\": {\"r\": " + std::to_string(teacherKeep) + ", \"days\": " + std::to_string(keepDays) + ", \"seen\": " + std::to_string(keepSeenAll) + ", \"kept\": " + std::to_string(keepKeptAll)
+		+ ", \"light\": " + (teacherLight ? "true" : "false") + ", \"light_checked\": " + std::to_string(lightChecked) + ", \"light_mismatch\": " + std::to_string(lightMismatch) + "}" : std::string();
+	return ", \"teacher\": {\"matched\": " + std::to_string(teacherMatched) + ", \"approximate\": " + std::to_string(teacherApproximate) + ", \"unmatched\": {" + unmatched + "}" + keep + "}";
 }
 
 void AlphaMapAI::noEffect(const Choice & choice)
@@ -832,19 +962,34 @@ void AlphaMapAI::sendRecords(bool final)
 	if(recordSocket.empty())
 		return;
 	std::vector<Record> pending;
+	std::vector<Record> shadowKept; // (ALPHA_MAP_TEACHER_SHADOW: the draw's records beside every record)
+	std::string shadowSerials;
 	std::vector<std::string> fought;
 	{
 		std::scoped_lock lock(recordsMutex);
 		if(final && done)
 			return; // sent already
-		pending.swap(records);
+		if(teacherKeep > 0) // (the teacher's day draws: only finished days go, every one at the end)
+		{
+			if(final || cb->getDate(Date::DAY) != keepDay)
+				closeKeepDay();
+			if(keepShadow)
+			{
+				shadowKept.swap(keptDone);
+				shadowSerials.swap(keptSerials);
+			}
+			else
+				pending.swap(keptDone);
+		}
+		if(teacherKeep <= 0 || keepShadow)
+			pending.swap(records);
 		fought.swap(battles);
 		done = done || final;
 	}
 	const auto color = boost::to_upper_copy(playerID.toString());
 	try
 	{
-		if(!pending.empty())
+		if(!pending.empty() || !shadowKept.empty())
 		{
 			// "AMZ2" (ALPHA_MAP_RECORD_FORMAT=2, asked by a trainer that reads it): the count, then each decision
 			// (campaign_model/records.py) with its inputs zlib-compressed on their own at level 1, which the trainer keeps as
@@ -898,39 +1043,48 @@ void AlphaMapAI::sendRecords(bool final)
 				packed.resize(size);
 				return packed;
 			};
-			std::string payload;
-			if(recordsPerDecision)
+			auto pack = [&](const std::vector<Record> & list)
 			{
-				payload = "AMZ2";
-				put<uint32_t>(payload, static_cast<uint32_t>(pending.size()));
-				for(const auto & r : pending)
+				std::string payload;
+				if(recordsPerDecision)
 				{
-					header(payload, r);
-					const auto packed = deflate(r.inputs);
-					put<uint32_t>(payload, static_cast<uint32_t>(packed.size()));
-					payload += packed;
+					payload = "AMZ2";
+					put<uint32_t>(payload, static_cast<uint32_t>(list.size()));
+					for(const auto & r : list)
+					{
+						header(payload, r);
+						const auto packed = deflate(r.inputs);
+						put<uint32_t>(payload, static_cast<uint32_t>(packed.size()));
+						payload += packed;
+					}
 				}
-			}
-			else
-			{
-				std::string raw = "AMR1";
-				put<uint32_t>(raw, static_cast<uint32_t>(pending.size()));
-				for(const auto & r : pending)
+				else
 				{
-					header(raw, r);
-					raw += r.inputs;
+					std::string raw = "AMR1";
+					put<uint32_t>(raw, static_cast<uint32_t>(list.size()));
+					for(const auto & r : list)
+					{
+						header(raw, r);
+						raw += r.inputs;
+					}
+					payload = "AMZ1";
+					put<uint32_t>(payload, static_cast<uint32_t>(raw.size()));
+					payload += deflate(raw);
 				}
-				payload = "AMZ1";
-				put<uint32_t>(payload, static_cast<uint32_t>(raw.size()));
-				payload += deflate(raw);
-			}
-			sendToRecordServer(recordSocket, gameKey + ":" + color + "#" + std::to_string(recordsSent++), payload);
+				return payload;
+			};
+			if(!pending.empty())
+				sendToRecordServer(recordSocket, gameKey + ":" + color + "#" + std::to_string(recordsSent++), pack(pending));
+			if(!shadowKept.empty()) // (ALPHA_MAP_TEACHER_SHADOW: the draw's records, apart; campaign_model/records.collect sets them aside)
+				sendToRecordServer(recordSocket, gameKey + ":" + color + "~kept#" + std::to_string(keptSent++), pack(shadowKept));
 		}
+		if(!shadowSerials.empty()) // (and the serials it kept a day: [[day, [serial, ...]], ...])
+			sendToRecordServer(recordSocket, gameKey + ":" + color + ":keep#" + std::to_string(keptSent), "[" + shadowSerials + "]");
 		for(const auto & battleJson : fought) // (after the records: the decisions they point to are in)
 			sendToRecordServer(recordSocket, gameKey + ":" + color + ":battle#" + std::to_string(battlesSent++), battleJson);
 		if(final)
 		{
-			const auto done = ", \"traded_purchases\": " + std::to_string(tradedPurchases) + ", \"boats\": " + std::to_string(boatsBuilt) + ", \"loops_cut\": " + std::to_string(loopsCut) + ", \"probes_no_way\": " + std::to_string(probesNoWay) + ", \"loops_cut_types\": {" + [this] { std::string out; for(const auto & [type, n] : loopsCutTypes) out += (out.empty() ? "\"" : ", \"") + std::to_string(type) + "\": " + std::to_string(n); return out; }() + "}" + ", \"skills_bought\": " + std::to_string(skillsBought) + ", \"stacks_merged\": " + std::to_string(stacksMerged) + ", \"multi_actions\": " + std::to_string(multiActions) + ", \"take_mismatches\": " + std::to_string(takeMismatches);
+			const auto done = ", \"traded_purchases\": " + std::to_string(tradedPurchases) + ", \"boats\": " + std::to_string(boatsBuilt) + ", \"loops_cut\": " + std::to_string(loopsCut) + ", \"saves\": " + std::to_string(savesMade) + ", \"probes_no_way\": " + std::to_string(probesNoWay) + ", \"loops_cut_types\": {" + [this] { std::string out; for(const auto & [type, n] : loopsCutTypes) out += (out.empty() ? "\"" : ", \"") + std::to_string(type) + "\": " + std::to_string(n); return out; }() + "}" + ", \"skills_bought\": " + std::to_string(skillsBought) + ", \"stacks_merged\": " + std::to_string(stacksMerged) + ", \"multi_actions\": " + std::to_string(multiActions) + ", \"take_mismatches\": " + std::to_string(takeMismatches) + ", \"openings\": " + std::to_string(openingsMade) + ", \"openings_failed\": " + std::to_string(openingsFailed) + ", \"opening_exchange_decisions\": " + std::to_string(openingExchangeDecisions) + ", \"garrison_releases\": " + std::to_string(garrisonReleases) + ", \"garrison_releases_failed\": " + std::to_string(garrisonReleasesFailed);
 			const auto summary = "{\"errors\": " + std::to_string(errors) + ", \"failed_actions\": " + std::to_string(failedActions) + done + teacherJson() + adviceJson() + "}";
 			sendToRecordServer(recordSocket, gameKey + ":" + color + ":done", summary);
 		}
@@ -1163,6 +1317,7 @@ void AlphaMapAI::exchange(ObjectInstanceID first, ObjectInstanceID second, Query
 	// 2026-11-01; Nullkiller2 makes a few); exchangeActions at most (ALPHA_MAP_EXCHANGE_ACTIONS, 8 by default; 1: one
 	// action a meeting, then the dialog closes with no decision of its own, END the "leave as is")
 	futile.clear();
+	exchangeDecisionsLast = 0;
 	for(int n = 0; n < exchangeActions && !stopping; ++n)
 	{
 		auto decision = encode(DecisionKind::EXCHANGE, first, second);
@@ -1176,6 +1331,7 @@ void AlphaMapAI::exchange(ObjectInstanceID first, ObjectInstanceID second, Query
 		if(nk2Inputs)
 			labelInputs(decision, advice);
 		const auto choice = decide(decision, advice, std::nullopt, accept);
+		++exchangeDecisionsLast;
 		if(choice.type != static_cast<int>(ActionType::ARMY) && choice.type != static_cast<int>(ActionType::ARTIFACT) && choice.type != static_cast<int>(ActionType::MULTI))
 			break;
 		if(loopGuard)

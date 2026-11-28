@@ -24,6 +24,7 @@ will train on, so no game is played to be dropped and none of this work shares t
 
 Items are plain dicts of numpy arrays and numbers (pickled by value between the processes; a battle's is a few MB).
 """
+import dataclasses
 import json
 import math
 import multiprocessing
@@ -33,6 +34,7 @@ import secrets
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -51,8 +53,8 @@ from .data import SPARSE_INPUTS, Sparse, battle_examples, check_record, collate,
 KEPT_RUNS = deque(maxlen=9)  # (the VCMI logs of clean games with actions that changed nothing: the newest 8 a process)
 from .losses import normalize_advantages
 
-MEMORY_FLOOR_GB = 4.5  # no new game here under this much available memory (Linux; elsewhere unknown: no limit). Games grow after they start (a VCMI client, the worker's arrays), and runtime/memwatch.sh stops a run under 1.5 GB: it did, 2026-10-30 23:27. The trainer's own swing is kept free besides (memory_allows); what still runs past the floor the guard sheds a game at a time (runtime/memwatch.sh). (6 GB on 2026-11-01 13:38-15:00 CST deadlocked joint7: the trainer at its peak, 5.6 GB left, no game could start, and it waited for games)
-LAST_GAME_GB = 3.5  # one game of a kind plays while this much is available, whatever the floor says: the run never waits for memory only games would free (over the guard's shedding level, 3 GB)
+MEMORY_FLOOR_GB = 4.5  # no new game here under this much available memory (Linux; elsewhere unknown: no limit). Games grow after they start (a VCMI client, the worker's arrays). runtime/memwatch.sh stops the run's unit only when available memory is under 0.5 GB AND free swap under 2 GB (since 2026-11-01 17:05; it stopped joint7 at 1.5 GB on 2026-10-30 23:27), and the keeper starts it again (at most 3 in 6 h); it sheds no game unless SHED_AVAILABLE_GB is set (default 0: off; no run sets it). The trainer's own swing is kept free besides (memory_allows). (6 GB on 2026-11-01 13:38-15:00 CST deadlocked joint7: the trainer at its peak, 5.6 GB left, no game could start, and it waited for games.)
+LAST_GAME_GB = 3.5  # one game of a kind plays while this much is available, whatever the floor says: the run never waits for memory only games would free (no guard sheds games by default; memwatch stops the unit only under 0.5 GB with under 2 GB swap free)
 SLOT_HELLO_SECONDS = 30
 NEUTRAL_AI = "BattleAI"  # the wandering monsters' battle AI in generated battles, as in a campaign game
 TRACE_EVERY = 20  # worker 0 keeps the compact record of one battle in this many, for the run's traces
@@ -92,6 +94,86 @@ def inference_ready(address, family):
 		socket.setdefaulttimeout(before)
 
 
+NK2_MEMORY_EVERY = 5.0  # s between an NK2 game's memory reads (Runner.nk2: a runaway grew ~50-100 MB/s, 2026-11-19)
+
+
+def tree_rss_gb(pid):
+	"""The resident memory of a process and every process under it, GB (ps, so the same on Linux and macOS); None if it
+	cannot be read. An NK2 game's: headless.sh and its client and server."""
+	try:
+		out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,rss="], capture_output=True, text=True, timeout=10).stdout
+	except Exception:  # noqa: BLE001
+		return None
+	children, rss = {}, {}
+	for line in out.splitlines():
+		parts = line.split()
+		if len(parts) == 3 and all(x.isdigit() for x in parts):
+			p, parent, kb = (int(x) for x in parts)
+			children.setdefault(parent, []).append(p)
+			rss[p] = kb
+	if pid not in rss:
+		return None
+	total, todo = 0, [pid]
+	while todo:
+		p = todo.pop()
+		total += rss.get(p, 0)
+		todo.extend(children.get(p, ()))
+	return total / 2**20
+
+
+def tail_text(path, lines=200, limit=400_000):
+	"""A text file's last lines (its last `limit` bytes read: a runaway's log can be huge)."""
+	try:
+		with open(path, "rb") as f:
+			f.seek(0, 2)
+			f.seek(max(0, f.tell() - limit))
+			return b"\n".join(f.read().splitlines()[-lines:]).decode("utf-8", "replace")
+	except OSError as error:
+		return f"({error})"
+
+
+def nk2_trip_report(game, spec, map_name, held, cap, seconds, name="nk2_trip.txt"):
+	"""An NK2 game over its memory cap (Runner.nk2), before it is ended: into its run directory, nk2_trip.txt (its
+	spec and map, so it can be replayed alone; its process tree's memory per process; the records received so far, their
+	bytes, the newest day and keys; the last 200 lines of VCMI's client and server logs) and the map itself (map.vmap).
+	e5, 2026-11-19: the teacher's recorder holds a turn's records in memory until the turn's END, so a turn that never
+	ends grows without bound; this says whether that is what ran away."""
+	import shutil
+
+	from battle_model import play as battle_play
+	from campaign_model.play import latest_day, run_dir_of
+
+	run = run_dir_of(game.process.pid)
+	if run is None:
+		return None
+	out = [f"game {spec.get('key')}: over {cap:g} GB ({held:.2f} GB) at {seconds:.0f} s", f"map {map_name} seed {spec.get('seed')} players {spec.get('players')} size {spec.get('size')} days {spec.get('days')}", ""]
+	try:
+		table = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,rss=,comm="], capture_output=True, text=True, timeout=10).stdout
+		rows = [line.split(None, 3) for line in table.splitlines() if len(line.split(None, 3)) == 4]
+		children = {}
+		for pid, ppid, rss, comm in rows:
+			children.setdefault(ppid, []).append((pid, rss, comm))
+		out.append("the process tree (pid, RSS GB, command):")
+		todo = [(str(game.process.pid), 0)]
+		by_pid = {pid: (rss, comm) for pid, _, rss, comm in rows}
+		while todo:
+			pid, depth = todo.pop()
+			rss, comm = by_pid.get(pid, ("0", "?"))
+			out.append(f"{'  ' * depth}{pid} {int(rss) / 2**20:.2f} {comm}")
+			todo.extend((child, depth + 1) for child, _, _ in children.get(pid, ()))
+	except Exception as error:  # noqa: BLE001
+		out.append(f"(ps failed: {error})")
+	records = dict(getattr(game.server, "records", {}) or {})
+	out += ["", f"records received: {len(records)} messages, {sum(len(v) for v in records.values()) / 2**20:.1f} MB, newest day {latest_day(records)}", "the newest keys: " + ", ".join(list(records)[-12:]), ""]
+	for log in ("VCMI_Client_log.txt", "VCMI_Server_log.txt"):  # (not "name": the report's own file name)
+		out += [f"== the last 200 lines of logs/{log}", tail_text(Path(run) / "logs" / log), ""]
+	(Path(run) / name).write_text("\n".join(out))
+	source = battle_play.USER_DIR / (map_name + ".vmap")
+	if source.exists():
+		shutil.copy(source, Path(run) / "map.vmap")
+	return run
+
+
 def process_gb(pid, field):
 	"""A process's VmRSS or VmHWM (its peak resident memory) in GB on Linux, else None."""
 	try:
@@ -104,6 +186,7 @@ def process_gb(pid, field):
 SHARED = None  # the trainer's Shared (Supply sets it): memory_allows() in the trainer's process (the campaign eval)
 PEAK_WINDOW = 20 * 60  # s: the trainer's recent peak, over 2-3 campaign updates (each ~5-9 minutes apart)
 PEAK_EVERY = 5  # s between its samples (an update's peak lasts minutes)
+SUPPLY_STATUS_EVERY = 300  # s between the supply's status lines (Supply._status_line)
 PERMITS_EVERY = 10  # s: the campaign permits counted again at least this often (Supply._keep_allowing)
 CENSUS_EVERY = 120  # s between the trainer's memory census lines (Supply.memory_census)
 CENSUS_TYPES_EVERY = 600  # s between its counts of objects by type (gc.get_objects: seconds on a big heap)
@@ -390,8 +473,17 @@ class Shared:
 		# Eval games waiting for memory (evaluate.py): no training game starts here meanwhile, or the training's took each
 		# freed GB first and eval 53's 48 games waited 17 minutes without one starting (2026-11-01 15:20-15:37 CST)
 		self.eval_waiting = ctx.Value("i", 0, lock=False)
+		# (the move scorer's evals, e5 2026-11-22: the PC short of cores while one plays) no new campaign (measurement) game
+		# starts while it is set; the NK2 generators and the games playing go on
+		self.hold_campaign = ctx.Value("i", 0, lock=False)
+		self.sday_share = ctx.Value("d", -1.0, lock=False)  # (phase 2.1: the share of the measurement games' arm days that are S-days; the learner's ramp sets it)
+		self.dsplit = ctx.Value("d", 0.5, lock=False)  # (restart 2: of the S-days, the D days' share (the argmax), the rest E (the sampled scorer); the learner sets it)
 		self.ceilings = dict(ceilings)  # kind -> games of it at once on this machine
 		self.local = {kind: ctx.Value("i", 0, lock=False) for kind in ceilings}  # playing here now
+		# (campaign.nk2_client_cpus) which of the list's CPUs a local NK2 game holds now: claimed when a game is placed here,
+		# freed at its release. A worker's own number cannot choose it: with nk2_remote any of the 30 workers may play here,
+		# so two local games would share a CPU (b1, 2026-11-20)
+		self.cpus_held = ctx.Array("b", [0] * 256, lock=False)
 		self.remote = {kind: ctx.Value("i", 0, lock=False) for kind in ceilings}  # playing on remote slots now
 		self.permits = ctx.Value("i", 0, lock=False)  # campaign games the trainer lets start (Supply.allow)
 		self.started = ctx.Value("i", 0, lock=False)  # campaign games started (in flight = this - what the trainer got)
@@ -414,6 +506,9 @@ class Games(IterableDataset):
 		self.kind, self.config, self.run_dir = kind, config, Path(run_dir)
 		self.battle_sockets, self.campaign_sockets = [str(s) for s in battle_sockets], [str(s) for s in campaign_sockets or ()]
 		self.shared, self.token, self.listener = shared, token, listener
+		self.start_nonce = time.time_ns() % 1_000_000_007  # (this start's, set in the parent: every worker of one start the same, each start its own)
+		if kind in ("nk2", "campaign"):
+			print(f"supply: the {kind} games' seed nonce {self.start_nonce} (this start's; the battle version {int(shared.version.value)})", flush=True)
 		self.link = self.run_dir / "models" / "current.onnx"  # (named in the env, never read: the servers play)
 
 	# -- where a game plays --
@@ -423,12 +518,18 @@ class Games(IterableDataset):
 		shared, kind = self.shared, self.kind
 		if (self.run_dir / "drain").exists():  # (runtime/drain_restart.sh: the games playing finish, no new one starts)
 			return None
+		hold = int(shared.hold_campaign.value) if kind == "campaign" and getattr(shared, "hold_campaign", None) is not None else 0
+		if hold:  # (a scorer eval playing: this many of the campaign slots kept free (e5 2026-11-22 23:5x: four of fourteen); a hold at or over the ceiling, none start)
+			with shared.lock:
+				if shared.local[kind].value + shared.remote[kind].value >= shared.ceilings[kind] - hold:
+					return None
 		with shared.lock:
 			# (while an eval game waits for memory only a kind's last game starts: memory_allows' LAST_GAME_GB, so the
 			# trainer, waiting for games, never waits on the eval)
 			playing = shared.local[kind].value + shared.remote[kind].value
 			if shared.local[kind].value < shared.ceilings[kind] and (shared.eval_waiting.value == 0 or playing == 0) and memory_allows(shared, playing):
 				shared.local[kind].value += 1
+				self.cpu_slot = self._claim_cpu() if kind == "nk2" else None
 				return "here", None
 		# A remote slot's game takes little memory here (its worker exists already and holds only what it played, 20-130
 		# MB), so it waits only for LAST_GAME_GB, not the floor with the trainer's peak kept free: under that the Mac's 4
@@ -444,9 +545,24 @@ class Games(IterableDataset):
 				return "remote", conn
 		return None
 
+	def _claim_cpu(self):
+		"""The first free position of campaign.nk2_client_cpus' list (held in shared.cpus_held), or None (no list, or every
+		CPU held: the game then runs unpinned). Called under shared.lock."""
+		from campaign_model.play import cpu_list
+
+		n = min(len(cpu_list(getattr(self.config.campaign, "nk2_client_cpus", "") or "")), len(self.shared.cpus_held))
+		for i in range(n):
+			if not self.shared.cpus_held[i]:
+				self.shared.cpus_held[i] = 1
+				return i
+		return None
+
 	def release(self, where, conn):
 		with self.shared.lock:
 			(self.shared.local if where == "here" else self.shared.remote)[self.kind].value -= 1
+			if where == "here" and getattr(self, "cpu_slot", None) is not None:
+				self.shared.cpus_held[self.cpu_slot] = 0
+				self.cpu_slot = None
 		if conn is not None:
 			conn.close()
 
@@ -508,8 +624,15 @@ class Games(IterableDataset):
 		index = info.id if info else 0
 		# (and the battle model's version at the worker's start: seeded by its index alone, each worker played the same
 		# battles and games again after every restart, w2_g2_11 among them five times in a day, 2026-11-05)
-		rng = random.Random(1_000_003 * (self.config.seed + 1) + 7919 * index + (104_729 * self.config.campaign.seed if self.kind == "campaign" else 32_452_843 * (self.config.campaign.seed + 1) if self.kind == "nk2" else 0) + 15_485_863 * self.shared.version.value)
+		# (2026-11-22: the battle model frozen, its version never moves, and n starts at 1 each start: every restart
+		# replayed the same NK2 games (the same template, towns, factions and ~95% of the surface: the generator's) and the
+		# same measurement games and arms; a nonce of this start's in the NK2 stream's seeds and the move scorer's
+		# measurement games', and in the NK2 games' keys (the stream's buffer counts its games by key))
+		nonce = int(getattr(self, "start_nonce", 0)) if self.kind == "nk2" or (self.kind == "campaign" and getattr(self.config.campaign, "stage", "joint") == "scorer") else 0
+		rng = random.Random(1_000_003 * (self.config.seed + 1) + 7919 * index + (104_729 * self.config.campaign.seed if self.kind == "campaign" else 32_452_843 * (self.config.campaign.seed + 1) if self.kind == "nk2" else 0) + 15_485_863 * self.shared.version.value + 2_654_435_761 * nonce)
 		runner = Runner(self.config, self.run_dir, self.battle_sockets[index % len(self.battle_sockets)], self.campaign_sockets[index % len(self.campaign_sockets)] if self.campaign_sockets else None, self.link, f"w{index}", self.shared.version, self.shared.credit)
+		runner.sday_share = getattr(self.shared, "sday_share", None)  # (phase 2.1: the S-day share the learner's ramp sets, read at each measurement game's start)
+		runner.dsplit = getattr(self.shared, "dsplit", None)
 		stop = self.shared.stop
 		n = 0
 		unreachable = 0.0  # (when this worker last said its campaign inference was unreachable)
@@ -535,7 +658,10 @@ class Games(IterableDataset):
 					continue
 				n += 1
 				spec = runner.sample_battle(rng, index, n) if self.kind == "battle" else runner.sample_nk2(rng, index, n) if self.kind == "nk2" else runner.sample_campaign(rng, index, n)
+				if self.kind == "nk2" and nonce:  # (a key of this start's: a carried game and a new one never share one)
+					spec["key"] = f"{spec['key']}_{nonce % 1_000_000:06d}"
 				slot = self.take_server() if where == "here" else None
+				runner.cpu_slot = getattr(self, "cpu_slot", None) if where == "here" else None  # (the CPU this game claimed: nk2's client pinned to it)
 				if slot is not None:  # (both models' processes are the same: a game's battles go where its decisions do)
 					runner.battle_socket = self.battle_sockets[slot % len(self.battle_sockets)]
 					if self.campaign_sockets:
@@ -677,25 +803,46 @@ class Runner:
 		import random as random_module
 
 		from campaign_model.nk2_stream import history_problem, slim
-		from campaign_model.play import GameRun, make_map, nk2_settings, time_scale, window_settings
+		from campaign_model.play import GameRun, client_cpu_settings, make_map, nk2_settings, teacher_keep_settings, time_scale, window_settings
 		from battle_model import play as battle_play
 
 		config = self.config.campaign
 		key, players, seed, days = spec["key"], spec["players"], spec["seed"], spec["days"]
 		begun = time.time()
-		map_name = make_map(seed, players, spec["size"], config.levels, config.water)[0]
-		settings = window_settings(config) + nk2_settings(config, seed)
+		pinned = client_cpu_settings(config, self.cpu_slot) if getattr(self, "cpu_slot", None) is not None else ()  # (config.nk2_client_cpus: the CPU this game claimed when placed here)
+		# (its generator on the clients' CPUs, off the trainer's: NEVER on one CPU, where it spins forever: CMapGenerator's
+		# main thread busy-waits for jobs only TBB's workers run, and TBB on a one-CPU mask starts none; the pinned trial's
+		# 22 generators at 100% for 2 minutes, none done, 2026-11-20 15:25)
+		map_name = make_map(seed, players, spec["size"], config.levels, config.water, **({"cpus": config.nk2_client_cpus} if pinned else {}))[0]
+		settings = window_settings(config) + nk2_settings(config, seed) + teacher_keep_settings(config, seed)  # (the last: the client's draw, config.nk2_teacher_keep)
+		settings += pinned
+		cap, over = float(getattr(config, "nk2_game_gb", 2.0)), None
 		try:
 			self.game = GameRun(battle_play.SOCKET_DIR / "teacher-none.sock", map_name, days, seed, max_seconds=config.game_seconds * time_scale(spec["size"]), battle_ai="BattleAI", game_key=key, settings=settings, niceness=config.niceness, teacher=True)
 			try:
+				checked = time.monotonic()
 				while not self.game.poll(stop):
 					time.sleep(0.25)
+					if cap > 0 and time.monotonic() - checked >= NK2_MEMORY_EVERY:  # (the game's own memory: joint10 2026-11-19 14:52)
+						checked = time.monotonic()
+						held = tree_rss_gb(self.game.process.pid)
+						if held is not None and held > cap:
+							over = held
+							try:  # (before the end: the game still as it ran away; a diagnostic, never the worker's end)
+								nk2_trip_report(self.game, spec, map_name, held, cap, time.time() - begun)
+							except Exception as error:  # noqa: BLE001
+								print(f"supply: the NK2 trip report failed ({type(error).__name__}: {str(error)[:160]})", flush=True)
+							self.game.terminate()
+							break
 				game, info = self.game.result()
 			finally:
 				self.game.terminate()
 				self.game = None
 		finally:
 			(battle_play.USER_DIR / (map_name + ".vmap")).unlink(missing_ok=True)
+		if over is not None:  # (its run directory kept, nk2_trip.txt in it: VCMI's logs of a runaway)
+			yield {"kind": "failed", "what": "nk2", "message": f"game {key} ({map_name}, {players} players): over {cap:g} GB of memory ({over:.1f} GB at {time.time() - begun:.0f} s): ended (run {info.run_dir})", "over_memory": True}
+			return
 		if not (info.status.startswith("stopped") or "exit code 0" in info.status):
 			yield {"kind": "failed", "what": "nk2", "message": f"game {key} ({map_name}, {players} players): {info.status} (run {info.run_dir})"}
 			return
@@ -703,12 +850,24 @@ class Runner:
 
 		shutil.rmtree(info.run_dir, ignore_errors=True)
 		game.days = days
-		game = slim(game, random_module.Random(int(seed) * 7919 + 17))
+		game = slim(game, random_module.Random(int(seed) * 7919 + 17), pairs=getattr(config, "stage", "joint") == "scorer")  # (the move scorer: each drawn decision with its next)
 		problem = history_problem(game)
 		if problem is not None:
 			yield {"kind": "failed", "what": "nk2", "message": f"game {key}: the history check: {problem}", "check": True}
 			return
-		yield {"kind": "nk2", "key": key, "game": game, "seconds": time.time() - begun, "host": socket.gethostname()}  # (where it played: the stream's games by machine)
+		wide, why = 0, {}
+		if getattr(config, "nk2_narrow", False):  # (the narrow row, records.narrow_record: once a kept record, here where the game played)
+			from campaign_model.records import narrow_misses, narrow_record
+
+			for i, d in enumerate(game.decisions):
+				blob, ok = narrow_record(d.inputs)
+				game.decisions[i] = d if blob is d.inputs else dataclasses.replace(d, inputs=blob)
+				wide += 0 if ok else 1
+				for name, (vmin, vmax, low, high) in ({} if ok else narrow_misses(d.inputs)).items():  # (which tensors kept it wide: e5 2026-11-20)
+					e = why.setdefault(name, [0, vmin, vmax, low, high])
+					e[0], e[1], e[2] = e[0] + 1, min(e[1], vmin), max(e[2], vmax)
+		yield {"kind": "nk2", "key": key, "game": game, "seconds": time.time() - begun, "host": socket.gethostname(), "wide_rows": wide, "wide_tensors": why,
+			"map": str(map_name), "seed": int(spec["seed"]), "players": int(spec["players"]), "size": int(spec["size"])}  # (the held-out's record of its games: learner.nk2_arrived)  # (where it played: the stream's games by machine)
 
 	def battle(self, spec, keep_record=False):
 		"""Plays one generated battle here; yields its items (one a recorded side)."""
@@ -759,6 +918,24 @@ class Runner:
 
 		settings.update(window_settings(self.config.campaign))  # (schema 17: a hero's further windows, the entrances with no exit seen)
 		settings.update(nk2_settings(self.config.campaign, seed))  # (schema 19: Nullkiller2's view as inputs, off in a share of the games)
+		if getattr(self.config.campaign, "stage", "joint") == "scorer":  # (the move scorer's measurement games: Nullkiller2's play but the arm decisions, AlphaMapAI.h armEvery)
+			settings["ALPHA_MAP_NK2_ADVICE"] = "1"
+			settings["ALPHA_MAP_FOLLOW_ADVICE"] = "1"
+			settings["ALPHA_MAP_ARM_EVERY"] = str(int(getattr(self.config.campaign, "scorer_arm_every", 3)))
+			settings["ALPHA_MAP_ARM_SEED"] = str(int(seed) * 104729 + 7)
+			settings["ALPHA_MAP_ARM_ARMS"] = str(getattr(self.config.campaign, "scorer_arm_arms", "SRN"))
+			settings["ALPHA_MAP_ARM_TYPES"] = str(getattr(self.config.campaign, "scorer_arm_types", ""))
+			if getattr(self.config.campaign, "scorer_view_off", False):  # (phase 2.1: NK2's view off at the inputs, as the training rows have it; the advice still asked)
+				settings["ALPHA_MAP_NK2_INPUTS"] = "0"
+			share = getattr(self, "sday_share", None)  # (the trainer's value, handed to this worker's runner: Games.__iter__)
+			arms_mask = str(getattr(self.config.campaign, "scorer_arm_arms", ""))
+			if ("D" in arms_mask or "E" in arms_mask) and share is not None and share.value >= 0:
+				settings["ALPHA_MAP_ARM_SDAY_SHARE"] = f"{share.value:.4f}"
+			split = getattr(self, "dsplit", None)
+			if split is not None:
+				settings["ALPHA_MAP_ARM_DSPLIT"] = f"{split.value:.4f}"
+			if int(getattr(self.config.campaign, "scorer_dcap", 0) or 0) > 0:
+				settings["ALPHA_MAP_ARM_DCAP"] = str(int(self.config.campaign.scorer_dcap))
 		return tuple(settings.items())
 
 	def campaign(self, spec, stop=None):
@@ -777,14 +954,28 @@ class Runner:
 		map_name = spec["map"] if game_map else make_map(seed, players, spec["size"], config.levels, config.water)[0]
 		try:
 			self.game = GameRun(
-				self.campaign_socket, map_name, spec["days"], seed, max_seconds=config.game_seconds * time_scale(spec["size"]), battle_ai="AlphaBattleAI", game_key=key,
+				self.campaign_socket, map_name, spec["days"], seed, max_seconds=config.game_seconds * time_scale(spec["size"]), battle_ai="BattleAI" if getattr(config, "stage", "joint") == "scorer" else "AlphaBattleAI", game_key=key,
 				settings=self.campaign_settings(key, seed), niceness=config.niceness, temperature=config.temperature,
 			)
+			cap, over, checked = float(getattr(config, "campaign_game_gb", 3.0)), None, time.monotonic()
 			try:
 				while not self.game.poll(stop):
 					yield from self._battles(key)
 					time.sleep(0.25)
+					if cap > 0 and time.monotonic() - checked >= NK2_MEMORY_EVERY:  # (the game's own memory, as the NK2 games')
+						checked = time.monotonic()
+						held = tree_rss_gb(self.game.process.pid)
+						if held is not None and held > cap:
+							over = held
+							try:
+								nk2_trip_report(self.game, spec, map_name, held, cap, time.time() - self.game.started, name="memory_trip.txt")
+							except Exception as error:  # noqa: BLE001
+								print(f"supply: the memory trip report failed ({type(error).__name__}: {str(error)[:160]})", flush=True)
+							self.game.terminate()
+							break
 				game, info = self.game.result()
+				if over is not None:  # (a failed game: its records up to then used, as the others', its run directory kept)
+					info.status = f"killed: over {cap:g} GB of memory ({over:.1f} GB)"
 			finally:
 				# Ended first if still running: an exception here (the worker's SIGTERM in the sleep, a remote slot's
 				# send failing) left the game unreferenced, so close() could not end its VCMI (2026-10-31 review)
@@ -907,8 +1098,9 @@ class Supply:
 		self.ctx = forkserver.context()  # (fork_preload: every module a worker imports, once, frozen: inherited)
 		# (battle_frozen: no battle loader; campaign.stage "critic", the critic alone on NK2 games: no campaign loader, every
 		# slot here and remote plays the NK2 stream's games)
-		critic_only = campaign and getattr(config.campaign, "stage", "joint") == "critic"
-		ceilings = {**({} if getattr(config, "battle_frozen", False) else {"battle": config.generated_actors}), **({"campaign": config.campaign.games} if campaign and not critic_only else {})}
+		critic_only = campaign and getattr(config.campaign, "stage", "joint") in ("critic", "scorer")  # (the move scorer too: NK2 games only)
+		arm_games = int(getattr(config.campaign, "scorer_arm_games", 0) or 0) if campaign and getattr(config.campaign, "stage", "joint") == "scorer" else 0  # (the move scorer's measurement games)
+		ceilings = {**({} if getattr(config, "battle_frozen", False) else {"battle": config.generated_actors}), **({"campaign": config.campaign.games} if campaign and not critic_only else {"campaign": arm_games} if arm_games else {})}
 		if campaign and getattr(config.campaign, "nk2_stream", False):  # (the critic's Nullkiller2 games, made on the fly: nk2_stream.py)
 			ceilings["nk2"] = int(config.campaign.nk2_games)
 		self.shared = Shared(self.ctx, ceilings, servers=len(pool.server.socket_paths))
@@ -925,7 +1117,8 @@ class Supply:
 		threading.Thread(target=self._watch_trainer, daemon=True).start()
 		self.stats = Counter()
 		self.game_decisions = 1500.0  # a campaign game's decisions, a running mean (the permits' estimate)
-		# From the finished games a resumed run took back (learner.py's spool), when there are: at 1,500 against 14 of
+		# From the finished games waiting in the learner, when there are (none at a resume since 2026-11-20: a stop drops
+		# our own games, learner._drop_spool; kept for a learner that holds some at the start): at 1,500 against 14 of
 		# ~7,900 decisions the waiting looked like 3 updates' worth, the permits stayed 0 and no game played until those
 		# were trained (2026-11-01 15:46-16:00 CST)
 		waiting = [len(game.decisions) for game, _ in getattr(campaign, "finished", ())]
@@ -1001,6 +1194,9 @@ class Supply:
 
 	def start(self):
 		for kind, dataset in self.datasets.items():
+			if self.workers(kind) <= 0:  # (a kind with no workers here or remote, e.g. the scorer's eval-only line's nk2 at 0: no loader, nothing pulled; e5's eval-only line 2026-11-23)
+				print(f"supply: no {kind} loader (0 workers)", flush=True)
+				continue
 			loader = DataLoader(
 				dataset, batch_size=None, num_workers=self.workers(kind), prefetch_factor=1 if kind in ("battle", "nk2") else 8, in_order=False, persistent_workers=True,
 				multiprocessing_context=self.ctx, timeout=60, collate_fn=_identity, worker_init_fn=_worker_init,
@@ -1088,11 +1284,36 @@ class Supply:
 	def _keep_allowing(self):
 		"""allow() every PERMITS_EVERY: it ran only as a game finished, so an update that took the waiting games while
 		none was playing left the permits at 0 for good (2026-11-01 15:58-16:16 CST: no campaign game for 18 minutes)."""
+		said = time.monotonic()
 		while not self.stop.wait(PERMITS_EVERY):
 			try:
 				self.allow()
 			except Exception as error:  # (the next one tries again)
 				print(f"supply: the permits not counted: {str(error)[:200]}", flush=True)
+			if time.monotonic() - said >= SUPPLY_STATUS_EVERY:  # (e5 2026-11-24 17:55: why the NK2 stream fell to ~3 games a minute)
+				said = time.monotonic()
+				try:
+					self._status_line()
+				except Exception as error:  # noqa: BLE001 (a reading: never the supply's end)
+					print(f"supply: the status line failed ({type(error).__name__}: {str(error)[:120]})", flush=True)
+
+	def _status_line(self):
+		"""Where games play and what holds them back: each kind's games here and remote against its ceiling, the campaign
+		permits, the memory gate's inputs (available, the trainer's resident and recent peak, the floor) and its verdict,
+		an eval waiting for memory, the drain file."""
+		s = self.shared
+		with s.lock:
+			here = {k: v.value for k, v in s.local.items()}
+			there = {k: v.value for k, v in s.remote.items()}
+			permits, waiting_eval = s.permits.value, getattr(s, "eval_waiting", None)
+			ceilings = dict(getattr(s, "ceilings", {}))
+		free = available_gb()
+		rss = process_gb(s.trainer, "VmRSS") if getattr(s, "trainer", None) is not None else None
+		peak = float(s.peak.value) if getattr(s, "peak", None) is not None else float("nan")
+		room = (free - max(0.0, peak - rss)) if free is not None and rss is not None else float("nan")
+		kinds = ", ".join(f"{k} {here.get(k, 0)} here + {there.get(k, 0)} remote of {ceilings.get(k, '?')}" for k in sorted(set(here) | set(ceilings)))
+		print(f"supply status: {kinds}; campaign permits {permits}; memory: available {free if free is not None else float('nan'):.2f} GB, the trainer {rss if rss is not None else float('nan'):.2f} (peak {peak:.2f}), room {room:.2f} against the floor {MEMORY_FLOOR_GB} "
+			f"({'a game may start' if memory_allows(s, 1) else 'NO new game'}; the last game of a kind at {LAST_GAME_GB}); an eval waiting {int(waiting_eval.value) if waiting_eval is not None else 0}; drain {(self.run_dir / 'drain').exists() if hasattr(self, 'run_dir') else '?'}", flush=True)
 
 	def allow(self):
 		"""The campaign games that may start now: what `ahead` updates take, less the decisions finished and waiting and

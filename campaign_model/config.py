@@ -294,6 +294,7 @@ class CampaignConfig:
 	# share of micro-batches that held one of their labels to keep the weight they trained at (the battle outcome 0.526,
 	# the answers 0.735, the answer's score 0.058; their designed weight, 1, is the user's call)
 	foresight_minibatch_counts: bool = False
+	term_grads_every: int = 0  # (heads-only: each loss term's gradient on the trained set on a step's first micro-batch every this many steps, summed over the update, saved to run/campaign/term_grads/v<version>.pt; 0 off)
 	foresight_outcome_factor: float = 1.0
 	foresight_answer_factor: float = 1.0
 	foresight_answer_score_factor: float = 1.0
@@ -332,6 +333,10 @@ class CampaignConfig:
 	critic_cell_dim: int = 0  # (0: the policy's model_cell_dim)
 	critic_layers: int = 0  # (0: the policy's model_layers)
 	critic_lr: float = 1e-4  # the critic's body; its head at learning_rate x value_lr_factor (the value group's)
+	# The critic's heads' rate (the privileged head and the free head; e5 for the user, 2026-11-21: stage A at 4e-6,
+	# "divide it by 5"), apart from the policy's learning_rate. 0: learning_rate x value_lr_factor (as before). Both
+	# rates are the line's at every start: a resumed optimizer's saved rates are replaced (critic.rates_as_configured)
+	critic_head_lr: float = 0.0
 	critic_batch: int = 64  # the critic's rows a step (its gradient over them)
 	link_weight: float = 1.0  # the link loss's weight in the policy's loss (sized on a smoke: its gradient on the body ~ the policy loss's)
 	# The link on the loss shares (config.loss_shares: its weight x the balancer's, steered to its share). False (the
@@ -353,15 +358,276 @@ class CampaignConfig:
 	nk2_days: int = 56
 	nk2_rows: int = 0
 	nk2_floor_games: int = 125
+	# (e5 for the user, 2026-11-20: "we should carry it for NK2 games only, not for self play ever") the NK2 stream's
+	# buffer written at a PLANNED stop (SIGINT / SIGTERM, never a crash) and taken back once at the next start
+	# (NK2Stream.save_buffer / load_buffer: the file claimed before it is read, so a game is used at most once). Our own
+	# games never: this touches the NK2 stream alone
+	nk2_buffer_carry: bool = False
 	nk2_heldout_games: int = 150
 	nk2_heldout_rows: int = 5000
+	# (e5 2026-11-22: stage scorer) the held-out from this start's own new games only (their seeds a nonce of the start's: never
+	# drawn before), never from the carried buffer's
+	nk2_heldout_fresh: bool = False
 	nk2_buffer_cap_games: int = 300
+	campaign_game_gb: float = 3.0  # our own games' cap, the same (joint9's clients: 0.23 GB on average, the highest sample's mean 0.83 GB)
+	eval_game_gb: float = 3.0  # an eval game's process tree above this ends it (evaluate.MemoryGuard): left out of the score, counted, its run directory kept (0: no cap); e5 2026-11-19: Nullkiller2's seat can loop on a rejected trade
+	# The critic's daily heads (e5 for the user, 2026-11-19 20:33): 0 = today's V2/V5/V7, G2/G5/G7 and V_end; D > 0 =
+	# the share's and the log value's change to the end of day +0..+D as one output matrix (critic.Critic(days)), every
+	# existing consumer reading the view at days 2, 5, 7 (value_logit / growth_logit [B, 3]) as before
+	critic_days: int = 0
+	# The belly (critic_days > 0; the user, 2026-11-19 20:42; campaign_model/belly.py): the daily heads' loss weighted by
+	# Poisson(k; B), the end output belly_end_share; B starts at belly_start and moves only by BellyRule on the critic's own
+	# daily held-out (windows of belly_window updates: UP belly_step after belly_patience windows with no new best by
+	# belly_new_best, DOWN to the last B when R(B_prev) rises over its best by belly_down_rise two windows running, then no
+	# UP for belly_cooldown windows; never under belly_floor; at most the B whose 90% day is the critic's last)
+	# The held-out reads' cost (e5, 2026-11-20: the trainer the wall since the belly): the OLD held-out (charts only) read
+	# every Nth update (1 = every update; the daily one, the rule's, always every update), the old held-out's after-steps
+	# pass on or off, the rows a call of both
+	critic_heldout_old_every: int = 1
+	critic_heldout_after: bool = True
+	critic_heldout_chunk: int = 256
+	# The critic path's decode (e5's profile, 2026-11-20): on CUDA the decisions' bytes as recorded to the card and cut and
+	# converted there (train.wire_for + records.inputs_on_device, as ppo_update's), not the numpy decode on CPU threads
+	critic_wire_decode: bool = False
+	# The update's take: its rows' states from the critic's trunk this many rows a call (e5's profile, 2026-11-20: 256 a
+	# call ~1,250 rows/s, 1,024 ~2,900: the eager overhead); 256 as before
+	critic_take_chunk: int = 256
+	# The stream's before-step reading (critic_unexplained_pool, its visible twin) every this many critic updates (e5 for
+	# the user, 2026-11-20: "you can stop tracking stuff that makes us much slower"): off its updates the take's trunk runs
+	# only on the rows whose states the steps read (the rivals', ~half the take), the trained rows' Phi alone for the head
+	# weights. 1: every update, as before
+	critic_stream_reading_every: int = 1
+	# The critic's no-gradient reads (the take's states, the held-outs) through recorded CUDA graphs (e5 for the user,
+	# 2026-11-20, G1; graphs.Graphs.eval, its first replay checked against the eager forward): each whole chunk at the
+	# window budget (config.window_budget a row, windows_for; the all-slots graph when a chunk needs more), the bytes
+	# converted inside the graph, the last partial chunk eager. The probe: +38% on the forward at the budget, exact
+	critic_graphs: bool = False
+	# The critic's AdamW fused (one kernel a step; the probe: 1.23 ms against 26.9 ms); the same update to float rounding
+	critic_fused_adam: bool = False
+	# The narrow row (e5 for the user, 2026-11-20): each kept NK2 record's int32 tensors stored in fixed narrow types
+	# (records.narrow_record, narrow_types.py: ~33% of the bytes, the same values), where the game played; the trainer's
+	# chunks of narrow records copied and converted narrow. A record that does not fit stays wide (counted on the line)
+	nk2_narrow: bool = False
+	# (with nk2_narrow) the update's trained rows kept narrow on the card from the states pass to the end of the steps (no
+	# second decode), and the daily held-out narrowed once and kept on the card (no decode, no copy for its reads)
+	critic_card_cache: bool = False
+	# (campaign.stage "critic" and "policy"; train.keeps_cache) the card's cache kept between updates, not emptied after
+	# each (learner.py, ppo_update's end: it made the card's memory go ~1 -> 20 GB every update); with
+	# cuda_memory_fraction's cap and expandable_segments. Stage policy since 2026-11-21 (e5 for the user: fixed there too)
+	critic_keep_cache: bool = False
+	# (campaign.stage "critic") the update's work spread over the games' cycle when the trainer waits for games (e5 for the
+	# user, 2026-11-20: a smoother card): a short sleep after each read chunk and each step so the update ends at ~90% of
+	# the time the stream takes to bring an update's games; the same rows in the same order; nothing with no slack
+	critic_pace: bool = False
+	# CPU lists (Linux, "2-23" or "0,1"; e5 for the user, 2026-11-20: pinned clients stop TBB's cross-CPU waste, the CPUs
+	# freed going to the trainer): nk2_client_cpus, each NK2 slot's client kept on one CPU of the list (slot i: the list's
+	# i-th, round), headless.sh's ALPHA_CLIENT_CPUS; learner_cpus, the trainer's process (and the loader workers it starts)
+	# kept on these. Empty: free, as before
+	nk2_client_cpus: str = ""
+	learner_cpus: str = ""
+	belly_start: float = 3.0
+	# The policy's credit at the same B (e5, 2026-11-20 07:04): Poisson day weights over our rows' daily gains less the
+	# critic's daily baselines, the end share on the week of V_end, one standardization (train.belly_credit); in place of
+	# the four points (credit_horizons) when on. campaign.credit_end_share: the end's share (the critic's belly_end_share)
+	credit_belly: bool = False
+	credit_end_share: float = 0.10
+	belly_end_share: float = 0.10
+	belly_window: int = 20
+	belly_patience: int = 5
+	belly_step: float = 0.25
+	belly_down_rise: float = 0.02
+	belly_cooldown: int = 20
+	belly_new_best: float = 0.002
+	belly_floor: float = 1.0
+	# (the user, 2026-11-20 19:29: "lets not raise the poisson_parameter for some time") B is not raised while set: the
+	# rule's UP never fires (its windows, its best and DOWN as before); read at every start, never saved with the rule
+	belly_hold: bool = False
+	nk2_game_gb: float = 2.0  # an NK2 game's own memory (its process tree) above this ends it, a counted failure, its run directory kept (0: no cap)
 	nk2_keep_games: int = 0  # the first this many stream games' groups, as labelled, kept in run_dir/campaign/nk2_kept (a ridge's rows)
+	# The teacher's records kept a player-day IN THE CLIENT (e5 for the user, 2026-11-20: the client encoded, copied,
+	# compressed and sent ~34 a player-day for the slim to keep 2): AlphaMapAI's uniform draw of r of each day's records
+	# as they come (agents/AlphaMapAI/Observe.cpp keepSlot), the rest never copied, compressed or sent; the slim then
+	# keeps what arrives. 0: every record (as before). nk2_teacher_shadow (a test): every record AND the draw's, apart
+	# (records.Game.shadow), so one game gives both paths
+	nk2_teacher_keep: int = 0
+	nk2_teacher_shadow: bool = False
+	# (step 2, with nk2_teacher_keep) the client matches each request on a light encode (only what matching needs) and
+	# encodes in full only the records its draw keeps (today's encode, so their inputs are today's); with the shadow on,
+	# every request's light match is compared with the full one's (the summary's keep.light_mismatch, 0 expected)
+	nk2_teacher_light: bool = False
 	# The run's stage (e5 for the user, 2026-11-19): "critic", the critic alone on the NK2 stream (no own games, no policy
-	# step, no link; an update when the stream holds a take above its floor); "joint", today's update
+	# step, no link; an update when the stream holds a take above its floor); "policy", the policy alone on our games, the
+	# critic frozen; "critic_own", the critic alone on our policy's games (the policy plays, frozen: no policy step);
+	# "joint", today's update
 	stage: str = "joint"
+	# Stage 3, "critic_mix" (e5 for the user, 2026-11-23 21:28-21:42): the critic alone on stage A's NK2 take (nk2_rows a
+	# step) plus our frozen policy's own games, one game in ten by games (critic_own_game_share, rising only on e5's word),
+	# each capped at the NK2 take's rows a game; the served policy's first critic_own_heldout_games games its own held-out
+	critic_own_game_share: float = 0.10
+	critic_own_heldout_games: int = 12
+	# Stage "joint_mix" (the user 2026-11-24 10:2x: "train both the critic and the policy, the critic can have slowly
+	# increasing % of our self games"; e5's design 10:23/10:26): the policy as stage policy, then the critic as critic_mix
+	# on the NK2 take and our games kept from the policy's (the same games), the share +critic_own_share_step every
+	# critic_own_share_every policy updates while the NK2 held-out is under its baseline + 0.02, at most
+	# critic_own_share_max; the hold rule's second crossing freezes it. The credit reads the critic's running average
+	# (decay critic_ema_decay an update); a second own held-out ("rolling") renewed every critic_own_heldout_roll_every
+	critic_own_share_step: float = 0.05
+	critic_own_share_every: int = 100
+	critic_own_share_max: float = 0.50
+	critic_ema_decay: float = 0.98
+	critic_own_heldout_roll_every: int = 100
+	# (e5 2026-11-25 21:32, "own first": our games are the scarce side, NK2 rows the surplus) joint_mix: when the share's
+	# wanted own games exceed the games kept for the critic, the critic takes every kept game and the NK2 take shrinks to
+	# hold the share: NK2 games' worth = own games x (1 - s) / s, at most nk2_rows, at least OWN_FIRST_NK2_FLOOR of it.
+	# False: the take as before, bit for bit.
+	critic_own_first: bool = False
+	joint_critic_off: bool = False  # (joint_mix's fallback, e5 2026-11-24 12:01: the critic's update off, the policy's on; the share and its schedule untouched)
+	# (the user, 2026-11-24 12:1x: "What I'm against is having the same game in multiple backprops") batch_by_game: one pass,
+	# the update's games in K = round(decisions / batch_size) groups of whole games, one optimizer step a group (train.
+	# game_order); game_equal_weight: each game the same total weight in its step. Off: the passes as before, bit for bit
+	batch_by_game: bool = False
+	# (e5 for the user, 2026-11-24 16:29) the critic's take by whole games (nk2_stream.take_games) and its steps of about
+	# critic_step_rows rows, each a group of whole games (train.game_groups' packing) at equal weight, one pass; False: as before
+	critic_whole_games: bool = False
+	critic_step_rows: int = 1024
+	critic_game_equal_weight: bool = False
+	# (e5 2026-11-24 18:50) the policy update's prepass reads the critic's trunk through a recorded CUDA graph (one a chunk
+	# size, every new one checked against the eager trunk, eager on a failure; released after the prepass); False: eager
+	critic_prepass_graphs: bool = False  # (e5 16:54) True: each game equal in its step; False: each row as today (a step's loss its rows' mean)
+	game_equal_weight: bool = False
+	grad_split_probe: bool = False  # (a reading, e5 2026-11-24 12:36: the policy gradient's cosine between two halves of the rows and of the games, before each update's steps)
+	mix_readings_shift: str = ""  # (dry runs only: comma-separated shifts added to the NK2 held-out's successive readings, the hold rule's test; "": none)
+	# The day-1 opening (the user 2026-11-24 09:4x, e5's design; arm NCO): our clients offer HIRE with our hero visiting the
+	# town (the swap into the garrison, the hire, every level 1-2 creature the gold pays for into the new hero, the exchange
+	# loop on the pair) and a garrison hero's MOVE / TRAVEL (the swap first): ALPHA_MAP_OPENING (play.window_settings).
+	# Off: the client as before, bit for bit. Never in a teacher game (the client's teacher flag)
+	opening: bool = False
+	# The move scorer, step 1.2 (campaign.stage "scorer", scorer.py; the user via e5, 2026-11-22 13:19): its own Adam at
+	# scorer_lr over the scorer and the policy-side tensors its loss reaches (the critic's body as copied, frozen),
+	# scorer_passes over each update's pairs in minibatches of critic_batch pairs, scorer_micro pairs a backward
+	scorer_lr: float = 1e-3
+	scorer_passes: int = 1
+	scorer_micro: int = 64
+	# Phase 2's measurement games (stage "scorer"): this many campaign slots play AlphaMapAI seats following Nullkiller2's
+	# advice (BattleAI's battles, as the NK2 games'), every scorer_arm_every days a player's TURN decision an arm drawn
+	# uniformly (the scorer's top, a random legal option, Nullkiller2's advice: AlphaMapAI.h armEvery); never trained on
+	scorer_arm_games: int = 0
+	scorer_arm_every: int = 3
+	# the arms drawn (of S, R, N; e5 2026-11-22: R off for a stretch if the crashes stay) and the R arm's types: drawn among
+	# the legal ones of this list, the scorer arm's allowed set (END, MOVE, BUILD, RECRUIT, HIRE, ARMY, TRADE, MULTI: the
+	# types NK2 plays, 500+ pairs), so R is the same option set as S with no skill; "" every type
+	scorer_arm_arms: str = "SRN"
+	scorer_arm_types: str = "0,1,2,3,4,5,7,13"
+	# (e5 for the user, 2026-11-22 18:07: "the real test") the scorer as a player against Nullkiller2 on the run's eval path
+	# (eval_own_set, eval_own_replicates): the prior-only start policy (scorer_eval_prior's, the path's baseline) once,
+	# then the served scorer at once and every scorer_eval_every scorer updates; 0 = none
+	scorer_eval_every: int = 0
+	# (e5 for the user, 2026-11-22 18:2x) the previous action's inputs at the pairs' critic reads (scorer.critic_targets):
+	# "neutral" (a first decision's values everywhere, the day count s's on both rows), "neutral_own_today" (the same,
+	# every row its own day count: s' its s's + 1; the day count kept true cannot leak the action, it rises by one whatever
+	# was played; the neutral-input read: the frozen count was the live rule's sag, -0.0016 -> +0.0007), "carry" (s as
+	# recorded, s' given s's), "recorded" (the action shows: the read's calibration reference)
+	scorer_target_rule: str = "neutral"
+	scorer_eval_prior: str = ""
+	# (e5 for the user, 2026-11-22 19:4x: the scorer shown what the critic thinks of its own moves; PREPARED, the user's
+	# ruling pending: NK2 games only since 13:10) the S-day arm's steps (scorer_arm_arms with "D": the scorer plays a
+	# player's whole day in the measurement games) kept in a ring of the newest scorer_own_ring pairs, every 10th S-day
+	# held out for the own-step ruler; an update takes min(scorer_own_share x its pairs, the ring's) of them, each once
+	scorer_own_share: float = 0.0
+	scorer_own_ring: int = 20000
+	# (phase 2.1, the user 2026-11-22 21:06: "start phase 2.1 now, raise the play by policy %, the policy and scorer are
+	# trainable, the critic is not") the measurement games: NK2's view off at the model's inputs (ALPHA_MAP_NK2_INPUTS 0,
+	# as the NK2 stream's rows have it; the advice still asked for N, M and the followed days); the share of arm days that
+	# are S-days from scorer_sday_share, +scorer_sday_step an update, past scorer_sday_free only while the S-days' TURN
+	# decisions a day (a 5-update mean) are under scorer_sday_loop, held (never lowered) otherwise; the arm window's regime
+	# (a change empties it: rows of another input regime never pooled); the guard: the averaged weights' same-day fit on
+	# the never-seen held-out, a 5-update mean worse than its level at the start by more than scorer_guard_rise: the own
+	# share halved and the ramp held
+	scorer_view_off: bool = False
+	scorer_sday_share: float = -1.0
+	scorer_sday_step: float = 0.01
+	scorer_sday_free: float = 0.25
+	scorer_sday_loop: float = 64.0
+	scorer_arm_regime: str = ""
+	scorer_guard_rise: float = 0.05
+	# (phase 2.1's restart 2, e5 for the user 2026-11-22 21:06) the served scorer as a sampled policy: logit = the policy's
+	# prior + g x the scorer's mix score centred under the prior, g set each update so the policy's mean entropy on the
+	# update's own-step rows is scorer_entropy (0: the argmax, the S arm's reading; one switch for the S arm and S-days:
+	# the client asks the same served name for both)
+	scorer_entropy: float = 0.0
+	# (the entropy the target is on: "types", the type's choice alone (the loop's axis; Mac tests 2026-11-22 21:4x: "all",
+	# with a table's entries, met the target through MOVE's entries and left the type near-certain: the loop stayed), or
+	# "all" (the type's plus each table's the scorer tells apart)
+	scorer_entropy_scope: str = "types"
+	scorer_tilt: str = "types"  # (e5 for the user, 2026-11-23 01:2x: the sampled policy's tilt: "types" (every type and scored table) or "move_entries" (the prior's type untouched, MOVE's entries + scorer_entry_gain x the scorer's entry score, other tables the policy's own))
+	scorer_entry_gain: float = 500.0  # ("move_entries": MOVE's entry gain, fixed: no bisection)
+	recruit_offer: bool = False  # (e5 for the user, 2026-11-23 04:1x: RECRUIT's type offer in BUILD's form, the worth it buys at Φ's creature values as a logit less its trades' charge; off: the forward bit for bit as before. The learner's own model; an eval arm R sets it in its served state)
+	move_plain_group: bool = False  # (e5 for the user, 2026-11-23 05:1x: a hero window's plain tiles counted together as one MOVE option, each less log(their number) on its prior; off: the forward bit for bit. The learner's own model; an eval arm sets it in its served state)
+	travel_other_group: bool = False  # (e5 for the user, 2026-11-23 06:1x: a hero's TRAVEL areas with no counted object, fully revealed, counted together as one option; off bit for bit; the learner's own model; an eval arm sets it in its served state)
+	scorer_e_switches: str = ""  # (e5 for the user, 2026-11-23 06:2x: the start-policy switches the E days' served policy ("scorer_sampled") carries, comma-separated: recruit_offer, move_plain_group, travel_other_group; "" none, as before; the D days' argmax untouched)
+	prior_preset: str = ""  # (e5 for the user, 2026-11-23 11:5x: scorer.PRESETS' name every served name of the scorer stage carries ("scorer", "scorer_sampled"); "": as before)
+	scorer_eval_pool_arm: str = ""  # (the evals: this arm (learner.ARM_SWITCHES, e.g. "W5"), replicates 0..eval_own_replicates-1, every scorer_eval_every scorer updates; its line pooled over every eval so far against scorer_eval_pool_base's stored games)
+	scorer_eval_pool_base: str = ""  # (the stored arm the pooled line pairs against, e.g. "H5")
+	scorer_preset_check: str = ""  # (a stored served_state.pt the preset's served policy, without its tilt, must reproduce bit for bit at the first update (gate P5); its folder's records the decisions)
+	scorer_eval_only: bool = False  # (e5 for the user, 2026-11-23 08:3x: no training: the scorer stage resumes its checkpoint read-only and plays the arms of scorer_eval_arms in order, each one evaluation (eval_own_replicates replicates), the paired lines against the stored arms)
+	scorer_eval_arms: str = ""  # (the arms, comma-separated, of ARM_SWITCHES: P, R, X, X2, Y1, ...)
+	scorer_eval_x2: bool = False  # (the evals: P, X and X2 (= X + travel_other_group): X r1 if not played, X2 r0, X2 r1, then P, X, X2 a replicate; the pooled X - P, X2 - P, X2 - X)
+	scorer_eval_xpr: bool = False  # (the evals: arm X (the prior + recruit_offer + move_plain_group), arm P (the prior alone), arm R (the prior + recruit_offer): X r0, P r1, X r1, R r1, then P, X, R for r2, r3, ...; an arm's replicate already played skipped; the pooled X - P and R - P)
+	scorer_eval_rp: bool = False  # (the evals: arm R (the prior alone with recruit_offer) and arm P (the prior alone), R r0 first (P r0 played), then P r1, R r1, P r2, ...; every scorer_eval_every; the pooled paired R - P)
+	scorer_eval_tilt_arms: bool = False  # (the evals alternate arm W (scorer_tilt's policy at scorer_entry_gain) and arm P (the prior alone, a vanishing gain), each every 2 x scorer_eval_every, both on one replicate before the next)
+	scorer_gain_max: float = 0.0  # (e5 for the user, 2026-11-22 23:4x: the sampled policy's gain capped (0: none); 250 about the NK2 rows' level, a merit of 0.004 one logit: at g 1,011 on flat own E rows the sampled day was the argmax of noise)
+	# (restart 2, e5 for the user 2026-11-22 21:5x) a D day (the argmax: the probe of the scorer's worst overestimates) ends
+	# at its scorer_dcap-th TURN decision (forced, flagged; 0 no cap); the loop gate: the share of D days at the cap (a
+	# 5-update mean) under scorer_dgate_capped and their mean steps under scorer_dgate_steps; past scorer_sday_free the
+	# D days held at scorer_dshare_max of player-days (E days the rest) unless the gate holds
+	scorer_dcap: int = 0
+	scorer_dgate_capped: float = 0.2
+	scorer_dgate_steps: float = 48.0
+	scorer_dshare_max: float = 0.125
+	scorer_eval_sampled: bool = False  # (e5 for the user, 2026-11-22 23:5x: the eval plays the SAMPLED policy, "scorer_sampled" at the capped gain, folder eval_sampled/; no prior baseline, the argmax's off)
+	scorer_eval_first_own: int = 0  # (the first sampled eval only after this many updates with own rows since this start)
+	scorer_eval_hold_slots: int = 0  # (while a scorer eval plays, this many measurement slots held free; 0: every slot, as before)
+	scorer_eval_hold_arms: bool = True  # (no new measurement game starts while a scorer eval plays: the PC's cores)
+	# The credit of four points (e5 for the user, 2026-11-19: "we want to at the very least ensure an average effect for
+	# each 2/5/7/end day points"): each horizon's credit (the share's real change less its baseline, mixed with the log
+	# growth's by today's w(day)), and the end's (the week of V_end, labels.end_advantages), each standardized over the
+	# rows that have it, then A = the sum of the row's known points at credit_horizon_weights over those weights' sum,
+	# standardized as before; the action price on the 7-day point. end_week_share and the end credit's weight unused.
+	credit_horizons: bool = False
+	credit_horizon_weights: tuple = (0.25, 0.25, 0.25, 0.25)  # (2, 5, 7 days, the end)
+	# The baselines fitted each update (train.calibrated_baseline): b = alpha + beta x the forecast, beta in [0, 1], per
+	# term and horizon, in place of the trust (share) and the whole forecast (growth). Off: today's forms at each horizon
+	# A mode (e5 for the user, 2026-11-19 19:11): "none" (today's forms), "growth" (the three growth terms fitted, the share
+	# terms on the trust), "all" (all six fitted); true/false read as all/none (train.calibration_mode)
+	credit_calibrated: str = "none"
+	# The four points' effects made equal by construction (e5 for the user, 2026-11-19 19:39; train.four_point): effective
+	# weights so each point's rms share of the advantage is its weight's share; stage B's line sets it
+	credit_equalize: bool = False
+	credit_gate_ratio: float = 1.2  # (the policy's first update: an uncalibrated baseline's variance ratio above this stops the run)
+	credit_gate_min_games: int = 30  # (credit_belly's gate, a bootstrap over games: a cell known in fewer games printed, not judged; e5 2026-11-21)
 	# One init (the user, 2026-11-19): a new run's critic body set to the policy's own tensors at construction
 	critic_body_from_policy: bool = False
+	# Stage B (campaign.stage "policy"): the critic frozen (no step: its baselines and the link's targets only); at the
+	# stage's start, before its first game, the policy's shared layers set to the critic's and link_map at the identity
+	policy_body_from_critic: bool = False
+	# The heads-only step (the user, 2026-11-22 09:05: "one where we only train the heads but fast 1e-3 while the body is
+	# frozen as the same weights as the critic"; e5's design 09:06/09:12): in stage "policy", the policy's tensors the
+	# critic's trunk uses (heads_only.frozen_names: the critic body's modules but the policy's own heads, and link_map)
+	# take no gradient and are not in the optimizer, so they stay the critic's; every other policy parameter trains
+	policy_heads_only: bool = False
+	# GATE R (e5 for the user, 2026-11-23 15:28 / 21:30: a stage's start gate against an INDEPENDENT record): an eval folder of
+	# the adopted arm's (records_v*/game_*.pkl); at the stage's start, after the copy, every ramp and the preset, a fresh model
+	# from the policy's state (as the server loads it) on our seat's stored decisions: each chosen action's log-probability
+	# against the one its game recorded, the start stopped above policy_start_record_max; "" none
+	policy_start_record: str = ""
+	policy_start_record_max: float = 1e-5
+	policy_preset_check: str = ""  # (stage policy: an eval folder whose stored records GATE P6 reads: the training forward = the served preset, != the bare prior)
+	policy_train_extra: str = ""  # (stage policy with policy_heads_only: frozen-set parameters trained anyway, comma-separated: the user's learnable prior scalars, e.g. "features.force_loss,features.hall_bonus", e5 2026-11-23 12:4x)
+	# Stage D (the user, 2026-11-19: "kill the optimizer and train both togather"): a mark; at a start whose checkpoint has
+	# another (or none), both networks' Adam moments fresh and the KL control's lr_scale back to 1, the mark saved so a
+	# restart does not reset again. "" never
+	reset_optimizers: str = ""
+	link_before_again: bool = False  # (model_v2.link_before_again: the link reads the state the critic's trunk reads)
 	# Our rows' weight in the critic's loss balanced toward parity per step with the NK2 store's (e5, 2026-11-18: their
 	# pre-clip gradient norms 0.05-0.08 against 1.2-1.3, our rows ~1.3% of the critic's movement): learner.balance_critic_own
 	critic_own_balance: bool = False
@@ -426,6 +692,11 @@ class CampaignConfig:
 	# leave it. 0: off
 	teacher_checkpoint: str = ""
 	teacher_kl: float = 0.0
+	# With a model teacher (teacher_checkpoint) its KL alone is the teacher's loss (e5 for the user, 2026-11-22 12:37: the
+	# user rejected Nullkiller2's choices as a teacher; a model of our own action space instead): Nullkiller2's advice
+	# cross-entropy is still computed (teacher_ce, the agreement readings) but not added to the loss. False: both at the
+	# teacher's weight, as before
+	teacher_model_only: bool = False
 	# Nullkiller2's advice (agents/AlphaMapAI/Advice.cpp; the user, 2026-10-31: "a real teacher"): the chance a training
 	# game's turn decision is also asked of a Nullkiller2 in the same state; the update adds the cross-entropy of the
 	# model's probabilities toward its choice on those decisions, at the teacher's weight (teacher_mix "score": dominant
@@ -479,6 +750,11 @@ class CampaignConfig:
 	# (1/4..2). 0: off, the model as before, bit for bit. Set into the model at every start (learner.set_advice_prior);
 	# ALPHA_ADV_GAIN for a paired test. Turned on only once adv_ev on fresh rows has held above 0 (stage 1's reading)
 	adv_gain: float = 0.0
+	# The auxiliary head (model_v2.AuxHead, aux_head.py; the user 2026-11-24 10:2x, e5's design): its labels from the
+	# labeler, its loss in the policy's micro-batches, its own Adam at aux_lr (no clip or group shared with the policy's;
+	# e5 10:26: 3e-5, the user's ceiling). It only learns: nothing reads it. False: none of it (the model as before)
+	aux_head: bool = False
+	aux_lr: float = 3e-5
 	# The update's advantage standardized within each kind of game (own games and the rest: config.nk2_choice_games), for
 	# the policy term and the advantage head alike, rather than pooled. Pooled, the own games' advantage came out at a
 	# fifth to a half of the others' spread (v3154-3157: 0.20-0.60 against 1.09-1.39), so their rows pushed our own policy
@@ -626,6 +902,10 @@ class CampaignConfig:
 	# 2026-11-18: every fourth was the hard quarter, v1 0.000 and v11 0.066 there against 0.144 / 0.141 on the 48),
 	# charted as eval_rep12/ from v1 and v11 recomputed on its setups; "" the setups by eval_own_every
 	eval_own_set: str = ""
+	# OWN's setups each played this many times an evaluation (e5, 2026-11-22: a 12-game eval reads +-0.08, the start
+	# policy 0.125 and 0.204 in two of them; more games on the SAME basis): replicate r of a setup plays its map with the
+	# game's seeds moved (evaluate.replicate_seed; replicate 0 the setup's own, as every evaluation before)
+	eval_own_replicates: int = 1
 	eval_follow_games: int = 0
 	eval_days: int = 56  # (the score at day 28 is logged too: score_d28)
 	# The campaign model samples, as in training (seeded per game and seat: AlphaMapAI's ALPHA_MAP_SEED_<COLOR>). Greedy

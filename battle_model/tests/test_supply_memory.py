@@ -18,8 +18,8 @@ def shared_at(monkeypatch, available, rss, peak):
 def test_the_trainers_way_back_to_its_recent_peak_is_kept_free(monkeypatch):
 	# 12 GB available, the trainer at 9 of its recent 14 GB: 7 GB left for games, over the floor
 	assert supply.memory_allows(shared_at(monkeypatch, available=12.0, rss=9.0, peak=14.0))
-	# 9 GB available looks free, but the trainer takes 5 back at its next update: 4 GB, under the floor
-	assert not supply.memory_allows(shared_at(monkeypatch, available=9.0, rss=9.0, peak=14.0))
+	# the floor plus 4.5 looks free, but the trainer takes 5 back at its next update: half a GB under the floor
+	assert not supply.memory_allows(shared_at(monkeypatch, available=supply.MEMORY_FLOOR_GB + 4.5, rss=9.0, peak=14.0))
 	# at its peak nothing is owed
 	assert supply.memory_allows(shared_at(monkeypatch, available=supply.MEMORY_FLOOR_GB, rss=14.0, peak=14.0))
 

@@ -80,7 +80,10 @@ ObjectInstanceID topVisitable(const CCallback & cb, const int3 & pos)
 
 std::vector<int64_t> AlphaMapAI::stateFingerprint(ObjectInstanceID other) const
 {
-	return fingerprint(*cb, other);
+	auto print = fingerprint(*cb, other);
+	for(const auto & town : savingToday) // (batch 2: a save changes what we may do today, not the game: a new state for the loop guard)
+		print.push_back(-1000000 - static_cast<int64_t>(town.getNum()));
+	return print;
 }
 
 bool AlphaMapAI::execute(const Decision & decision, const Choice & choice)
@@ -101,6 +104,8 @@ bool AlphaMapAI::execute(const Decision & decision, const Choice & choice)
 			logAi->error("AlphaMapAI %s: MOVE entry %d is in window %d, which no hero has (the mask and the windows disagree)", playerID.toString(), choice.index, window);
 			return false;
 		}
+		if(const auto * h = cb->getHero(decision.heroes[hero]); h && h->isGarrisoned() && !releaseGarrison(h)) // (ALPHA_MAP_OPENING)
+			return false;
 		moveHero(decision.heroes[hero], decision.windowTile(window, cell / WINDOW, cell % WINDOW));
 		return fingerprint(*cb, other) != before;
 	}
@@ -125,6 +130,12 @@ bool AlphaMapAI::execute(const Decision & decision, const Choice & choice)
 						++boatsBuilt;
 					}
 				}
+				else if(e.d == 2) // (batch 2's save: nothing built, the town buys nothing more today)
+				{
+					savingToday.insert(town->id);
+					++savesMade;
+					return true;
+				}
 				else
 				{
 					if(e.d) // (short of resources: our market's trades first)
@@ -147,6 +158,11 @@ bool AlphaMapAI::execute(const Decision & decision, const Choice & choice)
 		}
 		case ActionType::HIRE:
 		{
+			if(e.d == 1) // (ALPHA_MAP_OPENING: our hero visiting; the swap, the hire, the creatures, the exchange)
+			{
+				openingHire(e);
+				break;
+			}
 			const auto * town = cb->getTown(e.first);
 			const auto heroes = town ? cb->getAvailableHeroes(town) : std::vector<const CGHeroInstance *>();
 			if(e.a < static_cast<int>(heroes.size()))
@@ -226,6 +242,8 @@ bool AlphaMapAI::execute(const Decision & decision, const Choice & choice)
 				cb->swapArtifacts(ArtifactLocation(e.first, ArtifactPosition(e.a)), ArtifactLocation(e.second == ObjectInstanceID() ? e.first : e.second, ArtifactPosition(e.c)));
 			break;
 		case ActionType::TRAVEL: // as far along the path to the area's tile as today's movement goes (moveHero stops there)
+			if(const auto * h = cb->getHero(e.first); h && h->isGarrisoned() && !releaseGarrison(h)) // (ALPHA_MAP_OPENING)
+				return false;
 			moveHero(e.first, e.tile);
 			break;
 		case ActionType::MULTI: // (Encoder.cpp encodeMulti: the source, the destination, a the MultiKind)
@@ -608,4 +626,66 @@ bool AlphaMapAI::moveHero(ObjectInstanceID heroID, int3 destination)
 			break; // picked up, beaten or flagged: the move was for it
 	}
 	return moved;
+}
+
+bool AlphaMapAI::releaseGarrison(const CGHeroInstance * hero)
+{
+	// (ALPHA_MAP_OPENING) a hero of ours in a garrison slot leaves it before it moves: GARRISON_SWAP on its town (out, or
+	// swapped with our hero visiting). False, counted and logged, if it is still in the slot after
+	const auto * town = hero->getVisitedTown();
+	if(town)
+		cb->swapGarrisonHero(town);
+	const auto * after = cb->getHero(hero->id);
+	if(!town || !after || after->isGarrisoned())
+	{
+		++garrisonReleasesFailed;
+		logAi->warn("AlphaMapAI %s: the garrison hero %d could not leave the garrison slot", playerID.toString(), hero->id.getNum());
+		return false;
+	}
+	++garrisonReleases;
+	return true;
+}
+
+void AlphaMapAI::openingHire(const Entry & e)
+{
+	// (ALPHA_MAP_OPENING, the user 2026-11-24: "move first hero to garrison if it is in the castle, buy a second hero, choose
+	// a main hero, hire all creatures, give all creatures to main") as one action, every step fixed by it: our visiting hero
+	// into the garrison slot, the tavern's hero e.a hired (it arrives visiting), then the exchange loop on the pair, which the
+	// model plays as a meeting (GIVE_ALL / TAKE_BEST / ARMY / ARTIFACT / END, the same cap). Nothing bought inside it
+	// (version 2): RECRUIT_ALL_HERO buys into the hero left visiting. A failed step after the swap swaps
+	// back: no hero is ever left in the slot by a failed opening (counted, logged)
+	const auto * town = cb->getTown(e.first);
+	if(!town || !town->getVisitingHero() || town->getGarrisonHero())
+	{
+		++openingsFailed;
+		logAi->warn("AlphaMapAI %s: the opening's town is not as encoded", playerID.toString());
+		return;
+	}
+	const auto first = town->getVisitingHero()->id;
+	cb->swapGarrisonHero(town);
+	town = cb->getTown(e.first);
+	if(!town || !town->getGarrisonHero() || town->getGarrisonHero()->id != first || town->getVisitingHero())
+	{
+		++openingsFailed;
+		logAi->warn("AlphaMapAI %s: the opening's swap did not happen", playerID.toString());
+		return;
+	}
+	const auto heroes = cb->getAvailableHeroes(town);
+	if(e.a < static_cast<int>(heroes.size()))
+		cb->recruitHero(town, heroes[e.a]);
+	town = cb->getTown(e.first);
+	const auto * hired = town ? town->getVisitingHero() : nullptr;
+	if(!hired || hired->id == first)
+	{
+		++openingsFailed;
+		logAi->warn("AlphaMapAI %s: the opening's hire failed: the first hero swapped back out", playerID.toString());
+		if(town && town->getGarrisonHero() && town->getGarrisonHero()->id == first && !town->getVisitingHero())
+			cb->swapGarrisonHero(town);
+		return;
+	}
+	// (version 2, the user 2026-11-24 10:0x: nothing bought inside the hire: "a buy all to the hero as the first action of
+	// the game is fine", RECRUIT_ALL_HERO into the hero the exchange leaves visiting, the main one)
+	++openingsMade;
+	exchange(first, hired->id, QueryID(-1));
+	openingExchangeDecisions += exchangeDecisionsLast;
 }

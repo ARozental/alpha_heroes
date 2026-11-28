@@ -32,7 +32,7 @@ def test_the_groups_hold_every_parameter_once_at_their_settings(model):
 	groups = {g["name"]: g for g in optimizer.param_groups}
 	assert list(groups) == list(GRAD_GROUPS)
 	ids = [id(p) for g in optimizer.param_groups for p in g["params"]]
-	assert len(ids) == len(set(ids)) == len(list(model.parameters()))
+	assert len(ids) == len(set(ids)) == len(policy_params(model))  # (the auxiliary head: its own optimizer)
 	value = {id(p) for name in VALUE_MODULES for p in getattr(model, name).parameters()}
 	assert {id(p) for p in groups["value"]["params"]} == value
 	assert {id(p) for p in groups["corrections"]["params"]} == {id(p) for p in model.prior_corrections()}
@@ -67,18 +67,18 @@ def test_a_checkpoint_of_two_unnamed_groups_resumes_named_at_the_configs_setting
 			p.grad = torch.randn_like(p)
 		old.step()
 	saved = legacy_optimizer_state(model, old)
-	assert [len(g["params"]) for g in saved["param_groups"]] == [len(list(model.parameters())) - len(model.prior_corrections()), len(model.prior_corrections())]
+	assert [len(g["params"]) for g in saved["param_groups"]] == [len(policy_params(model)) - len(model.prior_corrections()), len(model.prior_corrections())]
 	config = CampaignConfig()
 	optimizer = make_optimizer(model, config)
 	load_optimizer(optimizer, model, saved, model.state_dict().keys())
-	for p in model.parameters():
+	for p in policy_params(model):
 		for key in ("exp_avg", "exp_avg_sq", "step"):
 			assert torch.equal(optimizer.state[p][key], old.state[p][key])
 	assert [(g["name"], g["lr"], g["betas"], g["weight_decay"]) for g in optimizer.param_groups] == [(g["name"], g["lr"], g["betas"], g["weight_decay"]) for g in make_optimizer(model, config).param_groups]
 	# and a named checkpoint (today's) round-trips the same, whatever its groups' settings were
 	again = make_optimizer(model, config)
 	load_optimizer(again, model, optimizer.state_dict(), model.state_dict().keys())
-	for p in model.parameters():
+	for p in policy_params(model):
 		assert torch.equal(again.state[p]["exp_avg"], old.state[p]["exp_avg"])
 
 
@@ -88,6 +88,11 @@ def grads_like(model, scale=None):
 		p.grad = torch.randn_like(p) * (scale(name) if scale else 1.0)
 
 
+def policy_params(model):
+	"""The policy optimizer's parameters: all but the auxiliary head's (its own optimizer)."""
+	return [p for n, p in model.named_parameters() if not n.startswith("aux_head.")]
+
+
 def test_without_groups_the_clip_is_torchs(model):
 	"""clips None: the one clip at grad_clip over every group, as torch's clip_grad_norm_ (before 2026-11-06)."""
 	optimizer = make_optimizer(model, CampaignConfig())
@@ -95,7 +100,7 @@ def test_without_groups_the_clip_is_torchs(model):
 	twin = copy.deepcopy(model)
 	for p, q in zip(model.parameters(), twin.parameters()):
 		q.grad = p.grad.clone()
-	expected = torch.nn.utils.clip_grad_norm_(twin.parameters(), 0.5)
+	expected = torch.nn.utils.clip_grad_norm_(policy_params(twin), 0.5)  # (the auxiliary head: its own optimizer, outside the clip)
 	total, norms, bound = clip_gradients(optimizer, 0.5, None, GRAD_GROUPS)
 	assert float(total) == pytest.approx(float(expected), rel=1e-5) and float(norms.norm()) == pytest.approx(float(total), rel=1e-5)
 	assert bool(bound.all())

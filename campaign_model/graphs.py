@@ -59,8 +59,26 @@ def _difference(a, b):
 	return float(torch.where(finite, (a - b).abs(), 0.0).max()) / max(1.0, float(torch.where(finite, b.abs(), 0.0).max()))
 
 
+def _eager_in_halves(model, inputs, prepare=None):
+	"""The model's eager outputs for inputs (the first replay's reference), the rows in halves while the GPU's memory runs
+	out (a graph's pool is held beside it: under a memory cap the whole chunk's eager forward did not fit, deploy D1's
+	rehearsal, 2026-11-20); the halves' outputs joined. As before when it fits."""
+	try:
+		return model(prepare(inputs) if prepare is not None else inputs)
+	except torch.OutOfMemoryError:
+		torch.cuda.empty_cache()
+		n = next(iter(inputs.values())).shape[0]
+		if n <= 16:
+			raise
+		half = n // 2
+		first = _eager_in_halves(model, {k: v[:half] for k, v in inputs.items()}, prepare)
+		second = _eager_in_halves(model, {k: v[half:] for k, v in inputs.items()}, prepare)
+		return {name: torch.cat([first[name], second[name]]) for name in first}
+
+
 class Graphs:
 	TOLERANCE = 1e-3  # a first-pass graph that converts its inputs, its outputs against the eager forward's (_difference)
+	always_check = False  # (True: every first-pass graph's first replay checked against the eager forward, converting or not)
 
 	def __init__(self, model):
 		self.model = model
@@ -120,7 +138,7 @@ class Graphs:
 				static = tuple(a.detach().clone() for a in args)
 				flat = _Flat(self.model, names, self.outputs, prepare)
 				with window_budget(self.model, budget):
-					side = torch.cuda.Stream()
+					side = side_stream()
 					side.wait_stream(torch.cuda.current_stream())
 					with torch.cuda.stream(side), torch.no_grad():
 						for _ in range(2):
@@ -130,7 +148,7 @@ class Graphs:
 					with torch.no_grad(), torch.cuda.graph(graph, pool=self.pool):
 						out = flat(*static)
 				self.pool = graph.pool()
-				self.evaluated[key] = [static, out, graph, prepare is None]
+				self.evaluated[key] = [static, out, graph, prepare is None and not self.always_check]
 			except Exception as error:
 				self.evaluated[key] = None
 				print(f"campaign graphs: no {what} ({type(error).__name__}: {str(error)[:200]}): {'converted outside' if prepare is not None else 'every slot' if budget else 'eager'}", flush=True)
@@ -150,7 +168,7 @@ class Graphs:
 		result = {name: value.clone() for name, value in zip(self.outputs, out)}
 		if not checked:
 			with torch.no_grad(), window_budget(self.model, budget):
-				eager = self.model(prepare(inputs))
+				eager = _eager_in_halves(self.model, inputs, prepare)
 			worst = max((_difference(result[name], eager[name]) for name in self.outputs), default=0.0)
 			if not worst <= self.TOLERANCE:  # (nan: differs)
 				self.evaluated[key], self.prepare_ok = None, False
@@ -159,6 +177,22 @@ class Graphs:
 			entry[3] = True
 			print(f"campaign graphs: {what}: recorded and checked (outputs within {worst:.1e} of the eager forward's)", flush=True)
 		return result
+
+
+_SIDE_STREAMS = {}  # device index -> the one warm-up stream of this process (side_stream)
+
+
+def side_stream():
+	"""The recordings' warm-up stream, one a device for the process (the card leak of 2026-11-24: a new torch.cuda.Stream
+	at every recording left the cuBLAS workspace PyTorch keeps for each (handle, stream) behind, ~0.19 GiB of the default
+	pool a cycle at ~6 recordings, unreachable from Python and never freed; the census saw 0.07 -> 0.33 -> 0.52 GiB
+	allocated with 0.08 reachable and no private pool alive). The warm-ups run one at a time, each after the current
+	stream (wait_stream), so one stream serves them all."""
+	device = torch.cuda.current_device()
+	stream = _SIDE_STREAMS.get(device)
+	if stream is None:
+		stream = _SIDE_STREAMS[device] = torch.cuda.Stream()
+	return stream
 
 
 RETRY_EVERY = 4  # eager steps between a failed recording and the next try
@@ -250,7 +284,7 @@ class StepGraph:
 			with window_budget(self.model, budget):
 				static_inputs = {name: value.detach().clone() for name, value in inputs.items()}
 				static_batch = {name: value.detach().clone() for name, value in batch.items()}
-				side = torch.cuda.Stream()
+				side = side_stream()
 				side.wait_stream(torch.cuda.current_stream())
 				with torch.cuda.stream(side):
 					for _ in range(2):  # (the allocator and the libraries' choices settle before the recording)

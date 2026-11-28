@@ -254,6 +254,9 @@ def gradient_check(model, main, foresight, terms=None, prefix="grad_shared_", wa
 	2026-11-10: night_gain fell every update from its deploy, which term pushes it?)."""
 	shared = [p for name, p in model.named_parameters() if p.requires_grad and name.startswith(("encode_", "blocks.", "unet.", "read_tiles.", "sides.", "tile_sides.", "join_", "stamp_"))]
 	params = [p for p in model.parameters() if p.requires_grad]
+	if not shared:  # (config.policy_heads_only: the shared layers frozen, no gradient there to read)
+		nan = float("nan")
+		return {"grad_shared_main": nan, "grad_shared_foresight": nan, "grad_shared_cosine": nan, "grad_dead_share": nan, **{f"{prefix}{name}": nan for name in (terms or {})}}
 	g_main = torch.autograd.grad(main, params, retain_graph=True, allow_unused=True)
 	g_fore = torch.autograd.grad(foresight, params, retain_graph=True, allow_unused=True)
 	index = {id(p): i for i, p in enumerate(params)}
@@ -307,6 +310,8 @@ def tile_masks(legal, stack, labels, every, at):
 	chosen = torch.zeros_like(legal)
 	chosen[every, at[:, 0], at[:, 1], at[:, 2]] = move  # (a row with no MOVE: its at is 0s, nothing set)
 	rest = legal & ~chosen
+	if "live" in labels:  # (train.game_order's pads: copies at weight 0, no tile of theirs counted)
+		rest = rest & labels["live"].bool().reshape((-1,) + (1,) * (rest.dim() - 1))
 	stack_at = stack[every, at[:, 0], at[:, 1], at[:, 2]]
 	zero = torch.zeros_like(at[:, 0])
 	offer, battle = labels["move_offer"], labels["move_battle"]

@@ -7,8 +7,8 @@
 
 namespace MapSchema
 {
-constexpr int SCHEMA_VERSION = 21;
-constexpr const char * CONTRACT_HASH = "5e05621aac81c85c";
+constexpr int SCHEMA_VERSION = 22;
+constexpr const char * CONTRACT_HASH = "eef5450fd6d8977a";
 constexpr const char * FAMILY = "campaign";
 
 constexpr int N_RESOURCES = 7;
@@ -362,6 +362,9 @@ enum class In : int
 	g_days_no_town,
 	m_empty,
 	x_pair_today,
+	hall_next,
+	build_save,
+	t_saving,
 	COUNT
 };
 
@@ -541,6 +544,9 @@ constexpr std::array<TensorSpec, static_cast<int>(In::COUNT)> INPUTS = {{
 	TensorSpec{"g_days_no_town", DType::INT64, 0, {1, 1, 1, 1}, 0},
 	TensorSpec{"m_empty", DType::INT64, 1, {8192, 1, 1, 1}, 0},
 	TensorSpec{"x_pair_today", DType::INT64, 1, {2, 1, 1, 1}, 0},
+	TensorSpec{"hall_next", DType::BOOL, 2, {8, 44, 1, 1}, 0},
+	TensorSpec{"build_save", DType::BOOL, 2, {8, 44, 1, 1}, 0},
+	TensorSpec{"t_saving", DType::BOOL, 1, {8, 1, 1, 1}, 0},
 }};
 
 enum class Out : int

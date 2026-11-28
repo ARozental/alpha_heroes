@@ -112,15 +112,15 @@ def label(game, config=LabelConfig(), empire=EmpireConfig()):
 	return targets, mixed, price
 
 
-def growth_labels(game, empire=EmpireConfig()):
+def growth_labels(game, empire=EmpireConfig(), offsets=c.VALUE_OFFSETS):
 	"""Per decision: the log of our empire's value at the end of day d + k [N, N_VALUE_OFFSETS] (of at least 1 gold:
 	once knocked out, far below the cap), nan where label has none. The growth heads learn it over our value at the
 	decision, which the model computes from the decision's inputs (train.ppo_update)."""
 	_, values, last, ended = tables(game, empire)
 	return np.array(
-		[[math.log(max(share_at(values, d.color, d.day + k, last), 1.0)) if ended or d.day + k <= last else np.nan for k in c.VALUE_OFFSETS] for d in game.decisions],
+		[[math.log(max(share_at(values, d.color, d.day + k, last), 1.0)) if ended or d.day + k <= last else np.nan for k in offsets] for d in game.decisions],
 		dtype=np.float32,
-	).reshape(-1, c.N_VALUE_OFFSETS)
+	).reshape(-1, len(offsets))
 
 
 def end_labels(game, empire=EmpireConfig()):
@@ -434,7 +434,7 @@ def share_now(table, color, day, last):
 	return days[max(before)] if before else days[min(days)] if days else 0.5
 
 
-def share_change_labels(game, empire=EmpireConfig()):
+def share_change_labels(game, empire=EmpireConfig(), offsets=c.VALUE_OFFSETS):
 	"""Per decision [N, N_VALUE_OFFSETS] (config.share_target "change", the user's design of 2026-10-31): how much our
 	share of all empires' value changes in logit from the decision's day to VALUE_OFFSETS days on, on the heads' 0..1
 	(share_change_scale); nan where label has none. logit(share) = log(ours) - log(the others' together), so the change
@@ -445,8 +445,15 @@ def share_change_labels(game, empire=EmpireConfig()):
 	rows = []
 	for d in game.decisions:
 		now = share_logit(share_now(table, d.color, d.day, last))
-		rows.append([share_logit(share_at(table, d.color, d.day + k, last)) - now if ended or d.day + k <= last else np.nan for k in c.VALUE_OFFSETS])
-	return share_change_scale(np.array(rows, dtype=np.float32).reshape(-1, c.N_VALUE_OFFSETS)).astype(np.float32)
+		rows.append([share_logit(share_at(table, d.color, d.day + k, last)) - now if ended or d.day + k <= last else np.nan for k in offsets])
+	return share_change_scale(np.array(rows, dtype=np.float32).reshape(-1, len(offsets))).astype(np.float32)
+
+
+def daily_offsets(days):
+	"""The critic's daily heads' offsets (config.critic_days; e5 for the user, 2026-11-19 20:33): day +0 (the day's own
+	end) to +days. share_change_labels / growth_labels at these give its labels [N, days + 1]: a day past a game's real
+	end takes the final result (labels.tables' "ended"), a day past a game stopped at its cap or by time stays unknown."""
+	return tuple(range(int(days) + 1))
 
 
 def growth_scale(log_growth):

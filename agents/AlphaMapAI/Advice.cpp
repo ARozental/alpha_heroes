@@ -315,9 +315,24 @@ void AlphaMapAI::initAdvice()
 	revisitEntry = adviceEnvironment("ALPHA_MAP_REVISIT", "1") != "0"; // (alpha_heroes patch, bundle 60: AlphaMapAI.h)
 	holdDay = adviceEnvironment("ALPHA_MAP_HOLD_DAY", "1") != "0"; // (alpha_heroes patch, bundle 60: AlphaMapAI.h heldToday)
 	loopGuard = adviceEnvironment("ALPHA_MAP_LOOP_GUARD", "1") != "0"; // (alpha_heroes patch, bundle 60: AlphaMapAI.h)
+	opening = adviceEnvironment("ALPHA_MAP_OPENING", "0") != "0"; // (alpha_heroes patch, the day-1 opening: AlphaMapAI.h)
 	exchangeActions = std::clamp(std::stoi(adviceEnvironment("ALPHA_MAP_EXCHANGE_ACTIONS", "8")), 1, 32); // (alpha_heroes patch, the fresh run: AlphaMapAI.h)
 	takeMorale = std::clamp(std::stod(adviceEnvironment("ALPHA_MAP_TAKE_MORALE", "1")), 0.0, 1.0); // (alpha_heroes patch, the fresh run: AlphaMapAI.h)
 	followAdvice = std::clamp(std::stod(adviceEnvironment("ALPHA_MAP_FOLLOW_ADVICE", "0")), 0.0, 1.0);
+	armEvery = std::max(0, std::stoi(adviceEnvironment("ALPHA_MAP_ARM_EVERY", "0"))); // (the move scorer's arm: AlphaMapAI.h)
+	armSpan = std::max(1, std::stoi(adviceEnvironment("ALPHA_MAP_ARM_SPAN", "10")));
+	armRng.seed(std::stoull(adviceEnvironment("ALPHA_MAP_ARM_SEED", "0")) * 1000003ULL + static_cast<uint64_t>(playerID.getNum()) * 7919ULL + 17ULL);
+	armArms = adviceEnvironment("ALPHA_MAP_ARM_ARMS", "SRN");
+	armSdayShare = std::stod(adviceEnvironment("ALPHA_MAP_ARM_SDAY_SHARE", "-1"));
+	armDsplit = std::stod(adviceEnvironment("ALPHA_MAP_ARM_DSPLIT", "0.5"));
+	armDcap = std::max(0, std::stoi(adviceEnvironment("ALPHA_MAP_ARM_DCAP", "0")));
+	{
+		std::stringstream types(adviceEnvironment("ALPHA_MAP_ARM_TYPES", ""));
+		std::string item;
+		while(std::getline(types, item, ','))
+			if(!item.empty())
+				armTypes.push_back(std::stoi(item));
+	}
 #ifdef ALPHA_MAP_NK2_ADVICE
 	if(adviceProbability <= 0 && !nk2Inputs)
 		return;

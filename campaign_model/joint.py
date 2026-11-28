@@ -40,6 +40,9 @@ def stop_on_signals():
 	"""SIGTERM and SIGINT end the run as Ctrl-C does (its games, servers and VCMI processes closed): a run started in
 	the background from a script has SIGINT ignored, so kill -INT did nothing and kill -TERM left its children."""
 	def stop(signum, frame):
+		from .nk2_stream import PLANNED_STOP
+
+		PLANNED_STOP.set()  # (a planned stop: config.nk2_buffer_carry may keep the NK2 buffer over the restart)
 		raise KeyboardInterrupt(f"signal {signum}")
 
 	signal.signal(signal.SIGTERM, stop)

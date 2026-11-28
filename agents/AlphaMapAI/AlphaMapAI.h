@@ -139,6 +139,14 @@ constexpr uint32_t RECORD_PLAN = 8; // Nullkiller2's plan in the same state besi
 // path for each hero, an exchange's moves toward the army it wants): the teacher's targets, never inputs
 constexpr uint32_t RECORD_ACCEPT = 16;
 constexpr uint32_t RECORD_FALLBACK = 64; // (with RECORD_ADVICE) the advice is Nullkiller2's planned next step, its first request matching nothing of ours (Advice.cpp)
+constexpr uint32_t RECORD_ARM_S = 256; // (ALPHA_MAP_ARM_EVERY) the move scorer's measurement arm: the scorer's top option played (model "scorer")
+constexpr uint32_t RECORD_ARM_R = 512; // ... a uniformly random legal option played
+constexpr uint32_t RECORD_ARM_N = 1024; // ... Nullkiller2's advised option played (the null arm)
+constexpr uint32_t RECORD_ARM_SDAY = 2048; // (ALPHA_MAP_ARM_ARMS "D") the S-day arm: the scorer's top option at every TURN decision of that player's day
+constexpr uint32_t RECORD_ARM_MDAY = 4096; // (ALPHA_MAP_ARM_ARMS "M") the M-day arm: Nullkiller2's advice at every TURN decision of that player's day
+constexpr uint32_t RECORD_ARM_EDAY = 8192; // (ALPHA_MAP_ARM_ARMS "E", restart 2) the E-day arm: the served sampled scorer ("scorer_sampled") at every TURN decision of the day
+constexpr uint32_t RECORD_ARM_DCAP = 16384; // (ALPHA_MAP_ARM_DCAP) a D day's decision turned into END: the day's cap reached
+constexpr uint32_t RECORD_PARTNER = 128; // (ALPHA_MAP_TEACHER_PAIRS) the teacher's next TURN record after one the day's draw kept: the move scorer's s' (campaign_model/scorer.py)
 constexpr uint32_t RECORD_HUMAN = 32; // a human player's decision (Recorder.cpp), recorded as a teacher's: its choice the player's
 
 /// Adventure-map AI: every decision is the campaign model's (campaign_model/), asked of the inference server; battles
@@ -182,6 +190,52 @@ class AlphaMapAI : public CAdventureAI
 	std::mutex recordsMutex;
 	std::vector<Record> records;
 	uint64_t recordSerial = 0;
+	// The teacher's records kept a player-day (ALPHA_MAP_TEACHER_KEEP, from Python's config.nk2_teacher_keep; e5 for the
+	// user, 2026-11-20: the client encoded, copied, compressed and sent ~34 a player-day and the trainer's slim kept 2): a
+	// uniform draw of r of each day's records as they come (a reservoir: the i-th of the day kept if i <= r, else in slot
+	// j ~ U(1..i) if j <= r, else dropped before its copy), so the rest is never copied, compressed or sent. A day's draw
+	// is sent once the date has moved on (a question answered in another player's turn is the same day's), every draw at
+	// the end. 0: every record (as before). ALPHA_MAP_TEACHER_SEED: the draw's seed (the game's, with the player's id).
+	// ALPHA_MAP_TEACHER_SHADOW (a test): every record sent as before AND the draw's records beside them ("<COLOR>~kept")
+	// with their serials a day ("keep"), so one game gives both paths (campaign_model/tests: the training rows equal)
+	int teacherKeep = 0;
+	bool keepShadow = false;
+	// ALPHA_MAP_TEACHER_LIGHT (with teacherKeep; step 2): each request matched on a light encode (encode's `light`), the
+	// full encode made only for a record the day's draw keeps. With the shadow on, every request is also encoded in full
+	// and its match compared with the light one's (the summary's keep.light_checked / light_mismatch: 0 expected)
+	bool teacherLight = false;
+	int64_t lightChecked = 0;
+	int64_t lightMismatch = 0;
+	std::mt19937_64 keepRng;
+	int keepDay = -1;
+	int keepSeen = 0;
+	int keepDays = 0; // (the days drawn, the records seen and kept: the summary's "keep")
+	int64_t keepSeenAll = 0;
+	int64_t keepKeptAll = 0;
+	std::vector<Record> keptToday; // (the day's draw: its slots)
+	// ALPHA_MAP_TEACHER_PAIRS (the move scorer, step 1.2; e5 for the user, 2026-11-22): each TURN record the draw keeps
+	// also keeps the player's next TURN record (that day's, or its first of the next day) as its partner, encoded as the
+	// kept one is and flagged RECORD_PARTNER; a slot replaced later drops its partner. keptPartner: each slot's (or
+	// none); awaitingSlot: the slot whose partner is the next TURN record; awaitingCarried: that slot's day closed (its
+	// partner goes straight to keptDone)
+	bool teacherPairs = false;
+	std::vector<std::optional<Record>> keptPartner;
+	int awaitingSlot = -1;
+	bool awaitingCarried = false;
+	std::vector<Record> keptDone; // (finished days' draws, in serial order: the next send's)
+	std::string keptSerials; // (shadow: "[day, [serials]], ..." of the finished days, the next send's)
+	int keptSent = 0;
+	/// Under recordsMutex: a record of `today` drawn: -2 every record is kept (no draw), -1 dropped, else its slot
+	int keepSlot(int today);
+	/// Under recordsMutex: the day's draw (if any) finished: into keptDone, in serial order
+	void closeKeepDay();
+	/// Under recordsMutex: a matched record of the teacher's (its serial set) placed: the draw's slot and, when every record
+	/// goes, records; its inputs copied (wire) only where it goes
+	void keepTeacherRecord(Record && entry, const Inputs & inputs);
+	/// The same with the record's wire made only if the record goes (ALPHA_MAP_TEACHER_LIGHT: its decision encoded in full)
+	void keepTeacherWire(Record && entry, const std::function<std::string()> & wire);
+	/// (step 2's shadow) today's match of a request (its full encode) against the light one's: lightChecked, lightMismatch
+	void compareLightMatch(const CPackForServer * pack, const Decision & lightDecision, const Choice & choice, bool exact, const std::string & unmatched, ObjectInstanceID first, ObjectInstanceID second);
 	// The battles our heroes fight, for the trainer's foresight labels (campaign_model/records.py): at battleStart both
 	// sides' armies and heroes, keyed to the decision that led there (the record serial before it); at battleEnd the
 	// outcome and casualties; sent with the records
@@ -224,12 +278,26 @@ class AlphaMapAI : public CAdventureAI
 	// ALPHA_MAP_EXCHANGE_ACTIONS, the model's decisions in one exchange dialog at most (8, as before; 1: one action a
 	// meeting, END its "leave as is"), read once a game in Advice.cpp
 	int exchangeActions = 8;
+	// alpha_heroes patch (the day-1 opening, the user 2026-11-24 09:4x, e5's design, arm NCO): ALPHA_MAP_OPENING, 0 unless set
+	// (0: as before, bit for bit); never in a teacher game (initTeacher's AlphaMapAI: teacher). On: HIRE is offered with our
+	// hero visiting the town when its garrison-hero slot is free and the swap is legal (GARRISON_SWAP's own rule); the hire
+	// swaps that hero into the garrison, hires, buys every level 1 and 2 creature the gold left pays for into the new hero and
+	// runs the exchange loop on the pair (openingHire); a hero in a garrison slot has its MOVE and TRAVEL entries, the swap
+	// first (releaseGarrison). Counted in the summary: openings made and failed, the opening exchanges' decisions
+	bool opening = false;
+	int openingsMade = 0, openingsFailed = 0, openingExchangeDecisions = 0, garrisonReleases = 0, garrisonReleasesFailed = 0;
+	int exchangeDecisionsLast = 0; // (the last exchange loop's model decisions: openingHire's count)
 	// alpha_heroes patch (the fresh run, the user 2026-11-18: morale at half in our best army): ALPHA_MAP_TAKE_MORALE, the
 	// morale weight armies::takeBest uses for TAKE_BEST, TAKE_BEST_FAST and their x_take_* inputs (MoraleWeight.h); 1.0:
 	// Nullkiller2's getBestArmy weighting, as before. Nullkiller2's own play never reads it
 	double takeMorale = 1.0;
 	std::set<std::vector<int64_t>> seenToday;
 	std::set<std::tuple<int, int, int>> loopsToday;
+	// Batch 2 (e5 for the user, 2026-11-23): the towns that chose BUILD's save entry today (no BUILD entries of theirs
+	// until tomorrow, RECRUIT's kept since 10:2x; part of stateFingerprint, so a save is never read as a loop) and the saves made
+	std::set<ObjectInstanceID> savingToday;
+	int savesMade = 0;
+	BuildingID hallNext(const CGTownInstance * town) const; // (the hall chain's target: Town Hall, City Hall, Capitol, or the cheapest missing prerequisite)
 	int loopsCut = 0;
 	std::map<int, int> loopsCutTypes; // (by action type: the summary's "loops_cut_types")
 	std::vector<int64_t> stateFingerprint(ObjectInstanceID other = ObjectInstanceID()) const; // (other: the dialog's other army)
@@ -333,6 +401,31 @@ class AlphaMapAI : public CAdventureAI
 	// A test's only (ALPHA_MAP_FOLLOW_ADVICE, a chance, 0 unless set; "1" plays its every advice): the advised entry played
 	// instead of our sampled one at that chance (paired_eval's follow arms)
 	double followAdvice = 0;
+	// The move scorer's measurement arm (campaign_model/scorer.py, phase 2; e5 for the user, 2026-11-22): every
+	// ALPHA_MAP_ARM_EVERY days (0: off) a player's TURN decision number armAt (drawn in 0..ALPHA_MAP_ARM_SPAN-1) plays an
+	// arm drawn uniformly: S the scorer's top option (the decision asked of the served model "scorer"), R a uniformly
+	// random legal option (every draw at an unbounded temperature), N Nullkiller2's advice; the record flagged
+	// RECORD_ARM_*. Every other decision as before (with ALPHA_MAP_FOLLOW_ADVICE 1: Nullkiller2's)
+	int armEvery = 0;
+	int armSpan = 10;
+	int armDay = -1;
+	int armAt = -1;
+	std::mt19937_64 armRng;
+	std::string armArms = "SRN"; // (ALPHA_MAP_ARM_ARMS: the arms drawn, of S, R, N, and the day kinds D, M; e5 2026-11-22)
+	// (the day kinds, e5 for the user 2026-11-22 19:4x: with D or M in ALPHA_MAP_ARM_ARMS, an arm day's kind is drawn at
+	// its first TURN decision among the mask's letters; a day kind holds for every TURN decision of that day, D the
+	// served scorer's top option (asked of "scorer", never the advice), M Nullkiller2's advice, each record flagged
+	// RECORD_ARM_SDAY / RECORD_ARM_MDAY; an S, R or N kind is one decision at armAt, as before. Without D and M the draw is
+	// the old one, its stream unchanged)
+	int dayKind = -1; // (3 D, 4 M, 5 E; -1 none)
+	double armDsplit = 0.5; // (ALPHA_MAP_ARM_DSPLIT, restart 2: an S-day is a D day (the argmax) at this chance, else an E day (the sampled scorer), with both in the mask)
+	int armDcap = 0; // (ALPHA_MAP_ARM_DCAP: a D day ends at its armDcap-th TURN decision, the forced END flagged RECORD_ARM_DCAP; 0 no cap)
+	size_t dayArm = 0; // (with the day kinds: the S, R or N kind drawn for the day's one arm decision)
+	double armSdayShare = -1; // (ALPHA_MAP_ARM_SDAY_SHARE, phase 2.1: an arm day is an S-day at this chance, else one of the mask's other letters uniformly; < 0: every letter alike)
+	void refreshArmDay(); // (the day's arm draw, once a day: before the advice is asked, so an S-day step asks no advisor)
+	bool sdayStep(); // (this TURN decision is an S-day's: no advisor call, the served scorer's top)
+	int dayKindDate = -1;
+	std::vector<int> armTypes; // (ALPHA_MAP_ARM_TYPES, comma-separated ActionTypes: R draws its type among these legal ones, the scorer arm's own option set; empty: every type)
 	// Its first request matching nothing of ours (a teleport's move, a boat, a disband): the advice is the first task of its
 	// plan whose first step is an entry of ours (planFirstStep), flagged RECORD_FALLBACK; counted apart in adviceJson
 	bool adviceFallback = false;
@@ -445,6 +538,9 @@ private:
 	void makeTurn();
 	void endTurn();
 	void exchange(ObjectInstanceID first, ObjectInstanceID second, QueryID queryID);
+	void openingHire(const Entry & e); // (ALPHA_MAP_OPENING: HIRE with our hero visiting; Actions.cpp)
+	bool releaseGarrison(const CGHeroInstance * hero); // (ALPHA_MAP_OPENING: a garrison hero swapped out before it moves; Actions.cpp)
+	bool garrisonCanLeave(const CGHeroInstance * hero) const; // (ALPHA_MAP_OPENING: GARRISON_SWAP's rule for its town; Encoder.cpp)
 
 	// The model (AlphaMapAI.cpp)
 	Choice decide(Decision & decision, const std::optional<Choice> & advice = std::nullopt, const std::optional<PlanTargets> & plan = std::nullopt, const std::vector<std::pair<int, int>> & accept = {});
@@ -457,11 +553,14 @@ private:
 	void rawRequest(const CPackForServer * pack, uint64_t serial, const Choice * choice, const std::string & unmatched, bool byPlayer = true);
 
 	// Inputs and legality (Encoder.cpp)
-	Decision encode(MapSchema::DecisionKind kind, ObjectInstanceID exchangeFirst = {}, ObjectInstanceID exchangeSecond = {});
+	// light (the teacher's records, ALPHA_MAP_TEACHER_LIGHT): only what matching a request needs (the token slots, the
+	// paths, the windows' places and MOVE's mask, the action entries); the rest of the inputs are left 0. Recorded
+	// decisions are encoded again in full (today's encode), so a light decision is never recorded
+	Decision encode(MapSchema::DecisionKind kind, ObjectInstanceID exchangeFirst = {}, ObjectInstanceID exchangeSecond = {}, bool light = false);
 	void encodeGlobal(Decision & decision);
 	void encodeHeroes(Decision & decision, PathfinderCache & paths);
 	void encodeTowns(Decision & decision);
-	void encodeWindows(Decision & decision, PathfinderCache & paths);
+	void encodeWindows(Decision & decision, PathfinderCache & paths, bool light = false);
 	/// A teleporter's entrance none of whose exits we have seen (TILE_UNSEEN_EXIT, OBJECT_UNSEEN_EXIT)
 	bool unseenExit(const CGObjectInstance * obj) const;
 	/// A visit by this hero that would give nothing, by what we know (B1b: TILE_EMPTY_FOR_HERO, m_empty)

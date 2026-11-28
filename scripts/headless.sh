@@ -50,7 +50,10 @@ cd "$ROOT/build/bin"
 if [ -n "${VCMI_LLDB:-}" ]; then  # debugging a crash: every thread's backtrace lands in stdout.txt
 	VCMI_USER_DIR="$RUN_DIR" lldb --batch -o "process handle SIGPIPE -n true -p true -s false" -o run -k "thread backtrace all" -k quit -- ./vcmiclient --headless --testmap "$MAP" > "$RUN_DIR/stdout.txt" 2>&1 &
 else
-	VCMI_USER_DIR="$RUN_DIR" "./${VCMI_CLIENT:-vcmiclient}" --headless --testmap "$MAP" > "$RUN_DIR/stdout.txt" 2>&1 &
+	# ALPHA_CLIENT_CPUS (a CPU list, Linux): the client and every thread it starts kept on those CPUs (taskset; e5 2026-11-20:
+	# its threads then hand over on one CPU, not across CPUs through the hypervisor); unset: free, as before
+	PIN=(); [ -n "${ALPHA_CLIENT_CPUS:-}" ] && command -v taskset > /dev/null && PIN=(taskset -c "$ALPHA_CLIENT_CPUS")
+	VCMI_USER_DIR="$RUN_DIR" ${PIN[@]+"${PIN[@]}"} "./${VCMI_CLIENT:-vcmiclient}" --headless --testmap "$MAP" > "$RUN_DIR/stdout.txt" 2>&1 &
 fi
 PID=$!
 

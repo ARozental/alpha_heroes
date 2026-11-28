@@ -61,8 +61,11 @@ def precompute(game, features_state, labels=LabelConfig(), empire=EmpireConfig()
 	step, week = end_steps(g)
 	out = {"n": len(kept), "t": t, "mixed": mixed, "price": price, "z": growth_labels(g, empire), "real": end_labels(g, empire), "step": step, "week": week}
 	if foresight:
+		from .aux_head import labels_of as aux_labels_of
+
 		with torch.no_grad():
 			out["foresight"] = labels_of(g, _features_module(features_state))
+			out["aux"] = aux_labels_of(g, _features)["aux"]  # (the auxiliary head's: config.aux_head reads them)
 	return out
 
 

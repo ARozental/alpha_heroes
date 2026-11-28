@@ -100,6 +100,7 @@ def test_every_part_learns_after_its_zero_starts_move():
 	torch.manual_seed(3)
 	model = CampaignModelV2(dim=32, cell_dim=8, layers=1)
 	model.plan_outputs = True  # (as the trainer's: train.ppo_update)
+	model.features.set_switches({"hall_delay"})  # (R's hall-delay views act under the switch only: on here, so they must learn too)
 	x = tensors(rich_inputs(8, seed=4))
 	x["h_backpack"][:, :2, 0] = 9  # (a carried artifact: encode_hero.carried reads the backpack's)
 	x["tile_flags"][:, 0, 3, 3] = c.TILE_ON_MAP | c.TILE_REVEALED | c.TILE_VISITABLE | c.TILE_UNSEEN_EXIT  # (a gate with no exit seen: encode_tiles.unseen_exit)
@@ -290,7 +291,7 @@ def legacy_optimizer_state(model, optimizer):
 	the model's order, then the corrections in prior_corrections' order."""
 	saved = optimizer.state_dict()
 	ids = {id(p) for p in model.prior_corrections()}
-	order = [p for p in model.parameters() if id(p) not in ids] + list(model.prior_corrections())
+	order = [p for n, p in model.named_parameters() if id(p) not in ids and not n.startswith("aux_head.")] + list(model.prior_corrections())  # (the auxiliary head: its own optimizer)
 	index = {id(p): i for i, p in enumerate(p for g in optimizer.param_groups for p in g["params"])}
 	state = {new: saved["state"][index[id(p)]] for new, p in enumerate(order) if index[id(p)] in saved["state"]}
 	rest = len(order) - len(ids)
@@ -335,6 +336,8 @@ def test_adams_moments_carry_over_to_a_model_that_gained_a_parameter():
 		load_optimizer(fresh_optimizer, fresh, old, keys)
 		trained = dict(model.named_parameters())
 		for name, p in fresh.named_parameters():
+			if name.startswith("aux_head."):  # (the auxiliary head: its own optimizer)
+				continue
 			state = fresh_optimizer.state.get(p, {})
 			if name == "features.move_discount":
 				assert not state
@@ -1465,7 +1468,7 @@ def test_adams_moments_survive_a_model_that_lost_parameters():
 	saved = legacy_optimizer_state(model, optimizer)  # (a checkpoint of before 2026-11-06: two unnamed groups)
 	keys = list(model.state_dict())
 	ids = {id(p) for p in model.prior_corrections()}
-	rest = [p for p in model.parameters() if id(p) not in ids]
+	rest = [p for n, p in model.named_parameters() if id(p) not in ids and not n.startswith("aux_head.")]  # (the auxiliary head: its own optimizer)
 	names = {id(p): n for n, p in model.named_parameters()}
 	at = [names[id(p)] for p in rest].index("option_flags.weight")
 	gone = {"option_q.weight": torch.randn(32, 64), "option_q.bias": torch.randn(32)}
@@ -1480,6 +1483,8 @@ def test_adams_moments_survive_a_model_that_lost_parameters():
 	load_optimizer(fresh_optimizer, fresh, {"state": old_state, "param_groups": groups}, old_keys)
 	trained = dict(model.named_parameters())
 	for name, p in fresh.named_parameters():
+		if name.startswith("aux_head."):  # (the auxiliary head: its own optimizer)
+			continue
 		assert torch.equal(fresh_optimizer.state[p]["exp_avg"], optimizer.state[trained[name]]["exp_avg"]), name
 
 
@@ -1500,7 +1505,7 @@ def test_records_from_before_schema_11_read_with_no_guards_battle_join_or_armed_
 	x["x_heroes"][:, :] = [1, 2]
 	x["multi_mask"][:, 0, 0] = True
 	full = zlib.decompress(encoded(x, 0))
-	assert len(full) == IN_BYTES and len(SHORT_RECORDS) == 11  # (schema 21: x_pair_today starts the newest tail)
+	assert len(full) == IN_BYTES and len(SHORT_RECORDS) == 12  # (schema 22: hall_next starts the newest tail)
 	lengths = sorted(SHORT_RECORDS)  # (records of schemas 9, 10, 11-12, 13, 14 and 15 widened, 16 and 17: each ends where the next's inputs start)
 	for n in lengths[:4]:
 		got = decode_inputs([SimpleNamespace(inputs=zlib.compress(full[:n]))])

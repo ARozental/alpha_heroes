@@ -41,12 +41,22 @@ GRAPH_SIZES = (1, 2, 4, 8, 16, 32, 64, 128)
 # weights come, or with an error after MODEL_WAIT. Until 2026-11-10 the worker itself waited, MODEL_WAIT a request,
 # and every other request of its process waited behind it (at a start: the games' version probes before the
 # campaign's weights were set, on 11 of 12 processes at once)
-MODEL_WAIT = 5.0
+MODEL_WAIT = float(os.environ.get("ALPHA_MODEL_WAIT", "") or 5.0)  # (e5 2026-11-28: 5 s was passed once, 2026-11-27 23:38: a server at nice 19 beside 9 starting games had not loaded the weights set_model sent; set_model has no answer to wait on. The env raises it for a loaded machine; unset = 5 s as before)
 PARK_POLL = 0.02
 # Seconds a batch waits for more requests after its first (0: none): fewer, larger forwards. Beside a trainer on a
 # Windows GPU (WSL) every submission to the GPU is a context switch away from the trainer's (2026-10-30: a server
 # answering one-decision requests as they came cost the trainer 54% of its step rate)
 BATCH_WAIT = float(os.environ.get("ALPHA_INFERENCE_BATCH_WAIT_MS", "0")) / 1000
+# (e5 for the user, 2026-11-24 14:28) the drain rule: after a batch's wait, keep taking requests until the queue has been empty
+# this long (0: off, the batch as before); and the server's own line every STATS_EVERY seconds (batches, sizes, replay ms,
+# requests left waiting at the cut, a request's wait)
+DRAIN = float(os.environ.get("ALPHA_INFERENCE_DRAIN_MS", "0")) / 1000
+STATS_EVERY = float(os.environ.get("ALPHA_INFERENCE_STATS_S", "300"))
+# (e5 2026-11-24 16:20) the server gives way while the trainer updates: while the file ALPHA_INFERENCE_YIELD_FILE exists (the
+# trainer's flag), a batch waits up to YIELD_WAIT seconds for more requests (fewer, fuller replays: less of the card's time
+# sliced from the trainer); "" or no file: as before
+YIELD_FILE = os.environ.get("ALPHA_INFERENCE_YIELD_FILE", "")
+YIELD_WAIT = float(os.environ.get("ALPHA_INFERENCE_YIELD_MS", "50")) / 1000
 # Seconds a request waits for its reply before the server says so in the run's log, with what its worker is at (then
 # again every so many). 2026-11-10: of the games their stall watchdog killed (no log output for 60 s), 26 kept on the
 # PC had their AI waiting in the socket read for a reply (a client's wait has no limit), and nothing here said why
@@ -128,6 +138,9 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 	import torch
 
 	torch.set_num_threads(threads)
+	if device_name.startswith("cuda") and os.environ.get("ALPHA_INFERENCE_TF32", "") == "0":  # (the served policy against the CPU's to ~1e-5: no TF32 in this process's matmuls and convolutions; e5 2026-11-24 13:33)
+		torch.backends.cuda.matmul.allow_tf32 = False
+		torch.backends.cudnn.allow_tf32 = False
 	torch_dtype = {np.dtype(t): getattr(torch, name) for t, name in ((np.uint8, "uint8"), (np.int32, "int32"), (np.float32, "float32"), (np.bool_, "bool"), (np.int64, "int64"))}
 	device = torch.device(device_name)
 	all_families = families()
@@ -177,7 +190,7 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 				if len(payload) != decisions * in_bytes:
 					reply = struct.pack("<I", ERROR) + f"{decisions} decisions need {decisions * in_bytes} bytes, got {len(payload)}".encode()
 				else:
-					box = [None, threading.Event()]
+					box = [None, threading.Event(), time.monotonic()]  # (its arrival: the stats' wait)
 					asked = time.monotonic()
 					requests.put((family_name, name, decisions, payload, box))
 					# one request at a time per connection: the reply goes out before the next is read. A request still
@@ -205,7 +218,13 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 				_, family_name, name, version, state = command
 				key = (family_name, name)
 				if key not in models:
-					models[key] = [served[family_name][0].build(model_kwargs[family_name]).to(device).eval(), version]
+					if family_name == "campaign" and name.startswith("scorer"):  # (the move scorer's arm S: campaign_model.scorer.ScorerServed)
+						from campaign_model.scorer import served_build
+
+						build = served_build
+					else:
+						build = served[family_name][0].build
+					models[key] = [build(model_kwargs[family_name]).to(device).eval(), version]
 					if device.type == "cuda" and hasattr(models[key][0], "fixed_windows"):
 						models[key][0].fixed_windows = True  # (the same outputs in fixed shapes: model_v2.windows_of)
 				models[key][0].load_state_dict(state)
@@ -237,39 +256,54 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 	graph_inputs = {}  # (family, size) -> (pinned host bytes, device bytes)
 	graph_pool = [None]  # one memory pool for all, likewise
 
+	def record(key, model, data, size):
+		"""key's CUDA graph at size (graphs[(key, size)] = (flat outputs, graph)), recorded on data padded to size."""
+		family_name, in_bytes = key[0], served[key[0]][3]
+		total = data.shape[0]
+		if (family_name, size) not in graph_inputs:
+			host = torch.empty((size, in_bytes), dtype=torch.uint8).pin_memory()
+			graph_inputs[(family_name, size)] = (host, torch.empty((size, in_bytes), dtype=torch.uint8, device=device))
+		host, on_device = graph_inputs[(family_name, size)]
+		host[:total] = torch.from_numpy(data)
+		host[total:] = host[:1]  # (the padding rows a real decision: their outputs are dropped)
+		on_device.copy_(host)
+		side = torch.cuda.Stream()
+		side.wait_stream(torch.cuda.current_stream())
+		with torch.cuda.stream(side), torch.inference_mode():
+			for _ in range(2):
+				forward_flat(family_name, model, decode_on_device(family_name, on_device), size)
+		torch.cuda.current_stream().wait_stream(side)
+		graph = torch.cuda.CUDAGraph()
+		with torch.inference_mode(), torch.cuda.graph(graph, pool=graph_pool[0]):
+			flat = forward_flat(family_name, model, decode_on_device(family_name, on_device), size)
+		graph_pool[0] = graph.pool()
+		graphs[(key, size)] = (flat, graph)
+
 	def graphed(key, model, data):
 		"""flat [N, out] on the host for the bytes data [N, in_bytes] of model key = (family, name), through its graph at
 		the next size up (recorded on first use), or None when there is none (too big, or its capture failed)."""
 		family_name, in_bytes = key[0], served[key[0]][3]
 		total = data.shape[0]
-		size = next((size for size in GRAPH_SIZES if size >= total), None)
-		graph_key = (key, size)
-		if size is None or (graph_key in graphs and graphs[graph_key] is None):
+		# (e5 2026-11-24 15:32) the size rule: a size whose recording fails is tried once more; one that still fails is
+		# served by the next larger recorded size, padded (its rows past total a real decision's), never eager
+		for size in (size for size in GRAPH_SIZES if size >= total):
+			graph_key = (key, size)
+			if graph_key not in graphs:
+				for attempt in (1, 2):
+					try:
+						record(key, model, data, size)
+						print(f"inference: the CUDA graph for {key} at {size} recorded" + (" (the second try)" if attempt == 2 else ""), flush=True)
+						break
+					except Exception as error:  # (that try's graph dropped; the second try, then the next size up)
+						graphs.pop(graph_key, None)
+						print(f"inference: no CUDA graph for {key} at {size}, try {attempt} ({type(error).__name__}: {str(error)[:200]})", flush=True)
+						torch.cuda.synchronize()
+				else:
+					graphs[graph_key] = None
+			if graphs.get(graph_key) is not None:
+				break
+		else:
 			return None
-		if graph_key not in graphs:
-			try:
-				if (family_name, size) not in graph_inputs:
-					host = torch.empty((size, in_bytes), dtype=torch.uint8).pin_memory()
-					graph_inputs[(family_name, size)] = (host, torch.empty((size, in_bytes), dtype=torch.uint8, device=device))
-				host, on_device = graph_inputs[(family_name, size)]
-				host[:total] = torch.from_numpy(data)
-				host[total:] = host[:1]  # (the padding rows a real decision: their outputs are dropped)
-				on_device.copy_(host)
-				side = torch.cuda.Stream()
-				side.wait_stream(torch.cuda.current_stream())
-				with torch.cuda.stream(side), torch.inference_mode():
-					for _ in range(2):
-						forward_flat(family_name, model, decode_on_device(family_name, on_device), size)
-				torch.cuda.current_stream().wait_stream(side)
-				graph = torch.cuda.CUDAGraph()
-				with torch.inference_mode(), torch.cuda.graph(graph, pool=graph_pool[0]):
-					flat = forward_flat(family_name, model, decode_on_device(family_name, on_device), size)
-				graph_pool[0] = graph.pool()
-				graphs[graph_key] = (flat, graph)
-			except Exception as error:  # (eager from then on, for this model and size)
-				graphs[graph_key] = None
-				print(f"inference: no CUDA graph for {key} at {size} ({type(error).__name__}: {str(error)[:200]}): eager", flush=True)
-				return None
 		flat, graph = graphs[graph_key]
 		host, on_device = graph_inputs[(family_name, size)]
 		host[:total] = torch.from_numpy(data)  # (the rows past total: an earlier batch's, real decisions)
@@ -284,7 +318,13 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 		model, version = models[key]
 		total = sum(decisions for _, decisions, _, _ in batch)
 		data = np.concatenate([np.frombuffer(payload, dtype=np.uint8).reshape(decisions, in_bytes) for _, decisions, payload, _ in batch])
-		outputs = graphed(key, model, data) if device.type == "cuda" else None
+		if device.type == "cuda" and total > GRAPH_SIZES[-1]:  # (e5 2026-11-24 14:31: a drained batch above the largest graph split, never eager by accident)
+			parts = [graphed(key, model, data[i : i + GRAPH_SIZES[-1]]) for i in range(0, total, GRAPH_SIZES[-1])]
+			outputs = np.concatenate(parts) if all(part is not None for part in parts) else None
+		else:
+			outputs = graphed(key, model, data) if device.type == "cuda" else None
+		m_ = stats["models"].setdefault(key, {"batches": 0, "decisions": 0, "max": 0, "ms": {}, "waits": [], "graph": 0, "eager": 0})
+		m_["graph" if outputs is not None else "eager"] += 1
 		if outputs is None:
 			inputs = {}
 			if device.type == "cpu":
@@ -302,6 +342,34 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 			first += decisions
 		return replies
 
+	stats = {"cuts": 0, "left": 0, "since": time.monotonic(), "models": {}}
+	seen = [0.0, False]  # (the yield file looked at, at most twice a second)
+
+	def yielding():
+		now = time.monotonic()
+		if now - seen[0] >= 0.5:
+			seen[0], seen[1] = now, os.path.exists(YIELD_FILE)
+		return seen[1]
+
+	def note(key, decisions, seconds, waits):
+		"""A batch run for the server's line: its size, its ms (by size), its requests' waits; the line every STATS_EVERY s."""
+		m = stats["models"].setdefault(key, {"batches": 0, "decisions": 0, "max": 0, "ms": {}, "waits": [], "graph": 0, "eager": 0})
+		m["batches"] += 1
+		m["decisions"] += decisions
+		m["max"] = max(m["max"], decisions)
+		m["ms"].setdefault(decisions, []).append(seconds * 1000)
+		m["waits"] += waits
+		now = time.monotonic()
+		if STATS_EVERY and now - stats["since"] >= STATS_EVERY:
+			span = now - stats["since"]
+			for (family_name, name), v in stats["models"].items():
+				w = sorted(v["waits"]) or [float("nan")]
+				sizes = " ".join(f"{size}:{np.mean(ms):.0f}" for size, ms in sorted(v["ms"].items()) if len(ms) >= 3)
+				say(f"{family_name}/{name} in {span:.0f} s: {v['batches']} batches, {v['decisions']} decisions ({v['decisions'] / span:.1f} a second), a batch {v['decisions'] / max(v['batches'], 1):.1f} on average, at most {v['max']}; "
+					+ f"requests left waiting at a cut {stats['left'] / max(stats['cuts'], 1):.2f} on average; a request's wait {np.mean(w) * 1000:.0f} ms mean, {w[int(0.95 * (len(w) - 1))] * 1000:.0f} ms p95; "
+					+ f"graph replays {v['graph']}, eager forwards {v['eager']}; ms a batch by its decisions {sizes}" + (f"; batches held for the trainer {stats.get('yielded', 0)}" if YIELD_FILE else ""))
+			stats.update(cuts=0, left=0, since=now, models={}, yielded=0)
+
 	def worker():
 		parked = []  # (deadline, request): those for a model not served yet (MODEL_WAIT); they hold no other back
 		while True:
@@ -317,6 +385,21 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 					pending.append(requests.get(timeout=max(0.0, deadline - time.monotonic())) if BATCH_WAIT else requests.get_nowait())
 				except queue.Empty:
 					break
+			if YIELD_FILE and pending and yielding():  # (the trainer's update: the batch held for more requests, up to YIELD_WAIT)
+				until = time.monotonic() + YIELD_WAIT
+				while len(pending) < MAX_BATCH:
+					try:
+						pending.append(requests.get(timeout=max(0.0, until - time.monotonic())))
+					except queue.Empty:
+						break
+				stats["yielded"] = stats.get("yielded", 0) + 1
+			while DRAIN and pending and len(pending) < MAX_BATCH:  # (the drain rule: on until the queue stays empty DRAIN seconds)
+				try:
+					pending.append(requests.get(timeout=DRAIN))
+				except queue.Empty:
+					break
+			stats["left"] += requests.qsize() if pending else 0
+			stats["cuts"] += 1 if pending else 0
 			doing[:] = ["the trainer's commands", time.monotonic()]
 			try:
 				apply_control()
@@ -347,7 +430,10 @@ def _serve(socket_path, device_name, family_names, model_kwargs, control, thread
 				try:
 					replies = [(box, struct.pack("<I", models[key][1])) for _, decisions, _, box in batch if decisions == 0]
 					work = [item for item in batch if item[1] > 0]
+					started = time.monotonic()
 					replies += run(key, work) if work else []
+					if work:
+						note(key, sum(d for _, d, _, _ in work), time.monotonic() - started, [started - box[2] for _, _, _, box in work if len(box) > 2])
 				except Exception as error:
 					replies = [(box, struct.pack("<I", ERROR) + str(error).encode()) for _, _, _, box in batch]
 				for box, payload in replies:  # (the connections' threads send them)

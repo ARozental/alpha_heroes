@@ -40,7 +40,131 @@ void AlphaMapAI::initTeacher(std::shared_ptr<Environment> environmentPtr, std::s
 	recordsPerDecision = environment("ALPHA_MAP_RECORD_FORMAT", "1") == "2";
 	gameKey = sessionKey(environment("ALPHA_MAP_GAME_KEY", "game"));
 	dayCap = std::stoi(environment("ALPHA_MAP_DAYS", "0"));
-	logAi->info("AlphaMapAI %s: recording Nullkiller2 as the teacher, day cap %d", playerID.toString(), dayCap);
+	teacherKeep = std::max(0, std::stoi(environment("ALPHA_MAP_TEACHER_KEEP", "0")));
+	keepShadow = teacherKeep > 0 && environment("ALPHA_MAP_TEACHER_SHADOW", "0") == "1";
+	keepRng.seed(std::stoull(environment("ALPHA_MAP_TEACHER_SEED", "0")) * 1000003ULL + static_cast<uint64_t>(playerID.getNum()));
+	teacherLight = teacherKeep > 0 && environment("ALPHA_MAP_TEACHER_LIGHT", "0") == "1";
+	teacherPairs = teacherKeep > 0 && environment("ALPHA_MAP_TEACHER_PAIRS", "0") == "1";
+	if(teacherPairs)
+		logAi->info("AlphaMapAI %s: each kept TURN record with its next TURN record (ALPHA_MAP_TEACHER_PAIRS)", playerID.toString());
+	logAi->info("AlphaMapAI %s: recording Nullkiller2 as the teacher, day cap %d, records kept a day %d%s%s", playerID.toString(), dayCap, teacherKeep, teacherLight ? ", matched on light encodes" : "", keepShadow ? " (shadow: every record too)" : "");
+}
+
+int AlphaMapAI::keepSlot(int today)
+{
+	if(teacherKeep <= 0)
+		return -2;
+	if(today != keepDay)
+	{
+		closeKeepDay();
+		keepDay = today;
+		keepSeen = 0;
+		++keepDays;
+	}
+	++keepSeen;
+	++keepSeenAll;
+	if(keepSeen <= teacherKeep)
+		return keepSeen - 1;
+	const int j = std::uniform_int_distribution<int>(1, keepSeen)(keepRng);
+	return j <= teacherKeep ? j - 1 : -1;
+}
+
+void AlphaMapAI::closeKeepDay()
+{
+	if(awaitingSlot >= 0) // (the day's last kept TURN record: its partner is the next day's first, straight to keptDone)
+	{
+		awaitingSlot = -1;
+		awaitingCarried = true;
+	}
+	for(auto & partner : keptPartner) // (the slots' partners go with the day, in serial order)
+		if(partner)
+			keptToday.push_back(std::move(*partner));
+	keptPartner.clear();
+	if(keptToday.empty())
+		return;
+	std::sort(keptToday.begin(), keptToday.end(), [](const Record & a, const Record & b) { return a.serial < b.serial; });
+	if(keepShadow)
+	{
+		std::string serials;
+		for(const auto & r : keptToday)
+			serials += (serials.empty() ? "" : ", ") + std::to_string(r.serial);
+		keptSerials += (keptSerials.empty() ? "[" : ", [") + std::to_string(keepDay) + ", [" + serials + "]]";
+	}
+	keepKeptAll += static_cast<int64_t>(keptToday.size());
+	for(auto & r : keptToday)
+		keptDone.push_back(std::move(r));
+	keptToday.clear();
+}
+
+void AlphaMapAI::keepTeacherRecord(Record && entry, const Inputs & inputs)
+{
+	keepTeacherWire(std::move(entry), [&inputs]() { return inputs.wire(); });
+}
+
+void AlphaMapAI::keepTeacherWire(Record && entry, const std::function<std::string()> & wire)
+{
+	const int slot = keepSlot(entry.day); // (a new day closes the last one first: its awaited partner then carried)
+	const bool every = slot == -2 || keepShadow;
+	const bool turn = entry.kind == static_cast<int>(DecisionKind::TURN);
+	std::string encoded;
+	bool have = false;
+	auto inputs = [&]() -> const std::string & {
+		if(!have)
+		{
+			encoded = wire();
+			have = true;
+		}
+		return encoded;
+	};
+	if(teacherPairs && turn && (awaitingSlot >= 0 || awaitingCarried) && slot >= 0) // (the partner drawn itself: one copy, flagged; its slot replaced later, the pair is gone)
+	{
+		entry.flags |= RECORD_PARTNER;
+		awaitingSlot = -1;
+		awaitingCarried = false;
+	}
+	if(teacherPairs && turn && (awaitingSlot >= 0 || awaitingCarried)) // (this record is the partner a kept one awaits)
+	{
+		Record partner = entry;
+		partner.inputs = inputs();
+		partner.flags |= RECORD_PARTNER;
+		if(awaitingCarried)
+			keptDone.push_back(std::move(partner));
+		else
+		{
+			if(keptPartner.size() <= static_cast<size_t>(awaitingSlot))
+				keptPartner.resize(awaitingSlot + 1);
+			keptPartner[awaitingSlot] = std::move(partner);
+		}
+		awaitingSlot = -1;
+		awaitingCarried = false;
+	}
+	if(teacherPairs && slot >= 0) // (the slot's new record: its old partner dropped; a TURN record awaits its own)
+	{
+		if(keptPartner.size() <= static_cast<size_t>(slot))
+			keptPartner.resize(slot + 1);
+		keptPartner[slot].reset();
+		if(awaitingSlot == slot)
+			awaitingSlot = -1;
+		if(turn)
+			awaitingSlot = slot;
+	}
+	if(!every && slot < 0)
+		return; // (not drawn: never copied, compressed or sent; with ALPHA_MAP_TEACHER_LIGHT never encoded in full)
+	entry.inputs = inputs();
+	if(slot >= 0)
+	{
+		Record kept;
+		if(every)
+			kept = entry; // (shadow: a copy for the draw, the record itself goes as before)
+		else
+			kept = std::move(entry);
+		if(slot == static_cast<int>(keptToday.size()))
+			keptToday.push_back(std::move(kept));
+		else
+			keptToday[slot] = std::move(kept);
+	}
+	if(every)
+		records.push_back(std::move(entry));
 }
 
 void AlphaMapAI::teacherTurnStarts()
@@ -139,11 +263,10 @@ void AlphaMapAI::observe(const CPackForServer * pack, bool byPlayer)
 					entry.decisionsToday = decisionsToday;
 					entry.flags = observedFlag;
 					entry.choice.index = static_cast<int>(option - decision.answers.begin());
-					entry.inputs = decision.inputs.wire();
 					entry.serial = entry.choice.record = ++recordSerial;
 					serial = entry.serial;
 					chosen = entry.choice;
-					records.push_back(std::move(entry));
+					keepTeacherRecord(std::move(entry), decision.inputs); // (every record, or the day's draw: ALPHA_MAP_TEACHER_KEEP)
 					++teacherMatched;
 				}
 			}
@@ -153,7 +276,8 @@ void AlphaMapAI::observe(const CPackForServer * pack, bool byPlayer)
 	}
 	try
 	{
-		auto decision = encode(DecisionKind::TURN);
+		const bool light = teacherLight; // (step 2: matched on a light encode, the full one made only for a record kept)
+		auto decision = encode(DecisionKind::TURN, {}, {}, light);
 		Choice choice;
 		bool exact = true;
 		std::string unmatched; // the request's kind, when it has no equal
@@ -169,13 +293,15 @@ void AlphaMapAI::observe(const CPackForServer * pack, bool byPlayer)
 			std::tie(first, second) = std::tuple(p->src.artHolder, p->dst.artHolder);
 		if(choice.type < 0 && first != ObjectInstanceID() && cb->getObj(first, false) && cb->getObj(second, false))
 		{
-			auto exchange = encode(DecisionKind::EXCHANGE, first, second);
+			auto exchange = encode(DecisionKind::EXCHANGE, first, second, light);
 			Choice met;
 			bool metExact = true;
 			std::string why;
 			if(matchRequest(exchange, pack, met, metExact, why))
 				std::tie(decision, choice, exact) = std::tuple(std::move(exchange), met, metExact);
 		}
+		if(light && keepShadow) // (the shadow test of step 2: the same request matched on today's full encode, compared)
+			compareLightMatch(pack, decision, choice, exact, unmatched, first, second);
 		if(choice.type < 0)
 		{
 			const auto kind = unmatched.empty() ? std::string(typeid(*pack).name()) : unmatched;
@@ -192,14 +318,19 @@ void AlphaMapAI::observe(const CPackForServer * pack, bool byPlayer)
 		entry.decisionsToday = decisionsToday;
 		entry.flags = observedFlag;
 		entry.choice = choice;
-		entry.inputs = decision.inputs.wire();
 		uint64_t serial = 0;
 		{
 			std::scoped_lock lock(recordsMutex);
 			entry.serial = choice.record = ++recordSerial;
 			entry.choice.record = entry.serial;
 			serial = entry.serial;
-			records.push_back(std::move(entry));
+			if(light) // (the record's inputs from today's full encode of its decision, made only if it is kept)
+			{
+				const auto kind = decision.kind;
+				keepTeacherWire(std::move(entry), [&]() { return kind == DecisionKind::EXCHANGE ? encode(kind, first, second).inputs.wire() : encode(kind).inputs.wire(); });
+			}
+			else
+				keepTeacherRecord(std::move(entry), decision.inputs); // (every record, or the day's draw: ALPHA_MAP_TEACHER_KEEP)
 			++teacherMatched;
 			teacherApproximate += exact ? 0 : 1;
 		}
@@ -220,6 +351,32 @@ void AlphaMapAI::observe(const CPackForServer * pack, bool byPlayer)
 		rawRequest(pack, 0, nullptr, std::string("not encoded: ") + e.what());
 		++errors;
 	}
+}
+
+void AlphaMapAI::compareLightMatch(const CPackForServer * pack, const Decision & lightDecision, const Choice & choice, bool exact, const std::string & unmatched, ObjectInstanceID first, ObjectInstanceID second)
+{
+	// Today's path: the full encode, its match, the exchange's when the turn has none
+	auto full = encode(DecisionKind::TURN);
+	Choice fullChoice;
+	bool fullExact = true;
+	std::string fullUnmatched;
+	matchRequest(full, pack, fullChoice, fullExact, fullUnmatched);
+	if(fullChoice.type < 0 && first != ObjectInstanceID() && cb->getObj(first, false) && cb->getObj(second, false))
+	{
+		auto exchange = encode(DecisionKind::EXCHANGE, first, second);
+		Choice met;
+		bool metExact = true;
+		std::string why;
+		if(matchRequest(exchange, pack, met, metExact, why))
+			std::tie(full, fullChoice, fullExact) = std::tuple(std::move(exchange), met, metExact);
+	}
+	const bool same = fullChoice.type == choice.type && fullChoice.index == choice.index && fullChoice.cell == choice.cell && fullExact == exact && full.kind == lightDecision.kind
+		&& (choice.type >= 0 || fullUnmatched == unmatched) && (choice.type < 0 || full.echoIndex(choice.type, choice.index) == lightDecision.echoIndex(choice.type, choice.index));
+	std::scoped_lock lock(recordsMutex);
+	++lightChecked;
+	if(!same && ++lightMismatch <= 5)
+		logAi->error("AlphaMapAI %s: a light match differs from the full one: light (kind %d, type %d, index %d, cell %d, exact %d, %s) full (kind %d, type %d, index %d, cell %d, exact %d, %s)", playerID.toString(),
+			static_cast<int>(lightDecision.kind), choice.type, choice.index, choice.cell, exact ? 1 : 0, unmatched, static_cast<int>(full.kind), fullChoice.type, fullChoice.index, fullChoice.cell, fullExact ? 1 : 0, fullUnmatched);
 }
 
 void AlphaMapAI::initHuman(std::shared_ptr<Environment> environmentPtr, std::shared_ptr<CCallback> callback)

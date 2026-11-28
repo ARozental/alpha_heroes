@@ -291,6 +291,36 @@ class AdvantageHead(nn.Module):
 		}
 
 
+N_AUX = 4  # the auxiliary head's outputs (aux_head.AUX_NAMES): creatures, the hero's own worth, artifacts, income
+
+
+class AuxHead(nn.Module):
+	"""The auxiliary head (the user, 2026-11-24 10:2x: "how much stronger our strongest hero is at the end of this turn than
+	it is now", by component, and the income's change; it only learns, nothing reads it: "we might want to reward it later,
+	but not yet"): for (type t, entry e), the change from this decision to the END of our turn of
+	aux_head.AUX_NAMES' N_AUX shares (aux_head.labels_of), as AdvantageHead's shape:
+
+	  aux_type[t] + aux_entry[t][e]   (aux_entry MOVE's and TRAVEL's alone, from their pair vectors; 0 for the other types)
+
+	Every input detached and every weight 0 to start: its loss reaches only these weights (its own optimizer: the learner's
+	aux_optimizer, never the policy's)."""
+
+	def __init__(self, dim, pair_dim):
+		super().__init__()
+		self.types = zero_weight(dim, len(c.ActionType) * N_AUX)
+		self.move, self.travel = zero_weight(pair_dim, N_AUX), zero_weight(pair_dim, N_AUX)
+
+	def forward(self, state, known):
+		"""{aux_type [B, types, N_AUX], aux_move [B, HO, W, W, N_AUX], aux_travel [B, HO, L, TG, TG, N_AUX]}."""
+		glob = state.glob.detach()
+		b = glob.shape[0]
+		move = glob.new_zeros(b, HO, W, W, N_AUX)
+		if known.n > 0:
+			move = dense(real_only(self.move(state.move_pairs.detach()), known), known.windows, known.n, b)
+		return {"aux_type": self.types(glob).reshape(b, len(c.ActionType), N_AUX), "aux_move": move,
+			"aux_travel": self.travel(state.travel_pairs.detach()).reshape(b, HO, L, TG, TG, N_AUX)}
+
+
 NKP_HIDDEN = 32  # nk_predict's head: its own hidden layer an entry and a hero (the trunk was never shaped for its targets)
 NKP_ROWS = 8  # nk_predict's blind pass: the first 1 / NKP_ROWS of a forward's rows (at least one)
 
@@ -408,6 +438,11 @@ class CampaignModelV2(nn.Module):
 	adv_outputs = False  # the advantage head's too (AdvantageHead): the trainer's model sets it with config.adv_weight (train.ppo_update); a server's does not
 	nkp_outputs = False  # nk_predict's blind pass, head and targets too (nk_blind): the trainer's model with config.nk_predict_weight; a server's never
 	link_outputs = False  # the link state and link_map's prediction of the critic's too (config.critic_net): the trainer's model only
+	# (config.link_before_again, e5 for the user 2026-11-19, stage B) link_map reads the state after think, before the
+	# foresight's second pass: the point the critic's trunk reads (critic.Critic.trunk), so identical shared layers give
+	# the critic's own link state and, at link_map's identity, a link loss of 0; its gradient reaches the shared layers
+	link_before_again = False
+	aux_outputs = False  # the auxiliary head's (AuxHead): the trainer's model with its labels (train.ppo_update); a server's never
 
 	def load_state_dict(self, state_dict, strict=True, assign=False):
 		"""A checkpoint from before a parameter was added (model.ADDED) loads with it at 0: the model as it was; one from
@@ -615,12 +650,24 @@ class CampaignModelV2(nn.Module):
 		# The economy and BUILD (e5 for the user, 2026-11-12): BUILD's situational part on each entry's bounded views
 		# (features.build_features), its output 0 at the start; made last: the others' initialisation as before
 		self.build_situational = SwiGLU(len(ft.BUILD_ENTRY), 32, 1)
+		# (the user via e5, 2026-11-23 11:0x: a force buy's cost visible to the learned side: each BUILD entry's and each RECRUIT
+		# level's bounded views (charge_linear's Φ ratio r as r / (1 + r), and short of resources), a tiny layer to its logit,
+		# zero at the start: the outputs as before, bit for bit, until it learns. Policy-only: the critic's body drops them)
+		self.build_loss_view = nn.Sequential(nn.Linear(2, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
+		self.recruit_loss_view = nn.Sequential(nn.Linear(2, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
+		# (R, switch hall_delay, e5 for the user 2026-11-23 21:14: the hall delay's bounded views, features.hall_delay_views, seen by
+		# the learned side of HIRE, RECRUIT and BUILD: tiny layers, zero at the start; policy-only, the critic's body drops them)
+		self.hire_delay_view = nn.Sequential(nn.Linear(3, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
+		self.recruit_delay_view = nn.Sequential(nn.Linear(3, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
+		self.build_delay_view = nn.Sequential(nn.Linear(3, 16), nn.GELU(), zero_output(nn.Linear(16, 1)))
 		zero_output(self.build_situational.down)
 
 		# (config.critic_net, the user 2026-11-18) the link loss's map of the policy's state onto the separate critic's,
 		# created last (the other parameters' initial draws as before); absent without it (the model as before)
 		if link_map:
 			self.link_map = nn.Linear(3 * d, 3 * d)
+		# The auxiliary head (the user, 2026-11-24 10:2x), made after everything: the other parameters' initial draws as before
+		self.aux_head = AuxHead(d, dp)
 
 	def prior_corrections(self):
 		"""The parameters that correct a fixed prior (model.CustomFeatures): weight decay pulls them back to it."""
@@ -635,20 +682,36 @@ class CampaignModelV2(nn.Module):
 
 	def forward(self, x):
 		x = self.read_inputs(x)
+		if "build_save" in x and not getattr(getattr(self, "features", None), "hall_save_on", False):  # (batch 2: a schema-22 client's save entries are not ours with the switch off: the model as before, bit for bit)
+			x = {**x, "build_mask": x["build_mask"] & ~x["build_save"].bool()}
+		elif "build_save" in x and getattr(getattr(self, "features", None), "save_past_city_on", False):  # (arm ES, e5's 2026-11-26: the save only in a town past its City Hall; before it, masked as with hall_save off)
+			city = x["t_built"][:, : c.OWN_TOWNS, 12].bool().reshape(x["t_built"].shape[0], c.OWN_TOWNS, *([1] * (x["build_save"].dim() - 2)))
+			x = {**x, "build_mask": x["build_mask"] & ~(x["build_save"].bool() & ~city)}
+		if "t_saving" in x and getattr(getattr(self, "features", None), "save_blocks_recruit_on", False):  # (Y4: a town that saved today recruits nothing, the model's side: the client keeps RECRUIT legal since 10:2x)
+			saving = x["t_saving"][:, : c.OWN_TOWNS].bool().reshape(x["t_saving"].shape[0], c.OWN_TOWNS, *([1] * (x["recruit_mask"].dim() - 2)))
+			x = {**x, "recruit_mask": x["recruit_mask"] & ~saving}
 		known = self.domain_knowledge(x)
+		if "build_save" in x and getattr(getattr(self, "features", None), "save_gate_on", False):  # (arm K, e5 05:26: no save entry in a town at town_danger 0.5 or more, heroes inside counted, the gate U's pause reads: a save never blocks the recruits of a town that cannot hold as it stands)
+			danger = (known.town_danger[:, : c.OWN_TOWNS] >= 0.5).reshape(x["build_save"].shape[0], c.OWN_TOWNS, *([1] * (x["build_save"].dim() - 2)))
+			x = {**x, "build_mask": x["build_mask"] & ~(x["build_save"].bool() & danger)}
 		state = self.encode(x)
 		state = self.take_sides(state)
 		state = self.join(state, known)
 		state = self.see(state, known)
 		state = self.advise(state, known)
 		state = self.think(state)
+		early = self.link_state(state) if self.link_outputs and self.link_before_again and hasattr(self, "link_map") else None
 		foresight = self.foresee(state, known)
 		state = self.think_again(state, foresight, known)
 		out = {**self.decide(state, known), **foresight["outputs"], "memory": state.memory_out, "resource_worth": known.resource_worth}
+		if early is not None:
+			out["link_pred"] = self.link_map(early)
 		if self.plan_outputs:
 			out["fs_plan"] = state.plan
 		if self.adv_outputs:  # (decide's: the trainer's model only, never the contract's)
 			out.update(state.adv)
+		if self.aux_outputs:  # (the trainer's model only: the auxiliary head learns, nothing reads it)
+			out.update(self.aux_head(state, known))
 		if self.nkp_outputs:  # (the trainer's model only: the blind pass, the head and its targets)
 			out.update(self.nk_blind(x))
 		return out
@@ -1122,6 +1185,10 @@ class CampaignModelV2(nn.Module):
 
 	# ---- decide: every logit a match, one softmax ----
 
+	def delay_views(self, x, known):
+		"""(R) features.hall_delay_views through the three tiny layers: (BUILD, RECRUIT, HIRE) logits, or None off."""
+		return _delay_views_impl(self, x, known)
+
 	def decide(self, state, known):
 		x = state.x
 		b, d = x["g_day"].shape[0], self.dim
@@ -1147,8 +1214,13 @@ class CampaignModelV2(nn.Module):
 		# entries (ours only: the follow mixture's part is Nullkiller2's choice as it is)
 		guard = self.features.town_guard_cost(x, known)  # [B, HO]
 		move_prior = move_prior - guard.gather(1, ft.slot_heroes(x)).reshape(b, HO, 1, 1)
+		move_prior = move_prior + ft.town_plan_move(x, self.features, known)  # (town_plan, e5 for the user 2026-11-27: the town's night against the best our heroes can do today; 0 off)
 		learned[A_.MOVE], prior[A_.MOVE] = move + self.act_move(own_heroes).reshape(b, HO).gather(1, ft.slot_heroes(x)).reshape(b, HO, 1, 1), move_prior
-		offers[A_.MOVE] = ft.signed_offer(move_prior, x["move_mask"])  # (below 0 when every move is worse than staying)
+		if getattr(self.features, "group_table_only_on", False) and known.n > 0:  # (e5's review 2026-11-23 12:2x: the groups are one option IN the table; the type's offer reads the best tile ungrouped)
+			raw = dense(real_only(known.tile_prior_raw, known), known.windows, known.n, b) + advised("move").reshape(b, HO, W, W) - guard.gather(1, ft.slot_heroes(x)).reshape(b, HO, 1, 1)
+			offers[A_.MOVE] = ft.signed_offer(raw, x["move_mask"])
+		else:
+			offers[A_.MOVE] = ft.signed_offer(move_prior, x["move_mask"])  # (below 0 when every move is worse than staying)
 		# Nullkiller2's own choice now (schema 19: views.label), as a prior of nk_label_weight logits on its entry inside the
 		# entry's table and on its type's score, END's included (0 until turned on: config.nk2_label_prior); a targeted
 		# spell's tile in its hero's cell table too
@@ -1161,6 +1233,9 @@ class CampaignModelV2(nn.Module):
 		# TRAVEL: (hero, area) pairs, + the area's prior (its value discounted by the days to it)
 		learned[A_.TRAVEL] = (self.travel_out(state.travel_pairs).squeeze(-1) + state.travel_view.to(state.travel_pairs.dtype) + self.act_travel(own_heroes)).reshape(b, HO, L, TG, TG)
 		prior[A_.TRAVEL] = (known.travel_logits + advised("travel")).reshape(b, HO, L, TG, TG) - guard.reshape(b, HO, 1, 1, 1)  # (the network reads travel_prior: without the night)
+		plan_travel = ft.town_plan_travel(x, self.features, known)
+		if not isinstance(plan_travel, float):  # (town_plan: the savior's TRAVEL pays, the gate's holder gains)
+			prior[A_.TRAVEL] = prior[A_.TRAVEL] + plan_travel.reshape(b, HO, 1, 1, 1)
 		offers[A_.TRAVEL] = ft.signed_offer(prior[A_.TRAVEL], x["travel_mask"])
 		# BUILD: the town's query against each building. A purchase short of resources pays the trades it makes (known.
 		# build_trade, recruit_trade: the gold of worth they lose), priced as every change of Φ is (value_logit), in the
@@ -1168,11 +1243,34 @@ class CampaignModelV2(nn.Module):
 		# alone a charge every entry pays cancels: a BUILD with nothing affordable traded for whatever it chose)
 		trade_cost = self.features.trade_cost_weight()
 		build_charge = trade_cost * ft.value_logit(known.build_trade)
+		if getattr(self.features, "charge_ratio_on", False):  # (batch 1f, e5 for the user 2026-11-23: a force buy's charge = 1.5 x trade_cost x what its trades lose / the purchase's price (1.5: today's median charge kept); off: as before)
+			faction = vocab_index(x["t_faction"][:, :TO], c.FACTION_VOCAB)
+			price = (self.features.building_resources[faction] * self.features.resource_price).sum(dim=-1).clamp(min=1.0)
+			build_charge = 1.5 * trade_cost * known.build_trade / price
 		# + the economy (e5 for the user, 2026-11-12; config.build_economy, 0 with it off): the situational part on each
 		# entry's views, the fixed prior (features.build_prior: its gold by value_logit, each faction's own bias), which
 		# the type's offer takes as MOVE's does
 		build_known = self.features.build_prior(x, known)
+		if getattr(self.features, "charge_linear_on", False):  # (the user via e5, 2026-11-23 09:45: a force buy pays force_loss_scale x what its trades lose of Φ (stock_value, the empire's own) / the building's price, linear; the entry's worth as if affordable)
+			faction = vocab_index(x["t_faction"][:, :TO], c.FACTION_VOCAB)
+			cost = self.features.building_resources[faction]  # [B, TO, NB, R]
+			price = (cost * self.features.resource_price).sum(dim=-1).clamp(min=1.0)
+			lost = ft.trade_loss(x, self.features, cost) * x["build_short"][:, :TO].to(cost.dtype)
+			build_charge = ft.force_charge(self.features, lost / price)
+		elif getattr(self.features, "charge_net_on", False):  # (batch 1f as e5 set it for the user, 2026-11-23 08:4x: a force buy's entry = value_logit(its worth - trade_cost x the gold of worth its trades lose); the charge is that entry's difference from the entry without the trades)
+			build_charge = build_known - self.features.build_prior(x, known, lost=trade_cost * known.build_trade)
+		hall_on, save_on = getattr(self.features, "hall_bonus_on", False), getattr(self.features, "hall_save_on", False)
+		if hall_on or save_on:  # (batch 2, e5 for the user 2026-11-23: the hall chain's target + hall_bonus; a save entry = that + nothing traded - save_day_cost x the days to afford it)
+			bonus, day_cost = self.features.hall_weights()
+			build_known = build_known + bonus * ft.hall_mark(x, self.features).to(build_known.dtype)
+			if save_on:
+				save = x["build_save"][:, :TO].bool()
+				build_known = torch.where(save, build_known - day_cost * ft.days_to_afford(x, self.features), build_known)
+				build_charge = torch.where(save, torch.zeros_like(build_charge), build_charge)
 		learned[A_.BUILD] = self.build_scores(own_towns, x) + self.build_bias + self.build_situational(known.build_entry.to(own_towns.dtype)).squeeze(-1) * self.features.economy_on()  # (x the switch: its biases once trained are not 0 on a zero entry)
+		if hasattr(self, "build_loss_view"):  # (the force buy's cost as an input of the learned side: 0 at the start)
+			learned[A_.BUILD] = learned[A_.BUILD] + self.build_loss_view(force_views(x, self.features, "build").to(own_towns.dtype)).squeeze(-1)
+		build_charge = build_charge + ft.build_charges(x, self.features, known)  # (the collector of BUILD's entry terms: 0 with their switches off)
 		prior[A_.BUILD] = self.nk2_build(known.build_rewards).squeeze(-1) - build_charge + build_known
 		offers[A_.BUILD] = best_legal(build_known - build_charge, x["build_mask"])
 		# RECRUIT: the town and each creature level's token, the amounts; Nullkiller2's prior
@@ -1189,17 +1287,68 @@ class CampaignModelV2(nn.Module):
 			dim=-1,
 		)
 		learned[A_.RECRUIT] = self.recruit_head(recruit_in).reshape(b, TO, c.N_LEVELS, c.N_RECRUIT_AMOUNTS, c.N_RECRUIT_TARGETS)
+		if hasattr(self, "recruit_loss_view"):  # (the force buy's cost as an input of the learned side: 0 at the start)
+			learned[A_.RECRUIT] = learned[A_.RECRUIT] + self.recruit_loss_view(force_views(x, self.features, "recruit").to(own_towns.dtype))[..., None]
 		recruit_charge = (trade_cost * ft.value_logit(known.recruit_trade))[..., None, None].expand_as(learned[A_.RECRUIT])
+		if getattr(self.features, "charge_ratio_on", False):  # (batch 1f: one creature's trades over its price)
+			creature_i = vocab_index(x["t_available_creature"][:, :TO], c.CREATURE_VOCAB)
+			price_one = (self.features.creature_resources[creature_i] * self.features.resource_price).sum(dim=-1).clamp(min=1.0)
+			recruit_charge = (1.5 * trade_cost * known.recruit_trade / price_one)[..., None, None].expand_as(learned[A_.RECRUIT])
+		if getattr(self.features, "charge_linear_on", False):  # (charge_linear: one creature's trades' loss of Φ / its price, linear; where not one is affordable alone)
+			creature_i = vocab_index(x["t_available_creature"][:, :TO], c.CREATURE_VOCAB)
+			cost = self.features.creature_resources[creature_i]  # [B, TO, LV, R]
+			price_one = (cost * self.features.resource_price).sum(dim=-1).clamp(min=1.0)
+			lost = ft.trade_loss(x, self.features, cost) * known.recruit_short.to(cost.dtype)
+			recruit_charge = ft.force_charge(self.features, lost / price_one)[..., None, None].expand_as(learned[A_.RECRUIT])
+		elif getattr(self.features, "charge_net_on", False):  # (batch 1f, charge_net: value_logit(worth) - value_logit(worth - trade_cost x lost); lost is one creature's trades, where not one is affordable alone and the entry buys one)
+			gross = ft.recruit_worth(x, self.features, known.recruit_short)
+			net = gross - (trade_cost * known.recruit_trade).unsqueeze(-1)
+			recruit_charge = (ft.value_logit(gross) - ft.value_logit(net))[..., None].expand_as(learned[A_.RECRUIT])
 		prior[A_.RECRUIT] = self.features.recruit_prior(known.town_danger).expand_as(learned[A_.RECRUIT]) - recruit_charge
 		_, upgrade_weight, book_weight, pause_weight = self.features.nk2_weights()  # (a skill's: model.CustomFeatures.option_knowledge)
 		home_weight, defend_weight, ferry_weight, hire_weight, _ = self.features.pull_weights()  # (TRADE: trade_cost_weight since 2026-11-04)
-		offers[A_.RECRUIT] = -pause_weight * known.recruit_pause + best_legal(-recruit_charge, x["recruit_mask"])  # (no army bought while saving for a hall: Nullkiller2's habit)
+		if getattr(self.features, "recruit_same_on", False):  # (batch 1b, e5 for the user 2026-11-23: the table and the type's offer from the same numbers: the worth bought + recruit_prior - the charge)
+			worth = ft.value_logit(ft.recruit_worth(x, self.features, known.recruit_short))[..., None].expand_as(learned[A_.RECRUIT])
+			preference = self.features.recruit_preference(known.town_danger).expand_as(learned[A_.RECRUIT])
+			best = best_legal(preference, x["recruit_mask"]).reshape((-1,) + (1,) * (preference.dim() - 1))
+			prior[A_.RECRUIT] = worth + (preference - best) - recruit_charge + ft.recruit_entry_terms(x, self.features, known)  # (recruit_prior orders the entries, its best legal one at 0: the worth alone sets the type's pull, B1 2026-11-23; the collector of RECRUIT's entry terms after the ordering, so they reach the offer)
+			offer_entries = prior[A_.RECRUIT]
+			offers[A_.RECRUIT] = -pause_weight * ft.first_day_free(x, self.features) * (known.recruit_pause if getattr(self.features, "pause_build_only_on", False) else getattr(known, "recruit_pause_charge", known.recruit_pause)) + best_legal(prior[A_.RECRUIT], x["recruit_mask"])
+		elif getattr(self.features, "recruit_offer_on", False):  # (config.recruit_offer, e5 for the user 2026-11-23: RECRUIT's offer in BUILD's form, the worth it buys as a logit less its trades' charge; off: as before, bit for bit)
+			worth = ft.value_logit(ft.recruit_worth(x, self.features, known.recruit_short))[..., None].expand_as(learned[A_.RECRUIT])
+			offer_entries = worth - recruit_charge
+			offers[A_.RECRUIT] = -pause_weight * ft.first_day_free(x, self.features) * (known.recruit_pause if getattr(self.features, "pause_build_only_on", False) else getattr(known, "recruit_pause_charge", known.recruit_pause)) + best_legal(worth - recruit_charge, x["recruit_mask"])
+		else:
+			offer_entries = -recruit_charge
+			offers[A_.RECRUIT] = -pause_weight * ft.first_day_free(x, self.features) * (known.recruit_pause if getattr(self.features, "pause_build_only_on", False) else getattr(known, "recruit_pause_charge", known.recruit_pause)) + best_legal(-recruit_charge, x["recruit_mask"])  # (no army bought while saving for a hall: Nullkiller2's habit)
+		if getattr(self.features, "pause_per_town_on", False):  # (pause_per_town, e5 for the user 2026-11-27 06:11: each town's pause on its own entries; the type's offer the best legal entry after its town's charge. The table takes each town's charge less the smallest among towns with a legal entry, so with one town the table is today's to the bit and the offer is today's)
+			recruit_t, charge_t = ft.pause_towns(x, self.features, known)
+			first = ft.first_day_free(x, self.features)
+			first = first if isinstance(first, float) else first[:, None]
+			cost_t = pause_weight * first * (recruit_t if getattr(self.features, "pause_build_only_on", False) else charge_t)  # [B, TO]
+			shape = (b, TO) + (1,) * (learned[A_.RECRUIT].dim() - 2)
+			legal_t = x["recruit_mask"][:, :TO].reshape(b, TO, -1).any(dim=-1)
+			floor = torch.where(legal_t, cost_t, torch.full_like(cost_t, float("inf"))).amin(dim=1, keepdim=True)
+			floor = torch.where(torch.isfinite(floor), floor, torch.zeros_like(floor))
+			offers[A_.RECRUIT] = best_legal(offer_entries.expand_as(learned[A_.RECRUIT]) - cost_t.reshape(shape), x["recruit_mask"])
+			prior[A_.RECRUIT] = prior[A_.RECRUIT] - (cost_t - floor).reshape(shape)
+		if getattr(self.features, "save_recruit_price_on", False) and getattr(self.features, "hall_save_on", False):  # (Y4: a save gives up the town's recruits today: its entry less the town's best legal RECRUIT entry, when that is above 0)
+			rmask = x["recruit_mask"][:, :TO].bool()
+			flat = prior[A_.RECRUIT].expand(rmask.shape).reshape(b, TO, -1).masked_fill(~rmask.reshape(b, TO, -1), -1e4)
+			forgone = flat.amax(dim=-1).clamp(min=0.0)  # [B, TO] (0 where nothing is legal)
+			save = x["build_save"][:, :TO].to(build_known.dtype)
+			prior[A_.BUILD] = prior[A_.BUILD] - forgone.unsqueeze(-1) * save
+			offers[A_.BUILD] = best_legal(build_known - build_charge - forgone.unsqueeze(-1) * save, x["build_mask"])
 		# HIRE: the town's query against each hero for hire (the same hero space as ours) + what the hire does to Φ
 		worth = torch.cat([scales(known.tavern_worth.clamp(min=0), (1000, 3000, 10000)), torch.tanh(known.hire_gain / 2000).unsqueeze(-1)], dim=-1)
 		learned[A_.HIRE] = torch.einsum("btd,bsd->bts", self.hire_q(own_towns), self.hire_k(state.tavern)) / math.sqrt(d) + self.hire_worth(worth).squeeze(-1).unsqueeze(1)
+		delay = self.delay_views(x, known)  # (R: the hall delay seen by the learned side, (build, recruit, hire) or None off)
+		if delay is not None:
+			learned[A_.HIRE], learned[A_.RECRUIT], learned[A_.BUILD] = learned[A_.HIRE] + delay[2], learned[A_.RECRUIT] + delay[1], learned[A_.BUILD] + delay[0]
 		prior[A_.HIRE] = ft.value_logit(known.hire_gain).unsqueeze(1).expand(b, TO, c.N_TAVERN)
 		if known.get("hire_main") is not None:  # (M: the bonus for a hero that would become our new main)
 			prior[A_.HIRE] = prior[A_.HIRE] + known.hire_main.unsqueeze(1)
+		prior[A_.HIRE] = prior[A_.HIRE] - ft.hire_charges(x, self.features, known)  # (the collector of HIRE's entry terms: 0 with their switches off)
 		offers[A_.HIRE] = best_legal(prior[A_.HIRE], x["hire_mask"]) + hire_weight * known.hire_want
 		# ARMY and UPGRADE: each stack (its holder's token with it) against each holder
 		holders = torch.cat([own_heroes, own_towns, state.other.unsqueeze(1)], dim=1)
@@ -1216,6 +1365,18 @@ class CampaignModelV2(nn.Module):
 		gain, given, last = swap_terms(stack_power(x, self.features.fight_value))  # (a swap priced by the power it moves)
 		swapping = (swap_only + gain_weight * gain + last_weight * last[:, :, None, None]) * slots.swap_only.float()
 		prior[A_.ARMY] = self.features.army_prior(known.main_score if self.features.main_on else known.hero_strength[:, :HO]).expand_as(learned[A_.ARMY]) + swapping[..., None] * whole  # (M: between heroes toward the higher own score)
+		if getattr(self.features, "army_return_on", False):  # (batch 1c: a whole stack from a hero into a town's garrison, the mirror of army_take: out and back sum to 0)
+			hd = torch.arange(HD, device=src.device)
+			hero_to_town = ((hd < HO)[:, None] & (hd >= HO)[None, :] & (hd < HO + TO)[None, :]).to(prior[A_.ARMY].dtype)
+			covered = torch.ones(b, HD, device=src.device, dtype=prior[A_.ARMY].dtype)
+			if getattr(self.features, "army_return_gate_on", False):  # (H6, e5 2026-11-23 11:2x, replay only: a move into a garrison that does not cover its town's danger (left_danger above ARMY_GATE_DANGER) is free)
+				covered[:, HO : HO + TO] = (known.left_danger[:, :TO] <= ft.ARMY_GATE_DANGER).to(covered.dtype)
+			prior[A_.ARMY] = prior[A_.ARMY] - self.features.army_take_value() * hero_to_town[None, :, None, :, None] * covered[:, None, None, :, None] * whole
+		prior[A_.ARMY] = prior[A_.ARMY] + ft.army_entry_terms(x, self.features, known)  # (the collector of ARMY's entry terms: 0 with their switches off)
+		if getattr(self.features, "army_group_on", False):  # (batch 1a: the legal entries the prior cannot tell apart (exactly 0) count as one option, each less log(their number))
+			zero = (prior[A_.ARMY] == 0) & x["army_mask"].bool()
+			n = zero.flatten(1).sum(dim=1).clamp(min=1).to(prior[A_.ARMY].dtype)
+			prior[A_.ARMY] = prior[A_.ARMY] - zero.to(prior[A_.ARMY].dtype) * torch.log(n).reshape((-1,) + (1,) * (prior[A_.ARMY].dim() - 1))
 		offers[A_.ARMY] = best_legal(prior[A_.ARMY], x["army_mask"])  # (below 0 when every legal move leaves troops in a mine)
 		# its target slot (schema 16): each (stack, slot) pair's learned score and the slot's kind
 		keys = self.army_slot_k(slot_rows)
@@ -1297,7 +1458,10 @@ class CampaignModelV2(nn.Module):
 			if action == A_.END:
 				own_end = adv_types["adv_type"][:, action] + adv_types["adv_named"][:, action] * (label_action == int(action)).to(state.glob.dtype)
 				close = self.features.exchange_close_term(x["g_kind"]).to(state.glob.dtype)  # (0 off and at a turn decision)
-				scores.append(self.end_out(state.glob).squeeze(-1) + self.type_bias[action] + named + pair[:, 0] + close + adv_gain * own_end.clamp(-ADV_CLIP, ADV_CLIP))
+				leave = self.features.leave_costs(x, known)[1].to(state.glob.dtype)  # (leave_behind: stopping costs what leaving costs; 0 off)
+				plan_end = ft.town_plan_end(x, self.features, known)  # (town_plan b: the turn's END pays the savers' costs; 0 off)
+				leave = leave + (plan_end.to(state.glob.dtype) if not isinstance(plan_end, float) else 0.0)
+				scores.append(self.end_out(state.glob).squeeze(-1) + self.type_bias[action] + named + pair[:, 0] + close - leave + adv_gain * own_end.clamp(-ADV_CLIP, ADV_CLIP))
 				legal_types.append((x["g_kind"] == c.DecisionKind.TURN) | (x["g_kind"] == c.DecisionKind.EXCHANGE))
 				if reading is not None:
 					reading["plain"].append(self.end_out(state.glob).squeeze(-1) + self.type_bias[action] + named + pair[:, 0] + close)
@@ -1320,7 +1484,8 @@ class CampaignModelV2(nn.Module):
 			read = adv_gain * (entries - mean.reshape((b,) + (1,) * (table.dim() - 1)))
 			out[name] = flat_log_softmax(own + read, mask)
 			own_pair = pair[:, 1] if action == A_.MULTI else 0.0
-			scores.append(self.type_bias[action] + offers.get(action, 0.0) + best_legal(learned[action] + read, mask) + named + own_pair + adv_gain * adv_types["adv_type"][:, action].clamp(-ADV_CLIP, ADV_CLIP))
+			cast_bias = -1.0 if (action == A_.CAST and getattr(self.features, "cast_bias_on", False)) else 0.0  # (batch 1e: CAST -1, the user's "a small -1")
+			scores.append(self.type_bias[action] + cast_bias + offers.get(action, 0.0) + best_legal(learned[action] + read, mask) + named + own_pair + adv_gain * adv_types["adv_type"][:, action].clamp(-ADV_CLIP, ADV_CLIP))
 			legal_types.append(mask.reshape(b, -1).any(dim=-1))
 			if reading is not None:
 				reading["plain"].append(self.type_bias[action] + offers.get(action, 0.0) + best_legal(learned[action], mask) + named + own_pair)
@@ -1386,6 +1551,14 @@ class CampaignModelV2(nn.Module):
 			mixed = torch.where(its, log_sum(own, log_rho.to(options.dtype)), own)
 			out["option_logp"] = torch.where(asked.unsqueeze(1), mixed, options)
 
+	def link_state(self, state):
+		"""The link's state as critic.Critic.trunk makes it: the global token, our heroes' and towns' mean, our player's."""
+		x = state.x
+		mine = torch.cat([x["h_present"][:, :HO], x["t_present"][:, :TO]], dim=1).float().unsqueeze(-1)
+		own = torch.cat([state.heroes[:, :HO], state.towns[:, :TO]], dim=1)
+		own_mean = (own * mine).sum(dim=1) / mine.sum(dim=1).clamp(min=1)
+		return torch.cat([state.glob, own_mean, state.players[:, 0]], dim=-1)
+
 	def value(self, state, known, out):
 		"""The value heads as v1's (model.CampaignModel.value): V2, V5, V7 (our share at the end of those days), the
 		growth heads and V_end, from the global token, our heroes' and towns' mean, our player's token and Φ."""
@@ -1405,7 +1578,7 @@ class CampaignModelV2(nn.Module):
 		out["end_logit"] = self.end_head(hidden).squeeze(-1) + share_prior
 		out["phi"] = known.phi_total
 		out["value_hidden"] = hidden  # (the privileged critic's: our state, and a rival's at its decisions)
-		if self.link_outputs and hasattr(self, "link_map"):  # (config.critic_net: the link loss's prediction, train.micro_loss)
+		if self.link_outputs and hasattr(self, "link_map") and not self.link_before_again:  # (config.critic_net: the link loss's prediction, train.micro_loss)
 			out["link_pred"] = self.link_map(torch.cat([state.glob, own_mean, state.players[:, 0]], dim=-1))
 
 
@@ -1415,6 +1588,35 @@ def log_sum(a, b):
 	"""log(exp(a) + exp(b)), b finite (torch.logaddexp in operators the ONNX export has; a may be -inf: then b)."""
 	top = torch.maximum(a, b)
 	return top + torch.log(torch.exp(a - top) + torch.exp(b - top))
+
+
+def _delay_views_impl(model, x, known):
+	"""(R, switch hall_delay) the learned side's logits from the hall delay's views (features.hall_delay_views) at each entry:
+	(BUILD [B, TO, NB], RECRUIT [B, TO, LV, AM, 1], HIRE [B, 1, 1]); None off."""
+	if not getattr(model.features, "hall_delay_on", False):
+		return None
+	build_p, recruit_p, hire_p = ft.entry_prices(x, model.features, known.recruit_short)
+	view = lambda layer, price: layer(ft.hall_delay_views(x, model.features, price)).squeeze(-1)  # noqa: E731
+	return view(model.build_delay_view, build_p), view(model.recruit_delay_view, recruit_p)[..., None], view(model.hire_delay_view, hire_p)[:, None, None]
+
+
+def force_views(x, t, kind):
+	"""(the user via e5, 2026-11-23 11:0x) a purchase's force-buy views [B, TO, N, 2]: charge_linear's ratio r (Φ's loss in
+	the trades it makes, features.trade_loss, over its price at resource prices) as r / (1 + r), and whether it is short
+	(BUILD: build_short; RECRUIT: no creature of the level affordable alone); 0 where nothing is short. The ratio carries
+	the marketplaces we own through VCMI's own rates."""
+	TO = c.OWN_TOWNS
+	if kind == "build":
+		faction = vocab_index(x["t_faction"][:, :TO], c.FACTION_VOCAB)
+		cost = t.building_resources[faction]
+		short = x["build_short"][:, :TO].float()
+	else:
+		cost = t.creature_resources[vocab_index(x["t_available_creature"][:, :TO], c.CREATURE_VOCAB)]
+		have = x["g_resources"].clamp(min=0).float()
+		short = ((cost > 0) & (have[:, None, None, :] < cost)).any(dim=-1).float()
+	price = (cost * t.resource_price).sum(dim=-1).clamp(min=1.0)
+	ratio = ft.trade_loss(x, t, cost) / price * short
+	return torch.stack([ratio / (1.0 + ratio), short], dim=-1)
 
 
 def best_legal(logits, mask):
