@@ -777,8 +777,12 @@ std::string AlphaMapAI::adviceJson() const
 #define ALPHA_ADVISE(call)
 #endif
 
+void lastSeenForget(const AlphaMapAI * ai, ObjectInstanceID hero); // (Encoder.cpp, ALPHA_MAP_LAST_SEEN's table)
+
 void AlphaMapAI::objectRemoved(const CGObjectInstance * obj, const PlayerColor & initiator)
 {
+	if(obj && obj->ID == Obj::HERO) // (spec LS: a rival hero that lost a battle and left the map, or was dismissed: its last-seen row goes)
+		lastSeenForget(this, obj->id);
 	ALPHA_ADVISE(objectRemoved(obj, initiator))
 }
 

@@ -492,6 +492,129 @@ int AlphaMapAI::owner(PlayerColor color) const
 	return OWNER_SELF + 1 + (color.getNum() - playerID.getNum() - 1 + PlayerColor::PLAYER_LIMIT_I) % PlayerColor::PLAYER_LIMIT_I;
 }
 
+// ALPHA_MAP_LAST_SEEN (spec LS, e5 for the user 2026-11-28; the user's design of 11-24, schema 23's ls_*): "1" keeps, for each
+// AlphaMapAI (a player of ours, or a Nullkiller2 seat's recorder), a table of rival heroes. At every full encode each hero not
+// ours that the decision lists overwrites its row with its h_* slot's raw fields (LAST_SEEN_FIELDS: quantity ids where not
+// detailed) and the day; a row goes when the engine removes that hero (objectRemoved: lost a battle, dismissed; VCMI tells an
+// AI of every rival hero's removal) or its owner is out of the game. The decision then carries up to LAST_SEEN rows of heroes
+// it does NOT list, the most recent sighting first, with ls_age (days since it). Unset or anything else: no table, ls_* at 0.
+// The table is a static map by the AI's address, not a member (a header change: client-patch-build-traps), under its own mutex
+// (the network thread's objectRemoved against encode's threads), which is never held across a call into the engine
+namespace
+{
+const std::array<std::pair<In, In>, 12> LAST_SEEN_FIELDS = {{
+	{In::ls_owner, In::h_owner}, {In::ls_type, In::h_type}, {In::ls_class, In::h_class}, {In::ls_pos, In::h_pos},
+	{In::ls_primary, In::h_primary}, {In::ls_mana, In::h_mana}, {In::ls_mana_max, In::h_mana_max}, {In::ls_luck, In::h_luck},
+	{In::ls_morale, In::h_morale}, {In::ls_army_creature, In::h_army_creature}, {In::ls_army_count, In::h_army_count}, {In::ls_detailed, In::h_detailed},
+}}; // (schema.py's LS_FIELDS, in order)
+
+struct LastSeenRow
+{
+	PlayerColor color;
+	int day = 0;
+	uint64_t order = 0; // the sighting's place in the table's sequence: the larger, the more recent
+	std::vector<int64_t> values; // LAST_SEEN_FIELDS' values at the hero's slot, field after field
+};
+
+struct LastSeenTable
+{
+	uint64_t sightings = 0;
+	std::map<ObjectInstanceID, LastSeenRow> rows;
+};
+
+std::mutex lastSeenMutex;
+std::map<const AlphaMapAI *, LastSeenTable> lastSeenTables;
+
+bool lastSeenOn()
+{
+	static const bool on = []()
+	{
+		const char * value = std::getenv("ALPHA_MAP_LAST_SEEN");
+		return value && std::string(value) == "1";
+	}();
+	return on;
+}
+
+int64_t perRow(In name) // elements a row (a hero slot or a table row) of this input holds
+{
+	const auto & spec = INPUTS[static_cast<size_t>(name)];
+	return spec.size() / spec.dims[0];
+}
+
+void lastSeenStep(const AlphaMapAI * ai, const CCallback & cb, Decision & decision)
+{
+	// The engine first, outside the lock: the day, each listed rival hero's owner, each player's status
+	const int day = cb.getDate(Date::DAY);
+	std::vector<std::pair<int, PlayerColor>> listed; // (slot, owner)
+	for(int i = OWN_HEROES; i < N_HEROES; ++i)
+		if(decision.heroes[i] != ObjectInstanceID() && decision.inputs.get(In::h_present, i))
+			if(const auto * obj = cb.getObj(decision.heroes[i], false))
+				listed.emplace_back(i, obj->tempOwner);
+	std::array<bool, PlayerColor::PLAYER_LIMIT_I> inGame{};
+	for(int p = 0; p < PlayerColor::PLAYER_LIMIT_I; ++p)
+		inGame[p] = cb.getPlayerStatus(PlayerColor(p), false) == EPlayerStatus::INGAME;
+
+	std::scoped_lock lock(lastSeenMutex);
+	auto & table = lastSeenTables[ai];
+	std::set<ObjectInstanceID> here;
+	for(const auto & [i, color] : listed)
+	{
+		const auto id = decision.heroes[i];
+		here.insert(id);
+		auto & row = table.rows[id];
+		row.color = color;
+		row.day = day;
+		row.order = ++table.sightings;
+		row.values.clear();
+		for(const auto & [ls, h] : LAST_SEEN_FIELDS)
+		{
+			const auto per = perRow(h);
+			const auto & from = decision.inputs.values[static_cast<size_t>(h)];
+			row.values.insert(row.values.end(), from.begin() + i * per, from.begin() + (i + 1) * per);
+		}
+	}
+	for(auto it = table.rows.begin(); it != table.rows.end();) // (its owner out of the game: the hero is gone)
+		if(!it->second.color.isValidPlayer() || !inGame[it->second.color.getNum()])
+			it = table.rows.erase(it);
+		else
+			++it;
+	std::vector<const LastSeenRow *> unlisted;
+	for(const auto & [id, row] : table.rows)
+		if(!here.count(id))
+			unlisted.push_back(&row);
+	std::sort(unlisted.begin(), unlisted.end(), [](auto * a, auto * b) { return a->order > b->order; });
+	for(int r = 0; r < std::min<int>(unlisted.size(), LAST_SEEN); ++r)
+	{
+		const auto & row = *unlisted[r];
+		decision.inputs.at(In::ls_present, r) = 1;
+		decision.inputs.at(In::ls_age, r) = day - row.day;
+		size_t offset = 0;
+		for(const auto & [ls, h] : LAST_SEEN_FIELDS)
+		{
+			const auto per = perRow(ls);
+			auto & to = decision.inputs.values[static_cast<size_t>(ls)];
+			std::copy(row.values.begin() + offset, row.values.begin() + offset + per, to.begin() + r * per);
+			offset += per;
+		}
+	}
+}
+}
+
+void lastSeenForget(const AlphaMapAI * ai, ObjectInstanceID hero) // (objectRemoved, Advice.cpp)
+{
+	if(!lastSeenOn())
+		return;
+	std::scoped_lock lock(lastSeenMutex);
+	if(auto it = lastSeenTables.find(ai); it != lastSeenTables.end())
+		it->second.rows.erase(hero);
+}
+
+void lastSeenRelease(const AlphaMapAI * ai) // (~AlphaMapAI: another AI may later live at this address)
+{
+	std::scoped_lock lock(lastSeenMutex);
+	lastSeenTables.erase(ai);
+}
+
 Decision AlphaMapAI::encode(DecisionKind kind, ObjectInstanceID exchangeFirst, ObjectInstanceID exchangeSecond, bool light)
 {
 	// (b1 2026-11-28, crash code 139 and the malloc aborts: two encodes at once raced on revealChecked, a member map this function
@@ -621,6 +744,8 @@ Decision AlphaMapAI::encode(DecisionKind kind, ObjectInstanceID exchangeFirst, O
 			encodeMulti(decision, a, b);
 		}
 	}
+	if(!light && lastSeenOn()) // (ALPHA_MAP_LAST_SEEN: a light decision lists no hero's fields)
+		lastSeenStep(this, *cb, decision);
 	dropFutile(decision);
 	return decision;
 }

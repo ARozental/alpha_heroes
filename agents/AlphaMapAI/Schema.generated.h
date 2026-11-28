@@ -7,12 +7,13 @@
 
 namespace MapSchema
 {
-constexpr int SCHEMA_VERSION = 22;
-constexpr const char * CONTRACT_HASH = "eef5450fd6d8977a";
+constexpr int SCHEMA_VERSION = 23;
+constexpr const char * CONTRACT_HASH = "03455a1cb15bdcb5";
 constexpr const char * FAMILY = "campaign";
 
 constexpr int N_RESOURCES = 7;
 constexpr int OWN_HEROES = 8;
+constexpr int LAST_SEEN = 16;
 constexpr int NK_PER_HERO = 16;
 constexpr int NK = 128;
 constexpr int OTHER_HEROES = 8;
@@ -365,6 +366,20 @@ enum class In : int
 	hall_next,
 	build_save,
 	t_saving,
+	ls_present,
+	ls_age,
+	ls_owner,
+	ls_type,
+	ls_class,
+	ls_pos,
+	ls_primary,
+	ls_mana,
+	ls_mana_max,
+	ls_luck,
+	ls_morale,
+	ls_army_creature,
+	ls_army_count,
+	ls_detailed,
 	COUNT
 };
 
@@ -547,6 +562,20 @@ constexpr std::array<TensorSpec, static_cast<int>(In::COUNT)> INPUTS = {{
 	TensorSpec{"hall_next", DType::BOOL, 2, {8, 44, 1, 1}, 0},
 	TensorSpec{"build_save", DType::BOOL, 2, {8, 44, 1, 1}, 0},
 	TensorSpec{"t_saving", DType::BOOL, 1, {8, 1, 1, 1}, 0},
+	TensorSpec{"ls_present", DType::BOOL, 1, {16, 1, 1, 1}, 0},
+	TensorSpec{"ls_age", DType::INT64, 1, {16, 1, 1, 1}, 0},
+	TensorSpec{"ls_owner", DType::INT64, 1, {16, 1, 1, 1}, 0},
+	TensorSpec{"ls_type", DType::INT64, 1, {16, 1, 1, 1}, 0},
+	TensorSpec{"ls_class", DType::INT64, 1, {16, 1, 1, 1}, 0},
+	TensorSpec{"ls_pos", DType::INT64, 2, {16, 3, 1, 1}, 0},
+	TensorSpec{"ls_primary", DType::INT64, 2, {16, 4, 1, 1}, 0},
+	TensorSpec{"ls_mana", DType::INT64, 1, {16, 1, 1, 1}, 0},
+	TensorSpec{"ls_mana_max", DType::INT64, 1, {16, 1, 1, 1}, 0},
+	TensorSpec{"ls_luck", DType::INT64, 1, {16, 1, 1, 1}, 0},
+	TensorSpec{"ls_morale", DType::INT64, 1, {16, 1, 1, 1}, 0},
+	TensorSpec{"ls_army_creature", DType::INT64, 2, {16, 7, 1, 1}, 0},
+	TensorSpec{"ls_army_count", DType::INT64, 2, {16, 7, 1, 1}, 0},
+	TensorSpec{"ls_detailed", DType::BOOL, 1, {16, 1, 1, 1}, 0},
 }};
 
 enum class Out : int
