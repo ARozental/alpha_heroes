@@ -134,6 +134,20 @@ bool unseenExitsShown()
 	return shown;
 }
 
+// ALPHA_MAP_SAVE_FIRST (e5 / b1 2026-11-27, arm K3): "1" offers the hall target's SAVE entry in place of its build by trades
+// where the hall is short of GOLD alone (every other resource of its cost at hand): the City Hall stalled 8 to 12 days a
+// game with the gold 3 days away, and the save, offered only past our trades, was never on offer in that band. Unset or
+// anything else: as before, bit for bit
+bool saveFirst()
+{
+	static const bool on = []
+	{
+		const char * value = std::getenv("ALPHA_MAP_SAVE_FIRST");
+		return value && std::string(value) == "1";
+	}();
+	return on;
+}
+
 // B1b's rules (AlphaMapAI::emptyVisit), each its own bit of ALPHA_MAP_EMPTY_VISITS (all of them unless set; 0 none), so
 // one can be turned off without a build if a diagnosis asks
 constexpr int EMPTY_REWARDABLE = 1; // (a rewardable object, its rule public or the object scouted)
@@ -1659,7 +1673,18 @@ void AlphaMapAI::encodeTurnActions(Decision & decision, PathfinderCache & paths)
 			else if(mode == CBuilding::BUILD_NORMAL && state == EBuildingState::NO_RESOURCES)
 			{
 				in.at(In::build_short, t, b) = 1; // the engine's word: buildable but for resources
-				if(tradesFor(market, found->second->resources, resources, prices))
+				const auto & cost = found->second->resources;
+				bool goldOnly = true; // (short of gold alone: every other resource of its cost at hand)
+				for(int r = 0; r < N_RESOURCES; ++r)
+					if(r != EGameResID::GOLD && cost[GameResID(r)] > resources[GameResID(r)])
+						goldOnly = false;
+				if(saveFirst() && hall.getNum() == b && goldOnly) // (ALPHA_MAP_SAVE_FIRST: the save in place of the build by trades)
+				{
+					in.at(In::build_mask, t, b) = 1;
+					in.at(In::build_save, t, b) = 1;
+					decision.entries[static_cast<int>(ActionType::BUILD)][t * N_BUILDINGS + b] = Entry{town->id, {}, b, 0, 0, 2};
+				}
+				else if(tradesFor(market, found->second->resources, resources, prices))
 				{
 					in.at(In::build_mask, t, b) = 1;
 					decision.entries[static_cast<int>(ActionType::BUILD)][t * N_BUILDINGS + b] = Entry{town->id, {}, b, 0, 0, 1};

@@ -147,7 +147,8 @@ void AlphaMapAI::initGameInterface(std::shared_ptr<Environment> environment, std
 	cb->unlockGsWhenWaiting = true;
 
 	const auto color = boost::to_upper_copy(playerID.toString());
-	modelName = ::env("ALPHA_MAP_MODEL", "current");
+	// (e5 / b1 2026-11-27, the head-to-head arms: ALPHA_MAP_MODEL_<COLOUR> serves this seat its own model, else ALPHA_MAP_MODEL)
+	modelName = ::env("ALPHA_MAP_MODEL_" + color, ::env("ALPHA_MAP_MODEL", "current"));
 	recordSocket = ::env("ALPHA_MAP_RECORD_SOCKET");
 	recordsPerDecision = ::env("ALPHA_MAP_RECORD_FORMAT", "1") == "2";
 	gameKey = sessionKey(::env("ALPHA_MAP_GAME_KEY", "game"));
