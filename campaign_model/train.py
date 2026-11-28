@@ -1219,6 +1219,7 @@ def micro_loss(out, batch, config, foresight_config=None, split=False, privilege
 NKP_PREPASS = 8  # nk_predict's fit (config.nk_predict_weight): read on the prepass's first this many chunks
 
 
+CRITIC_SPLIT_GAMES = os.environ.get("ALPHA_CRITIC_SPLIT_GAMES", "") == "1"  # (the Mac's, e5 2026-11-28: a whole-games step's chunk never above critic_batch rows; a 220-row game with its gradient did not fit Apple's GPU at 5.3 GB. Unset: a game alone may be a larger chunk, as before)
 CRITIC_OOM_FLOOR = 64  # the critic's steps halve on running out of the GPU's memory down to this many rows
 CRITIC_PREPASS_CHUNKS = 2  # (was 4: 512 rows a call asked one 6.3-6.5 GiB block, more than the card had free beside the step graph's pool from each process's second update, joint9 v13 x8, 2026-11-18; 256 rows ~3.3 GiB, halved on running out: critic_states) # the prepass's chunks the critic's trunk takes at once (eager: its cost was its launches, 3x the policy's prepass at 128 rows a call, joint9's first updates)
 
@@ -1792,6 +1793,8 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 
 	opt, size = crit["optimizer"], max(1, int(config.critic_batch))
 	whole = bool(getattr(config, "critic_whole_games", False)) and crit.get("pool") is not None
+	if torch.backends.mps.is_available():  # (Apple's GPU keeps blocks of every size it saw: the policy update's are let go before the critic's rows, e5 2026-11-28)
+		torch.mps.empty_cache()
 	equal_games = bool(getattr(config, "critic_game_equal_weight", False))  # (e5 16:54: off; a step's loss the mean over its rows, as today's)
 	whole_meta = []
 	order = own_rows[torch.randperm(own_rows.numel(), device=own_rows.device)].cpu().numpy()
@@ -1940,6 +1943,9 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 					rows_g = [int(r) for r in trained[labels == gid]]
 					if rows_now and len(rows_now) + len(rows_g) > size:
 						chunks.append(np.asarray(rows_now)); rows_now = []
+					if CRITIC_SPLIT_GAMES and not equal_games:  # (a game larger than `size` in pieces of `size`: the step's loss is its rows' mean over step_all, so where a chunk ends changes nothing but the memory a backward holds)
+						while len(rows_g) > size:
+							chunks.append(np.asarray(rows_g[:size])); rows_g = rows_g[size:]
 					rows_now += rows_g
 				if rows_now:
 					chunks.append(np.asarray(rows_now))
@@ -2083,7 +2089,9 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 			if not hasattr(cm, "free"):
 				losses[name].append(float(loss.detach()) * read)
 			sequence.append((name, losses[name][-1]))  # (the steps in order, own and pool: the learner's critic_steps/ charts)
-		except torch.OutOfMemoryError:
+		except RuntimeError as oom_error:
+			if not out_of_memory(oom_error):  # (Apple's GPU raises a plain RuntimeError: train.out_of_memory, e5 2026-11-28)
+				raise
 			if games is None or first:
 				opt.zero_grad(set_to_none=True)
 			if torch.cuda.is_available():
@@ -3655,7 +3663,9 @@ def ppo_update(
 		# beside the recorded step's pool, it ran out of the 27 GB (joint7's v11, 2026-11-01) and ended the run
 		try:
 			noise = loss_noise(model, decisions, decode, convert, device, tensors, config, rows=max(1, size // max(1, config.micro_batches)))
-		except torch.OutOfMemoryError as error:
+		except RuntimeError as error:
+			if not out_of_memory(error):  # (Apple's GPU raises a plain RuntimeError: train.out_of_memory, e5 2026-11-28)
+				raise
 			noise = {}
 			print(f"campaign: the loss noise not measured (out of GPU memory: {str(error)[:120]})", flush=True)
 		except Exception:  # (a diagnostic never ends the run: 2026-11-03 07:25, a TypeError here stopped joint7, its games in flight lost; the traceback logged, which the watcher sees)
