@@ -6,7 +6,7 @@
 # an update cut with them (12,000 for 20 games there), the riders K3 (preset h6cok3 + the client's ALPHA_MAP_SAVE_FIRST)
 # and M (the map check, in play.py), the start gates that read PC folders off, one eval replicate.
 export ALPHA_EMPIRE_ALPHA=0.5 ALPHA_MAP_SAVE_FIRST=1 ALPHA_INFERENCE_STATS_S=600 ALPHA_MODEL_WAIT=60
-export PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.34 PYTORCH_MPS_LOW_WATERMARK_RATIO=0.22 OMP_NUM_THREADS=2 ALPHA_DAY_START_BATCH=64 ALPHA_CRITIC_SPLIT_GAMES=1  # (Apple's GPU at 6.0 GB at most; 5.3 did not hold the critic's step: at 8 GB the first update took the machine's free memory from 52% to 21%)
+export PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.38 PYTORCH_MPS_LOW_WATERMARK_RATIO=0.22 OMP_NUM_THREADS=2 ALPHA_DAY_START_BATCH=64 ALPHA_CRITIC_SPLIT_GAMES=1 ALPHA_MPS_EMPTY_EACH_CHUNK=1  # (Apple's GPU at 6.7 GB at most; 5.3 did not hold the critic's step and 6.0 not a take of 47 games: at 8 GB the first update took the machine's free memory from 52% to 21%)
 cd /Users/alon/projects/alpha_heroes/.worktrees/macrun
 exec nice -n 10 .venv/bin/python -m campaign_model.joint --run joint10c --hours 100000000 --resume --machine configs/machines/mac-m4/joint-train.toml \
 	--battle-from runtime/saved/battle_joint7_frozen.pt \

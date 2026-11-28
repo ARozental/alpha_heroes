@@ -1220,6 +1220,7 @@ NKP_PREPASS = 8  # nk_predict's fit (config.nk_predict_weight): read on the prep
 
 
 CRITIC_SPLIT_GAMES = os.environ.get("ALPHA_CRITIC_SPLIT_GAMES", "") == "1"  # (the Mac's, e5 2026-11-28: a whole-games step's chunk never above critic_batch rows; a 220-row game with its gradient did not fit Apple's GPU at 5.3 GB. Unset: a game alone may be a larger chunk, as before)
+MPS_EMPTY_EACH_CHUNK = os.environ.get("ALPHA_MPS_EMPTY_EACH_CHUNK", "") == "1" and torch.backends.mps.is_available()  # (the Mac's, e5 2026-11-28 14:52: a critic take of 47 games (104 chunks) ran out at 6.0 GB where 31 games (79 chunks) fit: the cache grew with the chunks' sizes. Unset: nothing)
 CRITIC_OOM_FLOOR = 64  # the critic's steps halve on running out of the GPU's memory down to this many rows
 CRITIC_PREPASS_CHUNKS = 2  # (was 4: 512 rows a call asked one 6.3-6.5 GiB block, more than the card had free beside the step graph's pool from each process's second update, joint9 v13 x8, 2026-11-18; 256 rows ~3.3 GiB, halved on running out: critic_states) # the prepass's chunks the critic's trunk takes at once (eager: its cost was its launches, 3x the policy's prepass at 128 rows a call, joint9's first updates)
 
@@ -2014,6 +2015,8 @@ def train_critic(cm, crit, config, own_rows, hidden_all, phi_all, rivals, mask, 
 		down to 64 (e5, 2026-11-18: a size constant degrades, never drops an update). games (config.critic_whole_games): each
 		row's game; the loss the sum of each game's own (critic_loss on its rows) x scale (1 / the step's games: each game
 		equal), the gradient zeroed at a group's first chunk (first) and stepped at its last (last)."""
+		if MPS_EMPTY_EACH_CHUNK:  # (Apple's GPU keeps a block for every chunk size it saw; a whole-games step's chunks all differ in rows)
+			torch.mps.empty_cache()
 		def by_games(fn):  # (each game's loss, summed, x scale; fn(sub) the loss on the rows sub)
 			total = None
 			for gid in np.unique(games):
