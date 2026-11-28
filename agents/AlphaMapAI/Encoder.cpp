@@ -462,6 +462,12 @@ int AlphaMapAI::owner(PlayerColor color) const
 
 Decision AlphaMapAI::encode(DecisionKind kind, ObjectInstanceID exchangeFirst, ObjectInstanceID exchangeSecond, bool light)
 {
+	// (b1 2026-11-28, crash code 139 and the malloc aborts: two encodes at once raced on revealChecked, a member map this function
+	// clears and fills: the turn task's exchange (makeTurn -> execute -> openingHire -> exchange, 650a942) against a level-up
+	// answered by runAsync (heroGotLevel -> levelUpQuestion). 9 of 9 crash reports with the fault in that map had the other
+	// thread inside encode. One encode at a time; a function static, so AlphaMapAI's layout (every object's) is unchanged)
+	static std::recursive_mutex encodeLock;
+	std::scoped_lock encodeGuard(encodeLock);
 	Decision decision;
 	decision.kind = kind;
 	decision.inputs.at(In::g_kind) = static_cast<int>(kind);

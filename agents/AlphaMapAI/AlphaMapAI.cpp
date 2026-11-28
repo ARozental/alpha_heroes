@@ -8,6 +8,7 @@
 #include "Ledger.h"
 
 #include "lib/AsyncRunner.h"
+#include "lib/ConditionalWait.h" // (TerminationRequestedException: the turn task's catch)
 #include "lib/CConfigHandler.h"
 #include "lib/CCreatureHandler.h"
 #include "lib/IGameSettings.h"
@@ -223,13 +224,29 @@ void AlphaMapAI::yourTurn(QueryID queryID)
 	runAsync("answering the turn", [this, queryID]() { answer(queryID, 0); });
 	asyncTasks->run([this]() noexcept
 	{
+		// (b1 2026-11-28, crash code 134: an exception leaving this noexcept task is std::terminate. When the game is decided while
+		// the turn runs, VCMI's shutdown throws TerminationRequestedException out of the callback's calls (makeTurn's own try
+		// does not cover its sendRecords / endTurn): about 1 game in 80 died with "Disaster happened. Reason: Thread termination
+		// requested" after "Player ... won". The result was whole; the process aborted)
+		try
 		{
-			std::unique_lock lock(statusMutex);
-			while(!stopping && !isFree())
-				statusChanged.wait_for(lock, std::chrono::milliseconds(10));
+			{
+				std::unique_lock lock(statusMutex);
+				while(!stopping && !isFree())
+					statusChanged.wait_for(lock, std::chrono::milliseconds(10));
+			}
+			std::shared_lock gsLock(CGameState::mutex);
+			makeTurn();
 		}
-		std::shared_lock gsLock(CGameState::mutex);
-		makeTurn();
+		catch(const TerminationRequestedException &)
+		{
+			// (the game ended under the turn: nothing left to do)
+		}
+		catch(const std::exception & e)
+		{
+			logAi->error("AlphaMapAI %s: the turn task failed: %s", playerID.toString(), e.what());
+			++errors;
+		}
 	});
 }
 
