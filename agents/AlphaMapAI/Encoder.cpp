@@ -134,6 +134,38 @@ bool unseenExitsShown()
 	return shown;
 }
 
+// ALPHA_MAP_FAR_TOWN (e5 / b1 2026-11-27, arm FT): "1" also makes legal a MOVE onto the entrance of a town not ours that is 1 to
+// 3 turns away (the window's pathfinder reaches it, today's first step is affordable, and the TRAVEL area holding it is legal
+// for that hero, so the graph has its stop); moveHero walks today's part of the path and stops. Before, a MOVE reached today's
+// tiles only, and a town two days off was TRAVEL's, which priced it as a flat class. Unset or anything else: as before
+bool farTownMoves()
+{
+	static const bool on = []
+	{
+		const char * value = std::getenv("ALPHA_MAP_FAR_TOWN");
+		return value && std::string(value) == "1";
+	}();
+	return on;
+}
+
+// (ALPHA_MAP_FAR_TOWN) each AI's far-town candidates (window slot, row, column) between its window fill and TRAVEL's mask, here
+// and not a member: a member changes AlphaMapAI's layout for every translation unit (a two-file build crashed at 17:32)
+std::vector<std::tuple<int, int, int>> & farTownCandidatesOf(const void * ai)
+{
+	static std::mutex lock;
+	static std::map<const void *, std::vector<std::tuple<int, int, int>>> all;
+	std::scoped_lock guard(lock);
+	return all[ai]; // (std::map's nodes stay put: the reference survives other AIs' inserts)
+}
+
+bool townNotOursAt(const CCallback & cb, const int3 & pos, PlayerColor us)
+{
+	for(const auto * obj : cb.getVisitableObjs(pos, false))
+		if(obj && obj->ID == Obj::TOWN && obj->tempOwner != us)
+			return true;
+	return false;
+}
+
 // ALPHA_MAP_SAVE_FIRST (e5 / b1 2026-11-27, arm K3): "1" offers the hall target's SAVE entry in place of its build by trades
 // where the hall is short of GOLD alone (every other resource of its cost at hand): the City Hall stalled 8 to 12 days a
 // game with the gold 3 days away, and the save, offered only past our trades, was never on offer in that band. Unset or
@@ -525,6 +557,7 @@ Decision AlphaMapAI::encode(DecisionKind kind, ObjectInstanceID exchangeFirst, O
 		encodeTowns(decision);
 		encodeHeroes(decision, paths);
 	}
+	farTownCandidatesOf(this).clear();
 	encodeWindows(decision, paths, light);
 	if(!light)
 	{
@@ -534,6 +567,21 @@ Decision AlphaMapAI::encode(DecisionKind kind, ObjectInstanceID exchangeFirst, O
 	if(kind == DecisionKind::TURN)
 	{
 		encodeTurnActions(decision, paths);
+		if(farTownMoves()) // (ALPHA_MAP_FAR_TOWN: the far towns' MOVEs where their TRAVEL area is legal, after TRAVEL's mask is known)
+		{
+			const auto size = cb->getMapSize();
+			const int area = 2 * std::max(1, (std::max(size.x, size.y) + MAP_GRID - 1) / MAP_GRID);
+			for(const auto & [slot, row, column] : farTownCandidatesOf(this))
+			{
+				const int hero = decision.windowHero[slot];
+				const auto pos = decision.windowTile(slot, row, column);
+				if(hero < 0 || pos.z >= MAP_LEVELS)
+					continue;
+				const int index = ((hero * MAP_LEVELS + pos.z) * TRAVEL_GRID + std::min(pos.y / area, TRAVEL_GRID - 1)) * TRAVEL_GRID + std::min(pos.x / area, TRAVEL_GRID - 1);
+				if(decision.inputs.values[static_cast<size_t>(In::travel_mask)][index])
+					decision.inputs.at(In::move_mask, slot, row, column) = 1;
+			}
+		}
 		encodeArtifacts(decision, -1, -1);
 		encodeMulti(decision, -1, -1);
 	}
@@ -969,6 +1017,13 @@ void AlphaMapAI::encodeWindows(Decision & decision, PathfinderCache & paths, boo
 					if(canMove && node->turns == 0 && pos != standing && node->action != EPathNodeAction::UNKNOWN
 						&& std::none_of(earlier.begin(), earlier.end(), [&](const int3 & c) { return inside(pos, c); }))
 						in.at(In::move_mask, slot, row, column) = 1;
+					if(farTownMoves() && canMove && node->turns >= 1 && node->turns <= 3 && pos != standing && townNotOursAt(*cb, pos, playerID)
+						&& std::none_of(earlier.begin(), earlier.end(), [&](const int3 & c) { return inside(pos, c); }))
+					{
+						CGPath path; // (TRAVEL's test: today's first step affordable, else moveHero cannot start)
+						if(info.getPath(path, pos) && path.nodes.size() >= 2 && path.nodes[path.nodes.size() - 2].turns == 0)
+							farTownCandidatesOf(this).push_back({slot, row, column});
+					}
 				}
 			}
 	};
