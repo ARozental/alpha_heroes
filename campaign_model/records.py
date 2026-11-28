@@ -236,8 +236,11 @@ def decode_wire_narrow(decisions, out=None):
 	for i, d in enumerate(decisions):
 		if d.inputs[:2] != NARROW_TAG:
 			raise ValueError("decode_wire_narrow: a wide record")
-		if inflate(d.inputs[2:], out[i], address + i * NARROW_BYTES) != NARROW_BYTES:
-			raise ValueError("a narrow record of another length")
+		n = inflate(d.inputs[2:], out[i], address + i * NARROW_BYTES)
+		if n != NARROW_BYTES:
+			if n not in NARROW_SHORT_RECORDS:
+				raise ValueError("a narrow record of another length")
+			out[i, n:] = 0  # (a narrow row of an older schema: zeros where it ends, NARROW_SHORT_RECORDS)
 	return out
 
 
@@ -386,7 +389,10 @@ def narrow_row(wide):
 
 
 def wide_row(narrow):
-	"""Narrow bytes (narrow_row's) as the wide row's bytes, exactly."""
+	"""Narrow bytes (narrow_row's) as the wide row's bytes, exactly (a narrow row of an older schema given zeros where it ends:
+	NARROW_SHORT_RECORDS)."""
+	if len(narrow) in NARROW_SHORT_RECORDS:
+		narrow = bytes(narrow) + bytes(NARROW_BYTES - len(narrow))
 	parts, offset = [], 0
 	for name, shape, nd, dtype, nbytes, base, wire in NARROW_LAYOUT:
 		values = np.frombuffer(narrow[offset : offset + nbytes], dtype=nd)
@@ -471,6 +477,11 @@ def heroes_in(decoded):
 
 _WIRE_AT = {entry[0]: (offset, entry) for entry, offset in zip(IN_LAYOUT, itertools.accumulate((entry[-1] for entry in IN_LAYOUT), initial=0))}
 _NARROW_AT = {entry[0]: (offset, entry) for entry, offset in zip(NARROW_LAYOUT, itertools.accumulate((entry[4] for entry in NARROW_LAYOUT), initial=0))}
+# Narrow rows made before inputs were added at the end (narrow rows began at schema 19's tail; schema 23's ls_* from ls_present)
+# end where those start: their tensors there have no narrow type (base 0), so zero bytes read as zero values, every fill there
+# (a schema-22 NK2 record: no last-seen row). The narrow byte lengths of older narrow rows
+NARROW_SHORT_RECORDS = frozenset(_NARROW_AT[name][0] for name in ("ls_present",))
+assert all(_NARROW_AT[e[0]][1][5] == 0 and _NARROW_AT[e[0]][1][2] == _NARROW_AT[e[0]][1][6] for e in NARROW_LAYOUT[[n for n, *_ in NARROW_LAYOUT].index("ls_present"):]), "a tail tensor with a narrow type: zero bytes would not read as 0"
 
 
 def inputs_on_device(wire):
