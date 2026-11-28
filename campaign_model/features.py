@@ -142,6 +142,32 @@ def hero_strength(primary, power):
 	return torch.log1p(power) + 0.5 * torch.log((1 + 0.05 * p[..., 0]) * (1 + 0.05 * p[..., 1]))
 
 
+LS_NEAR, LS_DAYS = 8, 3  # (far_guard, spec LS: a town's guard stands within LS_NEAR tiles on its level; a last-seen row counts while at most LS_DAYS days old)
+
+
+def last_seen_strength(x, t):
+	"""(far_guard) each last-seen row's log strength [B, LAST_SEEN] (schema 23's ls_*), as a listed rival hero's: its army
+	as seen (army: quantity ids where not detailed) and its attack and defense (hero_strength)."""
+	return hero_strength(x["ls_primary"], army(x["ls_army_creature"], x["ls_army_count"], x["ls_detailed"], t)[1])
+
+
+def town_guard(x, listed_strength, seen_strength):
+	"""(far_guard) the strongest hero of each town's owner near it [B, T], as a power (exp of its log strength; 0 none):
+	of today's listed heroes [B, H] within LS_NEAR tiles on its level and not on its tile (its visitor, counted apart),
+	and of the last-seen rows [B, LAST_SEEN] seen at most LS_DAYS days ago within LS_NEAR tiles (a row's last place)."""
+	town_pos, town_owner = x["t_pos"][:, :, None, :], x["t_owner"][:, :, None]
+
+	def near(pos, owner, present):  # [B, T, N]
+		pos = pos[:, None, :, :]
+		tiles = (town_pos[..., :2] - pos[..., :2]).abs().amax(dim=-1)
+		return present[:, None, :] & (owner[:, None, :] == town_owner) & (town_pos[..., 2] == pos[..., 2]) & (tiles <= LS_NEAR)
+
+	listed = near(x["h_pos"], x["h_owner"], x["h_present"] & (x["h_owner"] != c.OWNER_SELF)) & ~(town_pos == x["h_pos"][:, None, :, :]).all(dim=-1)
+	seen = near(x["ls_pos"], x["ls_owner"], x["ls_present"] & (x["ls_age"] <= LS_DAYS))
+	best = torch.maximum((listed.float() * torch.exp(listed_strength.float())[:, None, :]).amax(dim=-1), (seen.float() * torch.exp(seen_strength.float())[:, None, :]).amax(dim=-1))
+	return best * (x["t_present"] & (x["t_owner"] != c.OWNER_NONE) & (x["t_owner"] != c.OWNER_SELF))
+
+
 # ---- a fight's strength, several ways (the user, 2026-11-04: estimates that agree are easier to act on) ----
 
 
