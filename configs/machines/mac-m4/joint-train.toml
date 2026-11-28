@@ -1,0 +1,29 @@
+# A slow joint run on the MacBook Pro M4 beside the user's own use of the machine (the user, 2026-11-28: at most half its
+# memory and CPUs, its GPU allowed): the trainer on Apple's GPU, the games' models served on the CPU.
+#   runtime/joint10c_run.sh
+eval_workers = 2
+generated_actors = 0
+inference_device = "cpu"
+inference_processes = 3  # (one server for both families when both are on the CPU: this count is the campaign model's too)
+inference_batch_wait_ms = 0
+remote_slots = 0
+ahead = 1.5
+
+[campaign]
+games = 4
+learner = "turns"
+inference_device = "cpu"
+inference_processes = 3
+inference_threads = 1
+torch_threads = 2
+batch_size = 8192
+micro_batches = 128
+prepass_batch = 64
+cuda_graphs = false
+decode_threads = 2
+passes = 1
+credit = "schedule"
+decisions_per_update = 32768
+min_games_per_update = 8
+eval_parallel = 3
+eval_games = 48

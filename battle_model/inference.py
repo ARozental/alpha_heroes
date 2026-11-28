@@ -41,7 +41,7 @@ GRAPH_SIZES = (1, 2, 4, 8, 16, 32, 64, 128)
 # weights come, or with an error after MODEL_WAIT. Until 2026-11-10 the worker itself waited, MODEL_WAIT a request,
 # and every other request of its process waited behind it (at a start: the games' version probes before the
 # campaign's weights were set, on 11 of 12 processes at once)
-MODEL_WAIT = 5.0
+MODEL_WAIT = float(os.environ.get("ALPHA_MODEL_WAIT", "") or 5.0)  # (e5 2026-11-28: 5 s was passed once, 2026-11-27 23:38: a server at nice 19 beside 9 starting games had not loaded the weights set_model sent; set_model has no answer to wait on. The env raises it for a loaded machine; unset = 5 s as before)
 PARK_POLL = 0.02
 # Seconds a batch waits for more requests after its first (0: none): fewer, larger forwards. Beside a trainer on a
 # Windows GPU (WSL) every submission to the GPU is a context switch away from the trainer's (2026-10-30: a server
