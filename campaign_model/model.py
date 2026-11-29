@@ -721,12 +721,13 @@ class CustomFeatures(nn.Module):
 	def far_worth_values(self):
 		"""{name: value} of TRAVEL's own rule numbers (spec TW, e5 for the user 2026-11-29: "start from it AND change this
 		rule a bit by training"): the exponent of the discount by days (travel_exponent: 0.7..2.0, 1.3 at the start) and
-		each class's gain on a far object's worth (class_gain: 1/5..5, 1 at the start; the classes travel_exact_value
-		prices). Both are read by the prior alone (b1_work/e5_readings/e5_train_safe.py: the frozen trunk's outputs do
-		not move with them), so campaign.policy_train_extra may name them in the heads-only stage."""
+		each class's gain on an object's worth (class_gain: 1/5..5, 1 at the start; class_worth_gain: TV's worth, MOVE's
+		tile and a question's reward read the same one). Both are read by the prior alone
+		(b1_work/e5_readings/e5_train_safe.py: the frozen trunk's outputs do not move with them), so
+		campaign.policy_train_extra may name them in the heads-only stage."""
 		gains = self.gain(self.class_gain).detach().tolist()
 		classes = (c.ObjectClass.PICKUP, c.ObjectClass.TREASURE, c.ObjectClass.BANK, c.ObjectClass.SKILL, c.ObjectClass.BOOST, c.ObjectClass.MINE, c.ObjectClass.DWELLING, c.ObjectClass.INFO, c.ObjectClass.OTHER)
-		return {"travel_exponent": float(ft.bounded(self.travel_exponent, 0.7, 2.0, 1.3, CORRECTION_STEP).detach()), **{f"far_{kind.name.lower()}": gains[int(kind)] for kind in classes}}
+		return {"travel_exponent": float(ft.bounded(self.travel_exponent, 0.7, 2.0, 1.3, CORRECTION_STEP).detach()), **{f"worth_{kind.name.lower()}": gains[int(kind)] for kind in classes}}
 
 	def stock_build_weight(self):
 		"""How far BUILD's stockpile part (features.stock_build_gain's value_logit) counts in its prior: a bounded
@@ -1111,6 +1112,13 @@ class CustomFeatures(nn.Module):
 		gain = self.gain(self.object_gain + self.object_type_gain(index).squeeze(-1))
 		return torch.where(known, (price - score) * gain, torch.zeros_like(score))
 
+
+	def class_worth_gain(self, obj):
+		"""(spec TW, b1's catch 2026-11-29) the gain on an object's worth by its class (class_gain: 1 at the start), for
+		every caller that prices a target (TV's worth, MOVE's tile, a question's reward): one worth at every distance
+		while the gain trains. 1 for a town, a hero, a wandering monster and no object (B2 and the fight price those)."""
+		gain = self.gain(self.class_gain)[ft.moved(ft.CLASS_OF, obj.device)[vocab_index(obj, c.OBJECT_VOCAB)]]
+		return torch.where((obj >= 0) & (obj != ft.OBJ_TOWN) & (obj != ft.OBJ_HERO) & (obj != ft.OBJ_MONSTER), gain, torch.ones_like(gain))
 	def bank_guards(self, obj, subtype):
 		"""A creature bank's guards as a player knows them (priors/bank_guards.csv): (expected strength, expected hit
 		points), 0 for anything else."""
@@ -1237,7 +1245,7 @@ class CustomFeatures(nn.Module):
 		# A bank's reward (a mine's, a dwelling's): never a monster's question's (a join; d_object the monster, or our hero
 		# itself on a step into its zone, or a town: object_gold of a hero was -760, a fake loss on 41 of 69 questions)
 		holds = (obj >= 0) & (obj != ft.OBJ_MONSTER) & (obj != ft.OBJ_HERO) & (obj != ft.OBJ_TOWN) & ~x["o_join"].any(dim=-1)
-		reward = (self.object_gold(obj, x["d_subtype"]) + self.artifact_price_shift(obj, x["d_subtype"])) * holds  # (spec AP: an artifact at its price)
+		reward = (self.object_gold(obj, x["d_subtype"]) + self.artifact_price_shift(obj, x["d_subtype"])) * self.class_worth_gain(obj) * holds  # (spec AP: an artifact at its price)
 		gain = ft.experience_value(asked(x["h_exp"].clamp(min=0).float()), health, asked(f.level_gain), self)
 		at_stake = asked(f.hero_worth) + (HERO_HIRE_COST - self.hero_base) * self.gain(self.hero_value)
 		fight = ft.fight_return(win, loss, asked(f.hero_gold), at_stake, gain) + win * reward
@@ -1717,7 +1725,7 @@ class CustomFeatures(nn.Module):
 		x = ft.tv_objects(x)  # (the first TV_OBJECTS listed objects: a fixed shape)
 		obj, subtype = x["m_object"], x["m_subtype"]
 		kind = ft.object_classes(x)
-		worth = (self.object_gold(obj, subtype) + self.artifact_price_shift(obj, subtype)) * self.gain(self.class_gain)[kind.clamp(min=0)] * (kind >= 0)  # [B, MO] (spec AP: an artifact at its price)
+		worth = (self.object_gold(obj, subtype) + self.artifact_price_shift(obj, subtype)) * self.class_worth_gain(obj) * (kind >= 0)  # [B, MO] (spec AP: an artifact at its price)
 		usable = ft._feature_object_usable(x)  # [B, HO, MO]
 		bank_power, bank_health = self.bank_guards(obj, subtype)
 		bank = bank_power > 0
@@ -1989,7 +1997,7 @@ class CustomFeatures(nn.Module):
 		towns_here = on_tile(x["t_pos"], x["t_present"] & (x["t_owner"] != c.OWNER_SELF))
 		armed_here = on_tile(x["a_pos"], x["a_present"])  # (a garrison not ours: its battle starts there)
 		town_value = of(towns_here, f.town_value + f.town_take_gain.unsqueeze(-1))  # (B2: taking one while we have none)
-		object_gold = (self.object_gold(obj, subtype, town_value) + self.artifact_price_shift(obj, subtype)) * gate  # (spec AP: an artifact at its price)
+		object_gold = (self.object_gold(obj, subtype, town_value) + self.artifact_price_shift(obj, subtype)) * self.class_worth_gain(obj) * gate  # (spec AP: an artifact at its price)
 		creature = pick("w_creature")
 		monster = creature >= 0
 		index = vocab_index(creature, c.CREATURE_VOCAB)
