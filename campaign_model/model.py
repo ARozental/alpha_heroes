@@ -429,6 +429,7 @@ class CustomFeatures(nn.Module):
 		self.delay_gain = zeros()  # (R, e5 for the user 2026-11-23 21:14: delay_weight)
 		self.chain_hire_gain, self.chain_out_gain = zeros(), zeros()
 		self.pause_share = zeros()  # (arm U, the user 2026-11-26: pause_share_weight)
+		self.far_town_gain, self.far_nights, self.unseen_guard = zeros(), zeros(), zeros()  # (spec LW, the user via e5 2026-11-28 22:1x: far_town's, far_travel's and far_guard's numbers learnable: far_town_weight, far_nights_value, unseen_guard_weight)
 		self.opening_gain = zeros()  # (arm NCO, e5 2026-11-24 09:51: opening_weight)  # (NCT, e5 2026-11-24 02:04: chain_hire_weight, chain_out_weight)
 		self.multi_split, self.multi_merge, self.multi_garrison = zeros(), zeros(), zeros()
 		# (deploy 85, the user 2026-11-16: "going in with a minus and going out is not (trainable bias from 0?)": GARRISON_SWAP's
@@ -587,7 +588,7 @@ class CustomFeatures(nn.Module):
 			self.fight_sharpness, self.enemy_value, self.hero_value, self.danger_gain, self.meeting_gain, self.explore_gain, self.class_gain, self.travel_exponent,
 			self.end_coupling, self.travel_coupling, self.garrison_penalty, self.fort_gain, self.safety, self.trade_unlock, self.trade_cost, self.recruit_yes, self.visit_yes, self.select_pick, self.artifact_cost, self.multi_weight, self.give_all_cost, self.gather_risk, self.gather_cost, self.disband_cost, self.drop_scale, self.drop_sign, self.trade_waste,
 			self.recruit_all, self.recruit_hero, self.recruit_level, self.army_take, self.army_gather,
-			self.hall_bonus, self.save_day_cost, self.force_loss, self.recruit_idle, self.stronger_take, self.bring_gain, self.delay_gain, self.chain_hire_gain, self.chain_out_gain, self.opening_gain, self.pause_share,
+			self.hall_bonus, self.save_day_cost, self.force_loss, self.recruit_idle, self.stronger_take, self.bring_gain, self.delay_gain, self.chain_hire_gain, self.chain_out_gain, self.opening_gain, self.pause_share, self.far_town_gain, self.far_nights, self.unseen_guard,
 			self.army_within, self.army_swap, self.slot_default, self.slot_swap, self.slot_stay, self.multi_split, self.multi_merge, self.multi_garrison, self.multi_garrison_out, self.hero_table, self.town_bonus, self.chest_main_xp,
 			self.book_main, self.book_other,
 			self.swap_gain, self.swap_slot, self.last_swap,
@@ -710,7 +711,8 @@ class CustomFeatures(nn.Module):
 		stockpile weight and its four week weights."""
 		rate = ft.bounded(self.rate_weights, -2.0, 2.0, 0.0, CORRECTION_STEP).tolist()
 		week = ft.bounded(self.week_weights, -2.0, 2.0, 0.0, CORRECTION_STEP).tolist()
-		return {**{f"r{k + 1}_move_view": v for k, v in enumerate(rate)}, "stock_weight": float(self.stock_build_weight().detach()), **{f"w{k + 1}_week_{name}": v for k, (name, v) in enumerate(zip(ft.WEEK_CLASSES, week))}}
+		return {**{f"r{k + 1}_move_view": v for k, v in enumerate(rate)}, "stock_weight": float(self.stock_build_weight().detach()), **{f"w{k + 1}_week_{name}": v for k, (name, v) in enumerate(zip(ft.WEEK_CLASSES, week))},
+			"far_town_weight": float(self.far_town_weight().detach()), "far_nights": float(self.far_nights_value().detach()), "unseen_guard": float(self.unseen_guard_weight().detach())}
 
 	def stock_build_weight(self):
 		"""How far BUILD's stockpile part (features.stock_build_gain's value_logit) counts in its prior: a bounded
@@ -811,6 +813,22 @@ class CustomFeatures(nn.Module):
 		"""(NCT, TEST SIZE, switch town_chain) the garrison hero's swap out, x (1 - danger), gated off while a hire is open:
 		0..8 from 6 (e5 2026-11-24 02:13: sized on NK2's recorded rows to P(swap out) 0.6 at the median; a test, not a design)."""
 		return ft.bounded(self.chain_out_gain, 0.0, 8.0, 6.0, CORRECTION_STEP)
+
+	def far_town_weight(self):
+		"""(spec LW, the user 2026-11-28: "keep the 'business logic' inside the graph") how much a far town's worth counts: the
+		town's gold term of a far entry onto a town not ours (far_town's MOVE, ALPHA_MAP_FAR_TOWN's 1-3 turns away, and
+		far_travel's TRAVEL toward one) x this, 0.25..4 from 1 (the rule as it was); the fight's return and the night not."""
+		return ft.bounded(self.far_town_gain, 0.25, 4.0, 1.0, CORRECTION_STEP)
+
+	def far_nights_value(self):
+		"""(spec LW) the nights away a far MOVE's loss counts per turn of the walk (far_town's FAR_NIGHTS, the constant it
+		was): 1..6 from FAR_NIGHTS (ALPHA_FAR_NIGHTS still sets the start)."""
+		return ft.bounded(self.far_nights, 1.0, 6.0, FAR_NIGHTS, CORRECTION_STEP)
+
+	def unseen_guard_weight(self):
+		"""(spec LW) a rival's town whose owner no hero of ours has seen in LS_DAYS days is guarded, in far_guard, by our
+		strongest hero's power x this: 0..2 from 1 (the rival taken as our equal, the rule as it was)."""
+		return ft.bounded(self.unseen_guard, 0.0, 2.0, 1.0, CORRECTION_STEP)
 
 	def opening_weight(self):
 		"""(arm NCO, switch opening_order) the logits HIRE's in-town entries gain x hire_want's hero-count view: 0..8 from
@@ -1084,7 +1102,7 @@ class CustomFeatures(nn.Module):
 		if getattr(self, "far_guard_on", False):  # (far_guard, e5 for the user 2026-11-28 10:09: each rival town's guard by our turns to it, features.far_guard)
 			own = x["h_present"][:, :HO] & (x["h_owner"][:, :HO] == c.OWNER_SELF)
 			strongest = torch.where(own, f.hero_strength[:, :HO], torch.full_like(f.hero_strength[:, :HO], -30.0)).amax(dim=1)
-			f["far_guard"] = ft.far_guard(x, f.hero_strength, ft.last_seen_strength(x, self), strongest)
+			f["far_guard"] = ft.far_guard(x, f.hero_strength, ft.last_seen_strength(x, self), strongest, self.unseen_guard_weight())
 			f["visitor_once"] = ~ft._feature_visitor_is_garrison(x)
 		# The armies' fighting numbers (features.army_battle; a hero's attack and defense add its primary skills'), and our
 		# heroes' spell damage a round (features.spell_damage): tile_features' damage-race estimates of a fight
@@ -1644,7 +1662,7 @@ class CustomFeatures(nn.Module):
 		hero = (f.hero_worth[:, :HO] + (HERO_HIRE_COST - self.hero_base) * self.gain(self.hero_value))[..., None]
 		fight = ft.fight_return(win, loss, f.hero_gold[:, :HO, None], hero, gain)
 		worth = self.object_gold(torch.full_like(x["t_faction"], ft.OBJ_TOWN), x["t_faction"], f.town_value + f.town_take_gain[:, None])  # [B, T]
-		town = torch.where(reach, worth[:, None, :] * win + fight, torch.full_like(win, -1e30))  # [B, HO, T]
+		town = torch.where(reach, worth[:, None, :] * self.far_town_weight() * win + fight, torch.full_like(win, -1e30))  # [B, HO, T] (spec LW: the town's worth x far_town_weight, the fight's return not)
 		in_area = area.unsqueeze(-1) == torch.arange(value.shape[-1], device=value.device)  # [B, T, A]
 		best = torch.where(in_area.unsqueeze(1), town.unsqueeze(-1), torch.full_like(town, -1e30).unsqueeze(-1)).amax(dim=2)  # [B, HO, A]
 		return torch.where(best > -1e29, best, value)
@@ -2010,6 +2028,9 @@ class CustomFeatures(nn.Module):
 		explore = torch.maximum(ft.unexplored_around(flags), (ft.bit(flags, c.TILE_UNSEEN_EXIT) & (obj != ft.OBJ_WHIRLPOOL)).float())
 		# The object is ours only if we win the fight in front of it (a bank's guards, a monster's zone, a town's garrison)
 		meeting = self.meeting_value(x, f, decision, heroes, on_tile, f.army_main)  # (the value the network reads: the strongest army's hero as the main)
+		if getattr(self, "far_town_on", False):  # (spec LW: a far entry onto a town not ours (far_town's mask: legal, w_turns >= 1) has its town's worth x far_town_weight; the fight's return and the night not)
+			far_entry = pick("move_mask").bool() & (pick("w_turns") >= 1) & on_town
+			object_gold = torch.where(far_entry, object_gold * self.far_town_weight(), object_gold)
 		value = object_gold * torch.where(fights, win, torch.ones_like(win)) + fight + explore * self.explore_gold() + meeting
 		parts = {"object": object_gold * torch.where(fights, win, torch.ones_like(win)), "fight": fight, "explore": explore * self.explore_gold(), "meeting": meeting}  # (readings only: tile_parts, e5 11-27 07:38)
 		meeting_shift = self.meeting_value(x, f, decision, heroes, on_tile, f.main, f.main_score) - meeting if self.main_on else None  # (M: MOVE's prior with the new main's GATHER and the exchange's receiver by own score)
@@ -2079,7 +2100,7 @@ class CustomFeatures(nn.Module):
 			area = ((tile_z.clamp(min=0, max=c.MAP_LEVELS - 1) * c.TRAVEL_GRID + row) * c.TRAVEL_GRID + column).long()  # [K, W, W] (features.area_index's)
 			tn = f["travel_night"].reshape(-1, f["travel_night"].shape[-1]).index_select(0, decision * HO + torch.remainder(heroes, HO))  # [K, A]
 			far_night = tn.gather(1, area.reshape(area.shape[0], -1)).reshape(area.shape)
-			far_night = torch.where(far_night < 0, FAR_NIGHTS * pick("w_turns").clamp(min=1).to(far_night.dtype) * far_night, far_night)  # (e5 16:33: a far MOVE of k turns is 2k nights away from home; a loss grows with the exposure, a gain is priced once)
+			far_night = torch.where(far_night < 0, self.far_nights_value() * pick("w_turns").clamp(min=1).to(far_night.dtype) * far_night, far_night)  # (e5 16:33: a far MOVE of k turns is 2k nights away from home; a loss grows with the exposure, a gain is priced once)
 			night_view = night_value  # (e5 16:19: the views keep the old night on the far tiles: the arm changes the mask and the logits' night only)
 			night_value = torch.where(far, far_night, night_value)
 			parts["night_own"] = torch.where(far, far_night, parts["night_own"])
@@ -2354,7 +2375,7 @@ LEAVE_WEIGHT = 2.0  # (leave_behind: the logits a unit of value_logit(pending) c
 FRONTIER_SHARE = 0.2  # (F1 / F2: a tile with explore >= this is frontier: 24 of a sight's 121 tiles unrevealed around it)
 PAUSE_SHARE_START = 0.75  # (arm U: pause_share_weight's start, e5 2026-11-26)
 OPENING_START = 2.0  # (opening_weight's start; e5 for the user 2026-11-24 10:06: 2, the replay's P(the opening before the first MOVE) 0.60, 25 of 36 seats; 5 was arm NCO's)
-ADDED = ("features.pause_share", "features.opening_gain", "features.chain_hire_gain", "features.chain_out_gain", "features.army_within", "features.army_swap", "features.slot_default", "features.slot_swap", "features.slot_stay", "features.swap_gain", "features.swap_slot", "features.last_swap", "features.multi_split", "features.multi_merge", "features.multi_garrison", "features.multi_garrison_out", "features.hero_table", "features.town_bonus", "features.chest_main_xp", "features.book_main", "features.book_other", "buy_book_reset", "recruit_target_reset", "features.move_discount", "features.safety", "features.trade_unlock", "features.trade_cost", "features.recruit_yes", "features.visit_yes", "features.select_pick", "features.artifact_cost", "features.meeting_gain", "features.multi_weight", "features.give_all_cost", "features.gather_risk", "features.gather_cost", "features.disband_cost", "features.drop_scale", "features.drop_sign", "features.trade_waste", "encode_tiles.unseen_exit", "features.night_gain", "features.nk_gain", "features.nk_gain_fallback", "features.nk_survival", "features.nk_risk", "features.nk_beta", "features.nk_beta_fallback", "features.nk_label_gain", "features.nk_label", "features.nk_follow_shift", "features.nk_follow", "features.adv_gain_shift", "features.adv_gain", "features.town_guard_shift", "features.town_guard", "features.build_income_gain", "features.build_production_gain", "features.build_prior_gain", "features.build_faction_bias", "features.build_economy", "features.exchange_close", "features.exchange_close_on", "features.take_leads_on", "features.hall_bonus", "features.save_day_cost", "features.force_loss", "features.recruit_idle", "features.stronger_take", "features.bring_gain", "features.delay_gain")  # (2026-11-04: at 0, their starts: safety 6; TRADE's unlock 2, cost 0.5; YES at a dwelling, a guard, a quest 4; a selection's pick 3)
+ADDED = ("features.pause_share", "features.opening_gain", "features.far_town_gain", "features.far_nights", "features.unseen_guard", "features.chain_hire_gain", "features.chain_out_gain", "features.army_within", "features.army_swap", "features.slot_default", "features.slot_swap", "features.slot_stay", "features.swap_gain", "features.swap_slot", "features.last_swap", "features.multi_split", "features.multi_merge", "features.multi_garrison", "features.multi_garrison_out", "features.hero_table", "features.town_bonus", "features.chest_main_xp", "features.book_main", "features.book_other", "buy_book_reset", "recruit_target_reset", "features.move_discount", "features.safety", "features.trade_unlock", "features.trade_cost", "features.recruit_yes", "features.visit_yes", "features.select_pick", "features.artifact_cost", "features.meeting_gain", "features.multi_weight", "features.give_all_cost", "features.gather_risk", "features.gather_cost", "features.disband_cost", "features.drop_scale", "features.drop_sign", "features.trade_waste", "encode_tiles.unseen_exit", "features.night_gain", "features.nk_gain", "features.nk_gain_fallback", "features.nk_survival", "features.nk_risk", "features.nk_beta", "features.nk_beta_fallback", "features.nk_label_gain", "features.nk_label", "features.nk_follow_shift", "features.nk_follow", "features.adv_gain_shift", "features.adv_gain", "features.town_guard_shift", "features.town_guard", "features.build_income_gain", "features.build_production_gain", "features.build_prior_gain", "features.build_faction_bias", "features.build_economy", "features.exchange_close", "features.exchange_close_on", "features.take_leads_on", "features.hall_bonus", "features.save_day_cost", "features.force_loss", "features.recruit_idle", "features.stronger_take", "features.bring_gain", "features.delay_gain")  # (2026-11-04: at 0, their starts: safety 6; TRADE's unlock 2, cost 0.5; YES at a dwelling, a guard, a quest 4; a selection's pick 3)
 # Parts added since, by prefix: a checkpoint without them loads them as a new model starts them, heads nothing the AI
 # reads depends on (their losses only: 2026-11-02, foresight.plan*, model_v2.plan_of) or layers whose output starts at 0
 # (2026-11-03: model_v2's pair_fight and move_fight, the fight features; 2026-11-04: its strength estimates' pair_strength,

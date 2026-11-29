@@ -199,12 +199,13 @@ def _feature_far_entry(x):
 	return inside & legal & far & x["t_present"][:, None, :]
 
 
-def far_guard(x, listed_strength, seen_strength, our_strength):
+def far_guard(x, listed_strength, seen_strength, our_strength, unseen_scale=1.0):
 	"""(far_guard) each town's guard [B, T, GUARD_TURNS + 1] as a power (exp of a log strength; 0 none), by our turns to
 	it: the strongest hero of its owner that can be home before we arrive, among today's listed heroes not on its tile (its
 	visitor, counted apart) and the last-seen rows at most LS_DAYS old (_feature_guard_turns); where that owner has no hero
 	seen in LS_DAYS days, our own strongest hero's power at every turn (the rival taken as our equal until seen).
-	listed_strength [B, H], seen_strength [B, LAST_SEEN] log strengths; our_strength [B] our strongest hero's."""
+	listed_strength [B, H], seen_strength [B, LAST_SEEN] log strengths; our_strength [B] our strongest hero's; unseen_scale (spec LW:
+	the model's unseen_guard_weight, 1 the rule as it was) times that power in the unknown branch."""
 	off_tile = ~(x["t_pos"][:, :, None, :] == x["h_pos"][:, None, :, :]).all(dim=-1)
 	listed_present = x["h_present"] & (x["h_owner"] != c.OWNER_SELF)
 	listed = torch.where(off_tile, _feature_guard_turns(x, x["h_pos"], x["h_owner"], listed_present, torch.zeros_like(x["h_owner"])), GUARD_TURNS + 1)
@@ -212,7 +213,7 @@ def far_guard(x, listed_strength, seen_strength, our_strength):
 	guard = torch.maximum(_feature_guard_by_turns(listed, torch.exp(listed_strength.float())), _feature_guard_by_turns(seen, torch.exp(seen_strength.float())))
 	unknown = _feature_owner_unseen(x)[..., None]
 	rival = (x["t_present"] & (x["t_owner"] != c.OWNER_NONE) & (x["t_owner"] != c.OWNER_SELF))[..., None]
-	return torch.where(unknown, torch.exp(our_strength.float())[:, None, None].expand_as(guard), guard) * rival
+	return torch.where(unknown, (torch.exp(our_strength.float()) * unseen_scale)[:, None, None].expand_as(guard), guard) * rival
 
 
 # ---- a fight's strength, several ways (the user, 2026-11-04: estimates that agree are easier to act on) ----
