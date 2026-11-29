@@ -1025,7 +1025,7 @@ def _feature_zone_guard(x, t):
 	creature = x["tile_creature"]
 	count = typical_counts(x["tile_count"], bit(x["tile_flags"], c.TILE_EXACT_COUNT), t) * (creature >= 0)
 	index = vocab_index(creature, c.CREATURE_VOCAB)
-	grids = torch.stack([count * t.fight_value[index], count * t.creature_health[index]], dim=1).reshape(b * L, 2, c.MAP_TILES, c.MAP_TILES)
+	grids = torch.stack([count * t.fight_value[index], count * t.creature_health[index]], dim=2).reshape(b * L, 2, c.MAP_TILES, c.MAP_TILES)  # ([B, L, 2, T, T]: a level a row. Until 2026-11-29 the stack was on dim 1, [B, 2, L, T, T], and the reshape read the surface's hit points as the underground's power: an underground object's guard was never seen)
 	pooled, where = F.max_pool2d(grids[:, :1], 3, stride=1, padding=1, return_indices=True)  # (where: the strongest one's cell)
 	power = pooled.reshape(b, L * c.MAP_TILES * c.MAP_TILES)
 	health = grids[:, 1].reshape(b * L, -1).gather(1, where.reshape(b * L, -1)).reshape(b, L * c.MAP_TILES * c.MAP_TILES)  # (the hit points of the strongest one)
