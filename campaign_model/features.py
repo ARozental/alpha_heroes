@@ -374,6 +374,25 @@ def main_hero(values, present):
 	return (torch.arange(values.shape[-1], device=values.device) == best) & present
 
 
+def _feature_primary_site_worth(x, t):
+	"""(spec PS, switch primary_sites, e5 for the user 2026-11-29) what a visit to each primary site is worth to each hero of
+	ours [B, HO, OBJECT_VOCAB] (gold, the vocabulary's object index): empire.skill_value (features.skill_value, the same
+	function) with the site's primary points added less without (t.primary_site_points: the engine's
+	rewardableOncePerHero.json), x 1 for the strongest hero (main_hero, hero_worth's) and SECONDARY_SHARE for the others,
+	less the site's gold price (t.primary_site_cost); 0 for any other object and for a slot with no hero of ours.
+	Computed once for each distinct point count (t.primary_site_counts) and gathered (t.primary_site_slot)."""
+	values, present = own_skill_values(x, t)
+	weight = torch.where(main_hero(values, present), torch.ones_like(values), torch.full_like(values, t.secondary_share))
+	counts = t.primary_site_counts  # [S]
+	primary = x["h_primary_base"][:, :HO].unsqueeze(2)  # [B, HO, 1, 4]
+	bumped = primary + F.pad(counts.to(primary.dtype)[None, None, :, None], (0, 3))  # [B, HO, S, 4]: the points added to one (the reward reads their sum)
+	grow = lambda v: v.unsqueeze(2).expand(*v.shape[:2], counts.shape[0], *v.shape[2:])  # noqa: E731
+	gain = skill_value(bumped, grow(x["h_skills"][:, :HO]), grow(x["h_exp"][:, :HO]), grow(x["h_spells"][:, :HO]), t) - values.unsqueeze(-1)  # [B, HO, S]
+	slot = t.primary_site_slot  # [V], -1 for no site
+	worth = (weight.unsqueeze(-1) * gain).index_select(2, slot.clamp(min=0)) - t.primary_site_cost  # [B, HO, V]
+	return torch.where(slot >= 0, worth, torch.zeros_like(worth)) * present.unsqueeze(-1)
+
+
 def armed_share(army_gold, t, armyless=None):
 	"""empire.hero_base_value's share of HERO_BASE [...] at a hero's army worth (gold at cost + u): armyless_share with
 	none, 1 from armed_army on. armyless: Φ's (t.phi_armyless_share) where Φ is priced, else the stakes' t.armyless_share."""

@@ -61,7 +61,9 @@ DWELLINGS, UPGRADED_DWELLINGS = 30, 37  # VCMI's building ids of the level 1 dwe
 # A guard we cannot see (it stands in fog), in a window that shows no wandering monster: its log strength ratio (ours over
 # theirs), an e-fold stronger than us (features.hopeless's onset). Where the window shows some, it is the worst of theirs
 UNSEEN_GUARD_RATIO = -1.0
-ARTIFACT_OBJECT = 5  # (Obj::ARTIFACT: a map artifact, its subtype the artifact's id)
+ARTIFACT_OBJECT = 5
+PRIMARY_SITES = {41: 8, 4: 2, 23: 1, 32: 1, 51: 1, 61: 1, 47: 1, 107: 1}  # (spec PS) object id -> the primary points a visit gives, vcmi/config/objects/rewardableOncePerHero.json: Library of Enlightenment 8 (its level limiter through m_empty), Arena 2 (one of two stats), Marletto Tower, Garden of Revelation, Mercenary Camp, Star Axis 1, School of Magic and School of War 1 (for 1,000 gold)
+PRIMARY_SITE_COST = {47: 1000.0, 107: 1000.0}  # (spec PS) the schools' gold price  # (Obj::ARTIFACT: a map artifact, its subtype the artifact's id)
 PRIOR_SUBTYPES = 16  # subtypes 0..15 of an object may have a prior of their own (object_values.csv, bank_guards.csv)
 
 GLOBAL_FEATURES = 7 + 4 + 3 + 3 * c.N_RESOURCES + 3 * c.N_RESOURCES + 3 + 1 + 3 + 1 + 3 + 2 + 2 * c.N_TAVERN + 3 + 3 + 1
@@ -293,6 +295,7 @@ PRESETS = {
 	"h6cok3ft": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True},  # (arm FT, e5 for the user 2026-11-27 16:13: h6cok3 + far_town, with ALPHA_MAP_SAVE_FIRST and ALPHA_MAP_FAR_TOWN on in its arm; Mac arms tree only)
 	"h6cok3ftg": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True, "far_guard": True},  # (arm LS, e5 for the user 2026-11-28: h6cok3ft + far_guard, with ALPHA_MAP_SAVE_FIRST, ALPHA_MAP_FAR_TOWN and ALPHA_MAP_LAST_SEEN on in its arm; Mac arms tree only)
 	"h6cok3ftgt": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True, "far_guard": True, "far_travel": True},  # (arm LS, e5 for the user 2026-11-28 10:09: h6cok3ftg with far_guard's reach rule + far_travel; ALPHA_MAP_SAVE_FIRST, ALPHA_MAP_FAR_TOWN and ALPHA_MAP_LAST_SEEN on in its arm; Mac arms tree only)
+	"h6cok3ftgtp": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True, "far_guard": True, "far_travel": True, "primary_sites": True},  # (spec PS, e5 for the user 2026-11-29: the run's h6cok3ftgt + a primary site at what its points add to this hero)
 	"h6cok3ftgtx": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True, "far_guard": True, "far_travel": True, "travel_exact": True},  # (spec TV, e5 for the user 2026-11-28 night: h6cok3ftgt + travel_exact, TRAVEL's area value per hero, object by object as MOVE's tile)
 	"h6cok3ftgtxa": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True, "far_guard": True, "far_travel": True, "travel_exact": True, "artifact_price": True},  # (spec AP, e5 for the user 2026-11-29: h6cok3ftgtx + artifact_price, a map artifact at its real price where MOVE, TRAVEL and a question price it)
 	"h6cok3ftgtm": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True, "far_guard": True, "far_travel": True, "meet_no_night": True},  # (b1 2026-11-28 for e5 12:17: h6cok3ftgt + meet_no_night; Mac arms tree only)
@@ -300,7 +303,7 @@ PRESETS = {
 }
 FAR_NIGHTS = float(os.environ.get("ALPHA_FAR_NIGHTS", "") or 3.0)  # (far_town, e5 for the user 2026-11-27 16:33 / 17:00: the nights away a far MOVE costs, per turn of the walk: 2 is there and back; 3 the margin the pre-set rule chose, passed by .001)
 TILE_PARTS = ("object", "fight", "explore", "meeting", "discount", "danger_value", "night_own", "night_towns", "pulls", "safety", "entry_terms", "meeting_shift")  # (readings only: tile_features' "tile_parts", the MOVE prior's additive parts)
-SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits", "leave_behind", "first_day_free", "main_keeps", "top_army", "loss_linear", "town_plan", "town_sortie", "capitol_need", "save_gate", "pause_per_town", "hire_danger_free", "fight_measured", "far_town", "far_guard", "far_travel", "meet_no_night", "travel_exact", "artifact_price")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
+SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits", "leave_behind", "first_day_free", "main_keeps", "top_army", "loss_linear", "town_plan", "town_sortie", "capitol_need", "save_gate", "pause_per_town", "hire_danger_free", "fight_measured", "far_town", "far_guard", "far_travel", "meet_no_night", "travel_exact", "artifact_price", "primary_sites")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
 
 
 class CustomFeatures(nn.Module):
@@ -361,6 +364,16 @@ class CustomFeatures(nn.Module):
 		self.speed_power, self.army_morale = empire.speed_power, empire.army_morale  # (a hero's army at its movement and its make-up's morale)
 		for name in ("skill_level", "fresh_skill_levels", "primary_point", "primary_base", "level_bonus", "secondary_share", "boost", "armed_army"):  # (empire.py's heroes)
 			setattr(self, name, getattr(empire, name))
+		# (spec PS) the primary sites by the vocabulary's object index: their points' slot among the distinct counts, their gold price
+		counts = sorted(set(PRIMARY_SITES.values()))
+		slot = torch.full((c.OBJECT_VOCAB + 1,), -1, dtype=torch.long)  # (vocab_index: OBJECT_VOCAB for an id past it)
+		cost = torch.zeros(c.OBJECT_VOCAB + 1)
+		for obj_id, n in PRIMARY_SITES.items():
+			at = int(vocab_index(torch.tensor([obj_id]), c.OBJECT_VOCAB)[0])
+			slot[at], cost[at] = counts.index(n), PRIMARY_SITE_COST.get(obj_id, 0.0)
+		self.register_buffer("primary_site_counts", torch.tensor(counts, dtype=torch.float32), persistent=False)
+		self.register_buffer("primary_site_slot", slot, persistent=False)
+		self.register_buffer("primary_site_cost", cost, persistent=False)
 		# A hero's own base and its share with no army: the stakes' and hero_worth's, the constants as they were (e5 for the
 		# user, 2026-11-15); Φ's own (empire_value, tavern_worth) in the phi_ buffers below, which the learner ramps
 		from .empire import ARMYLESS_SHARE, HERO_BASE
@@ -1119,6 +1132,12 @@ class CustomFeatures(nn.Module):
 		while the gain trains. 1 for a town, a hero, a wandering monster and no object (B2 and the fight price those)."""
 		gain = self.gain(self.class_gain)[ft.moved(ft.CLASS_OF, obj.device)[vocab_index(obj, c.OBJECT_VOCAB)]]
 		return torch.where((obj >= 0) & (obj != ft.OBJ_TOWN) & (obj != ft.OBJ_HERO) & (obj != ft.OBJ_MONSTER), gain, torch.ones_like(gain))
+	def primary_site(self, obj):
+		"""(spec PS) whether each object [...] is a primary site priced by its hero (the switch on): bool [...]."""
+		if not getattr(self, "primary_sites_on", False):
+			return torch.zeros(obj.shape, dtype=torch.bool, device=obj.device)
+		return (obj >= 0) & (self.primary_site_slot[vocab_index(obj, c.OBJECT_VOCAB)] >= 0)
+
 	def bank_guards(self, obj, subtype):
 		"""A creature bank's guards as a player knows them (priors/bank_guards.csv): (expected strength, expected hit
 		points), 0 for anything else."""
@@ -1142,6 +1161,8 @@ class CustomFeatures(nn.Module):
 		# What each hero of ours makes of the army it leads (Φ's: its attack, defense and spells; features.army_multiplier)
 		f.hero_multiplier = ft.hero_multipliers(x["h_primary"][:, :HO], x["h_artifacts"][:, :HO], self)
 		f.hero_worth = ft.hero_worth(x, self)
+		if getattr(self, "primary_sites_on", False):  # (spec PS: each primary site's worth to each hero of ours, [B, HO, OBJECT_VOCAB])
+			f["primary_site_worth"] = ft._feature_primary_site_worth(x, self)
 		f.level_gain = ft.level_gains(x, self)
 		f.town_counts, f.town_power, f.town_gold, f.town_health = ft.army(x["t_garrison_creature"], x["t_garrison_count"], x["t_detailed"], self)
 		f.town_strength = self.town_strength(x, f.town_power)
@@ -1245,7 +1266,11 @@ class CustomFeatures(nn.Module):
 		# A bank's reward (a mine's, a dwelling's): never a monster's question's (a join; d_object the monster, or our hero
 		# itself on a step into its zone, or a town: object_gold of a hero was -760, a fake loss on 41 of 69 questions)
 		holds = (obj >= 0) & (obj != ft.OBJ_MONSTER) & (obj != ft.OBJ_HERO) & (obj != ft.OBJ_TOWN) & ~x["o_join"].any(dim=-1)
-		reward = (self.object_gold(obj, x["d_subtype"]) + self.artifact_price_shift(obj, x["d_subtype"])) * self.class_worth_gain(obj) * holds  # (spec AP: an artifact at its price)
+		worth = self.object_gold(obj, x["d_subtype"]) + self.artifact_price_shift(obj, x["d_subtype"])
+		if getattr(self, "primary_sites_on", False):  # (spec PS: a primary site at what its points add to the asked hero, in place of object_gold)
+			site = f["primary_site_worth"].gather(1, hero[:, None, None].expand(-1, 1, f["primary_site_worth"].shape[-1])).squeeze(1)  # [B, V]
+			worth = torch.where(self.primary_site(obj), site.gather(1, vocab_index(obj, c.OBJECT_VOCAB)[:, None]).squeeze(1), worth)
+		reward = worth * self.class_worth_gain(obj) * holds  # (spec AP: an artifact at its price)
 		gain = ft.experience_value(asked(x["h_exp"].clamp(min=0).float()), health, asked(f.level_gain), self)
 		at_stake = asked(f.hero_worth) + (HERO_HIRE_COST - self.hero_base) * self.gain(self.hero_value)
 		fight = ft.fight_return(win, loss, asked(f.hero_gold), at_stake, gain) + win * reward
@@ -1726,6 +1751,10 @@ class CustomFeatures(nn.Module):
 		obj, subtype = x["m_object"], x["m_subtype"]
 		kind = ft.object_classes(x)
 		worth = (self.object_gold(obj, subtype) + self.artifact_price_shift(obj, subtype)) * self.class_worth_gain(obj) * (kind >= 0)  # [B, MO] (spec AP: an artifact at its price)
+		worth = worth.unsqueeze(1)  # [B, 1 or HO, MO]
+		if getattr(self, "primary_sites_on", False):  # (spec PS: a primary site at what its points add to each hero, in place of object_gold)
+			site = f["primary_site_worth"].gather(2, vocab_index(obj, c.OBJECT_VOCAB).unsqueeze(1).expand(-1, HO, -1)) * self.class_worth_gain(obj).unsqueeze(1)  # [B, HO, MO]
+			worth = torch.where(self.primary_site(obj).unsqueeze(1), site, worth)
 		usable = ft._feature_object_usable(x)  # [B, HO, MO]
 		bank_power, bank_health = self.bank_guards(obj, subtype)
 		bank = bank_power > 0
@@ -1751,7 +1780,7 @@ class CustomFeatures(nn.Module):
 		hero = (f.hero_worth[:, :HO] + (HERO_HIRE_COST - self.hero_base) * self.gain(self.hero_value))[..., None]
 		fight = ft.fight_return(win, loss, f.hero_gold[:, :HO, None], hero, gained) * live
 		take = torch.where(fights[:, None, :], win, torch.ones_like(win))
-		values = usable.float() * (worth[:, None, :] * take + fight)
+		values = usable.float() * (worth * take + fight)
 		return ft._feature_sum_by_area(x, values, areas)
 
 	def travel_prior(self, x, f):
@@ -1997,7 +2026,11 @@ class CustomFeatures(nn.Module):
 		towns_here = on_tile(x["t_pos"], x["t_present"] & (x["t_owner"] != c.OWNER_SELF))
 		armed_here = on_tile(x["a_pos"], x["a_present"])  # (a garrison not ours: its battle starts there)
 		town_value = of(towns_here, f.town_value + f.town_take_gain.unsqueeze(-1))  # (B2: taking one while we have none)
-		object_gold = (self.object_gold(obj, subtype, town_value) + self.artifact_price_shift(obj, subtype)) * self.class_worth_gain(obj) * gate  # (spec AP: an artifact at its price)
+		worth = self.object_gold(obj, subtype, town_value) + self.artifact_price_shift(obj, subtype)
+		if getattr(self, "primary_sites_on", False):  # (spec PS: a primary site at what its points add to the window's hero, in place of object_gold)
+			site = f["primary_site_worth"].reshape(-1, f["primary_site_worth"].shape[-1]).index_select(0, heroes)  # [K, V]
+			worth = torch.where(self.primary_site(obj), site.gather(1, vocab_index(obj, c.OBJECT_VOCAB).reshape(obj.shape[0], -1)).reshape(obj.shape), worth)
+		object_gold = worth * self.class_worth_gain(obj) * gate  # (spec AP: an artifact at its price)
 		creature = pick("w_creature")
 		monster = creature >= 0
 		index = vocab_index(creature, c.CREATURE_VOCAB)
