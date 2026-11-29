@@ -842,6 +842,17 @@ def town_return(x, decision, hero, extra, left, turns, tile_x, tile_y, tile_z):
 	return today.unsqueeze(-1) & (lf.unsqueeze(-1) >= back) & town_ok[:, None, None, :]
 
 
+def _feature_town_stronger_rival(x, hero_strength, decision, hero, foes):
+	"""(switch return_unthreatened, e5 for the user 2026-11-29: "if we are actively hiding from a stronger enemy that's ok")
+	[K, OWN_TOWNS]: a listed rival hero of town_night's own set (foes: enemies() per K) on town T's level within DANGER_RANGE
+	of it (reach() >= 1/2, the charge's own reach) whose log strength (hero_strength [B, H]) is above hero `hero`'s [K] of
+	decision [K]. day_return's way back is not offered for such a town: the hero hides as before."""
+	tpos = x["t_pos"][:, :c.OWN_TOWNS].index_select(0, decision)  # [K, TO, 3]
+	near, theirs = reach(foes, tpos[..., 0], tpos[..., 1], tpos[..., 2])  # [K, TO, E], [K, 1, E]
+	mine = hero_strength.index_select(0, decision).gather(1, hero[:, None])  # [K, 1]
+	return ((near >= 0.5) & (theirs > mine.unsqueeze(-1))).any(dim=-1)
+
+
 def town_night(x, hero_strength, manned, unmanned, stakes, decision, hero, foes, pos, last=None, sortie=False, feasible=None):
 	"""What a hero of ours ending its day at pos [K, N, 3] (K: its decision, decision [K], and slot, hero [K]; foes enemies()
 	of the decisions) changes in our towns' expected loss tonight [K, N] (gold; above 0 it lowers it): over our towns,
@@ -3016,6 +3027,11 @@ def town_plan_move(x, t, known):
 			tx.expand(-1, -1, W, -1).reshape(b * HO, W, W), ty.expand(-1, -1, -1, W).reshape(b * HO, W, W), tz.reshape(b * HO, W, W),
 		).reshape(b, HO, W, W, TO)
 		at = (tx.expand(-1, -1, W, -1).unsqueeze(-1) == tpos[:, None, None, None, :, 0]) & (ty.expand(-1, -1, -1, W).unsqueeze(-1) == tpos[:, None, None, None, :, 1]) & (tz.unsqueeze(-1) == tpos[:, None, None, None, :, 2])  # [B, slot, W, W, TO]
+		if getattr(t, "return_unthreatened_on", False):  # (return_unthreatened: no way back for a town a stronger listed rival is near)
+			decision = torch.arange(b, device=centre.device).repeat_interleave(HO)
+			foes = tuple(v.index_select(0, decision) for v in enemies(x, known.hero_strength))
+			stronger = _feature_town_stronger_rival(x, known.hero_strength, decision, slot_hero.reshape(-1), foes).reshape(b, HO, TO)
+			feasible = feasible & ~stronger[:, :, None, None, :]
 		exempt = exempt + ((feasible & ~at).to(slot_savior_cost.dtype) * slot_savior_cost[:, :, None, None, :]).sum(dim=-1)  # (as the original's (at | feasible) x cost)
 	gate_cost = onto_window(tpos, slot_gate, True)
 	sortie = 0.0
