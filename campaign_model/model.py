@@ -716,7 +716,17 @@ class CustomFeatures(nn.Module):
 		rate = ft.bounded(self.rate_weights, -2.0, 2.0, 0.0, CORRECTION_STEP).tolist()
 		week = ft.bounded(self.week_weights, -2.0, 2.0, 0.0, CORRECTION_STEP).tolist()
 		return {**{f"r{k + 1}_move_view": v for k, v in enumerate(rate)}, "stock_weight": float(self.stock_build_weight().detach()), **{f"w{k + 1}_week_{name}": v for k, (name, v) in enumerate(zip(ft.WEEK_CLASSES, week))},
-			"far_town_weight": float(self.far_town_weight().detach()), "far_nights": float(self.far_nights_value().detach()), "unseen_guard": float(self.unseen_guard_weight().detach()), "guard_reach": float(self.guard_reach_value().detach()), "guard_memory": float(self.guard_memory_value().detach())}
+			"far_town_weight": float(self.far_town_weight().detach()), "far_nights": float(self.far_nights_value().detach()), "unseen_guard": float(self.unseen_guard_weight().detach()), "guard_reach": float(self.guard_reach_value().detach()), "guard_memory": float(self.guard_memory_value().detach()), **self.far_worth_values()}
+
+	def far_worth_values(self):
+		"""{name: value} of TRAVEL's own rule numbers (spec TW, e5 for the user 2026-11-29: "start from it AND change this
+		rule a bit by training"): the exponent of the discount by days (travel_exponent: 0.7..2.0, 1.3 at the start) and
+		each class's gain on a far object's worth (class_gain: 1/5..5, 1 at the start; the classes travel_exact_value
+		prices). Both are read by the prior alone (b1_work/e5_readings/e5_train_safe.py: the frozen trunk's outputs do
+		not move with them), so campaign.policy_train_extra may name them in the heads-only stage."""
+		gains = self.gain(self.class_gain).detach().tolist()
+		classes = (c.ObjectClass.PICKUP, c.ObjectClass.TREASURE, c.ObjectClass.BANK, c.ObjectClass.SKILL, c.ObjectClass.BOOST, c.ObjectClass.MINE, c.ObjectClass.DWELLING, c.ObjectClass.INFO, c.ObjectClass.OTHER)
+		return {"travel_exponent": float(ft.bounded(self.travel_exponent, 0.7, 2.0, 1.3, CORRECTION_STEP).detach()), **{f"far_{kind.name.lower()}": gains[int(kind)] for kind in classes}}
 
 	def stock_build_weight(self):
 		"""How far BUILD's stockpile part (features.stock_build_gain's value_logit) counts in its prior: a bounded
