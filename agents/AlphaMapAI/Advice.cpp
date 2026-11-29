@@ -20,6 +20,7 @@
 #include "lib/mapObjects/CGTownInstance.h"
 #endif
 #endif
+#include "lib/mapObjects/CGObjectInstance.h" // (objectRemoved's last-seen hook reads obj->ID: the recorder target builds without ALPHA_MAP_NK2_ADVICE, so the includes above are not there)
 
 #include <chrono>
 #include <set>
