@@ -285,10 +285,19 @@ PRESETS = {
 	"h6cotb3d2fnpsh": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True},  # (e5 05:36: C + N + town_plan + town_sortie + PH's hire charge, ready for the second map set against base2; Mac arms tree only)
 	"h6cok": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_past_city": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True},  # (arm K, e5's, labelled his, 2026-11-27 05:23/05:26: C + N + town_plan + town_sortie + PH's hire charge + U's pause past the City Hall (on RECRUIT and off-path BUILD: not pause_build_only) + ES's save past the City Hall closing RECRUIT + the Capitol's whole path as the need + the save masked at town_danger >= 0.5; Mac arms tree only)
 	"h6cok2": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_past_city": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True},  # (arm K2, e5's, 2026-11-27 06:11: K + pause_per_town + hire_danger_free; Mac arms tree only)
+	"h6cok2fm": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_past_city": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "fight_measured": True},  # (arm FM, e5 07:03 / 08:07: h6cok2 + fight_measured; Mac arms tree only)
 	"h6cok3": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True},  # (arm K3, e5's, 2026-11-27 06:17: K2 with save_past_city off, the save before the City Hall too; with ALPHA_MAP_SAVE_FIRST on in its arm; Mac arms tree only)
+	"h6cok3mn": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "meet_no_night": True},  # (arm MN, e5 2026-11-28 12:2x: h6cok3 + meet_no_night, its own arm on K3; Mac arms tree only)
+	"h6cok3fm": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "fight_measured": True},  # (arm FM, e5 07:03 / 08:07: h6cok3 + fight_measured; Mac arms tree only)
+	"h6cok3ft": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True},  # (arm FT, e5 for the user 2026-11-27 16:13: h6cok3 + far_town, with ALPHA_MAP_SAVE_FIRST and ALPHA_MAP_FAR_TOWN on in its arm; Mac arms tree only)
+	"h6cok3ftg": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True, "far_guard": True},  # (arm LS, e5 for the user 2026-11-28: h6cok3ft + far_guard, with ALPHA_MAP_SAVE_FIRST, ALPHA_MAP_FAR_TOWN and ALPHA_MAP_LAST_SEEN on in its arm; Mac arms tree only)
+	"h6cok3ftgt": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True, "far_guard": True, "far_travel": True},  # (arm LS, e5 for the user 2026-11-28 10:09: h6cok3ftg with far_guard's reach rule + far_travel; ALPHA_MAP_SAVE_FIRST, ALPHA_MAP_FAR_TOWN and ALPHA_MAP_LAST_SEEN on in its arm; Mac arms tree only)
+	"h6cok3ftgtm": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True, "far_guard": True, "far_travel": True, "meet_no_night": True},  # (b1 2026-11-28 for e5 12:17: h6cok3ftgt + meet_no_night; Mac arms tree only)
 	"h5g": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "group_table_only": True},  # (h5 + the groups one option in the table only, if other36 picks it)
 }
-SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits", "leave_behind", "first_day_free", "main_keeps", "top_army", "loss_linear", "town_plan", "town_sortie", "capitol_need", "save_gate", "pause_per_town", "hire_danger_free")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
+FAR_NIGHTS = float(os.environ.get("ALPHA_FAR_NIGHTS", "") or 3.0)  # (far_town, e5 for the user 2026-11-27 16:33 / 17:00: the nights away a far MOVE costs, per turn of the walk: 2 is there and back; 3 the margin the pre-set rule chose, passed by .001)
+TILE_PARTS = ("object", "fight", "explore", "meeting", "discount", "danger_value", "night_own", "night_towns", "pulls", "safety", "entry_terms", "meeting_shift")  # (readings only: tile_features' "tile_parts", the MOVE prior's additive parts)
+SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits", "leave_behind", "first_day_free", "main_keeps", "top_army", "loss_linear", "town_plan", "town_sortie", "capitol_need", "save_gate", "pause_per_town", "hire_danger_free", "fight_measured", "far_town", "far_guard", "far_travel", "meet_no_night")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
 
 
 class CustomFeatures(nn.Module):
@@ -1072,6 +1081,11 @@ class CustomFeatures(nn.Module):
 		f.level_gain = ft.level_gains(x, self)
 		f.town_counts, f.town_power, f.town_gold, f.town_health = ft.army(x["t_garrison_creature"], x["t_garrison_count"], x["t_detailed"], self)
 		f.town_strength = self.town_strength(x, f.town_power)
+		if getattr(self, "far_guard_on", False):  # (far_guard, e5 for the user 2026-11-28 10:09: each rival town's guard by our turns to it, features.far_guard)
+			own = x["h_present"][:, :HO] & (x["h_owner"][:, :HO] == c.OWNER_SELF)
+			strongest = torch.where(own, f.hero_strength[:, :HO], torch.full_like(f.hero_strength[:, :HO], -30.0)).amax(dim=1)
+			f["far_guard"] = ft.far_guard(x, f.hero_strength, ft.last_seen_strength(x, self), strongest)
+			f["visitor_once"] = ~ft._feature_visitor_is_garrison(x)
 		# The armies' fighting numbers (features.army_battle; a hero's attack and defense add its primary skills'), and our
 		# heroes' spell damage a round (features.spell_damage): tile_features' damage-race estimates of a fight
 		f.hero_damage, f.hero_attack, f.hero_defense = ft.army_battle(x["h_army_creature"], x["h_army_count"], x["h_detailed"], self)
@@ -1160,6 +1174,10 @@ class CustomFeatures(nn.Module):
 		win = ft.win_chance(ratios[:, 1], ft.bounded(self.fight_sharpness, 0.5, 8.0, 4.0, CORRECTION_STEP))
 		loss = ft.expected_loss(ratios[:, 1], torch.ones_like(win))
 		obj = x["d_object"]
+		if getattr(self, "fight_measured_on", False):  # (fight_measured: a wandering monster's question only; a bank's guards as before, e5 07:22)
+			heroless = obj == ft.OBJ_MONSTER
+			win = torch.where(heroless, ft.win_chance_measured(ratios[:, 1]), win)
+			loss = torch.where(heroless, ft.expected_loss_measured(ratios[:, 1], torch.ones_like(win)), loss)
 		# A bank's reward (a mine's, a dwelling's): never a monster's question's (a join; d_object the monster, or our hero
 		# itself on a step into its zone, or a town: object_gold of a hero was -760, a fake loss on 41 of 69 questions)
 		holds = (obj >= 0) & (obj != ft.OBJ_MONSTER) & (obj != ft.OBJ_HERO) & (obj != ft.OBJ_TOWN) & ~x["o_join"].any(dim=-1)
@@ -1580,6 +1598,57 @@ class CustomFeatures(nn.Module):
 		count = ft.typical_counts(x["m_count"], ft.bit(flags, c.OBJECT_EXACT_COUNT), self) * (creature >= 0)
 		return self.object_gold(obj, x["m_subtype"]), gate, count * self.fight_value[vocab_index(creature, c.CREATURE_VOCAB)]
 
+	def far_defence(self, f, decision, towns_here, heroes_here, turns):
+		"""(far_guard) the log defence [..] a far entry onto a town fights: its garrison, its visitor (once: not where its army
+		is the garrison's, features._feature_visitor_is_garrison) and the guard by our turns to it (features.far_guard), as
+		powers summed. towns_here, heroes_here [.., T], [.., H] of the window's decisions (decision), turns [..]."""
+		k = decision.shape[0]
+		shape = towns_here.shape[:-1]
+		garrison = (towns_here.float() * torch.exp(f.town_strength).index_select(0, decision).reshape((k,) + (1,) * (len(shape) - 1) + (-1,))).amax(dim=-1)
+		visitor = (heroes_here.float() * (torch.exp(f.hero_strength) * f["visitor_once"]).index_select(0, decision).reshape((k,) + (1,) * (len(shape) - 1) + (-1,))).amax(dim=-1)
+		town = towns_here.float().argmax(dim=-1)  # (the tile's town; 0 where none: the caller masks those)
+		guard = f["far_guard"].index_select(0, decision)  # [K, T, GUARD_TURNS + 1]
+		flat = (town * guard.shape[-1] + turns.clamp(0, ft.GUARD_TURNS)).reshape(k, -1)
+		guard = guard.reshape(k, -1).gather(1, flat).reshape(shape)
+		return torch.log((garrison + visitor + guard).clamp(min=1.0))
+
+	def far_travel_value(self, x, f, value):
+		"""(far_travel, e5 for the user 2026-11-28 10:09) TRAVEL's area values [B, HO, A] for the prior: an area holding a
+		town not ours that the hero has no far MOVE entry onto this decision (outside its window, or over 3 turns away) is
+		worth the best such town's value as far_town's MOVE prices it: the town's worth (object_gold) x the win against its
+		defence (far_defence by the hero's turns to the area, with far_guard; else the larger of garrison and visitor, as a
+		MOVE onto it) + the fight's return. Other areas, and an area whose town has a far MOVE entry, as they were. TRAVEL's
+		discount by days and its night at travel_stop stay its own."""
+		b, towns = value.shape[0], x["t_pos"].shape[1]
+		rival = x["t_present"] & (x["t_owner"] != c.OWNER_SELF)  # [B, T]
+		area = ft.area_index(x, x["t_pos"])  # [B, T]
+		days = x["travel_days"][:, :HO].reshape(b, HO, -1)
+		town_days = days.gather(2, area.clamp(min=0).unsqueeze(1).expand(b, HO, towns))  # [B, HO, T]
+		turns = torch.div(town_days - 1, 100, rounding_mode="floor").clamp(0, ft.GUARD_TURNS)
+		reach = rival[:, None, :] & (area >= 0)[:, None, :] & (town_days > 0) & ~ft._feature_far_entry(x)
+		on = (x["h_pos"][:, None, :, :] == x["t_pos"][:, :, None, :]).all(dim=-1) & x["h_present"][:, None, :] & (x["h_owner"] != c.OWNER_SELF)[:, None, :]  # [B, T, H]
+		decision = torch.arange(b, device=value.device).repeat_interleave(HO)
+		if getattr(self, "far_guard_on", False) and "far_guard" in f:
+			eye = torch.eye(towns, dtype=torch.bool, device=value.device)
+			their = self.far_defence(f, decision, eye.expand(b * HO, towns, towns), on.unsqueeze(1).expand(b, HO, towns, on.shape[-1]).reshape(b * HO, towns, -1), turns.reshape(b * HO, towns)).reshape(b, HO, towns)
+		else:
+			visitor = (on.float() * f.hero_strength[:, None, :]).amax(dim=-1)
+			their = torch.maximum(f.town_strength, visitor).unsqueeze(1).expand(b, HO, towns)
+		ratio = f.hero_strength[:, :HO, None] - their
+		sharpness = ft.bounded(self.fight_sharpness, 0.5, 8.0, 4.0, CORRECTION_STEP)
+		win, loss = ft.win_chance(ratio, sharpness), ft.expected_loss(ratio, torch.ones_like(ratio))
+		has_hero = on.any(dim=-1)
+		their_gold = f.town_gold + (on.float() * f.hero_gold[:, None, :]).amax(dim=-1) + f.town_value * (x["t_owner"] != c.OWNER_NONE)
+		their_health = f.town_health + (on.float() * f.hero_health[:, None, :]).amax(dim=-1) + ft.TOWN_XP + ft.HERO_XP * has_hero
+		gain = their_gold[:, None, :] * self.gain(self.enemy_value) + ft.experience_value(x["h_exp"][:, :HO].clamp(min=0).float()[..., None], their_health[:, None, :], f.level_gain[:, :HO, None], self)
+		hero = (f.hero_worth[:, :HO] + (HERO_HIRE_COST - self.hero_base) * self.gain(self.hero_value))[..., None]
+		fight = ft.fight_return(win, loss, f.hero_gold[:, :HO, None], hero, gain)
+		worth = self.object_gold(torch.full_like(x["t_faction"], ft.OBJ_TOWN), x["t_faction"], f.town_value + f.town_take_gain[:, None])  # [B, T]
+		town = torch.where(reach, worth[:, None, :] * win + fight, torch.full_like(win, -1e30))  # [B, HO, T]
+		in_area = area.unsqueeze(-1) == torch.arange(value.shape[-1], device=value.device)  # [B, T, A]
+		best = torch.where(in_area.unsqueeze(1), town.unsqueeze(-1), torch.full_like(town, -1e30).unsqueeze(-1)).amax(dim=2)  # [B, HO, A]
+		return torch.where(best > -1e29, best, value)
+
 	def travel_prior(self, x, f):
 		"""TRAVEL's prior [B, HO, L * TG^2] as the network reads it and as its logits, and each area's value in gold
 		undiscounted [B, HO, L * TG^2] (model_v2's views; each hero's: B2's take-a-town term): each area's value in gold (its
@@ -1603,6 +1672,7 @@ class CustomFeatures(nn.Module):
 		rest = pulled(f.army_main)  # (the network's input and the views: the strongest army's hero as the main)
 		rest_prior = pulled(f.main) if self.main_on else rest  # (M: the logits' pulls by the new main)
 		gain = value * discount
+		prior_gain = self.far_travel_value(x, f, value) * discount if getattr(self, "far_travel_on", False) else gain  # (far_travel: the prior's logits only)
 		if "travel_stop" not in x:
 			return ft.value_logit(gain) + rest, self.other_grouped(x, ft.value_logit(gain) + rest_prior, contents, hidden), value, ft.value_logit(gain) + rest
 		stops, known = ft.travel_stops(x)
@@ -1617,7 +1687,9 @@ class CustomFeatures(nn.Module):
 			foes = tuple(t.index_select(0, decision) for t in ft.enemies(x, f.hero_strength))
 			towns = ft.town_night(x, f.hero_strength, manned, f.town_strength, f.town_stakes, decision, hero, foes, stops.reshape(b * HO, -1, 3), f.phi_total if self.town_night == 2 else None).reshape(b, HO, -1)
 			night = night + towns * known * self.night_weight()
-		return ft.value_logit(gain) + rest, self.other_grouped(x, self.loss_logit(gain + night, f.phi_total[:, None, None]) + rest_prior, contents, hidden), value, ft.value_logit(gain + night) + rest
+		if getattr(self, "far_town_on", False):  # (far_town, e5 for the user 2026-11-27 16:13: a far town's MOVE spends the night where TRAVEL's walk stops: its night, in gold, a hero and an area each)
+			f["travel_night"] = night  # [B, HO, A]
+		return ft.value_logit(gain) + rest, self.other_grouped(x, self.loss_logit(prior_gain + night, f.phi_total[:, None, None]) + rest_prior, contents, hidden), value, ft.value_logit(gain + night) + rest
 
 	def loss_logit(self, v, phi):
 		"""MOVE's and TRAVEL's logit prior of a net gold value v (switch loss_linear, e5 for the user 2026-11-27 04:45, the
@@ -1830,6 +1902,9 @@ class CustomFeatures(nn.Module):
 			torch.maximum(torch.log1p(count * self.fight_value[index]) * monster, torch.log1p(bank_power) * bank),
 			torch.maximum(torch.maximum(of(heroes_here, f.hero_strength), of(towns_here, f.town_strength)), of(armed_here, torch.log1p(f.armed_power))),
 		)
+		if getattr(self, "far_guard_on", False) and "far_guard" in f:  # (far_guard, e5 for the user 2026-11-28 10:09: a far entry onto a town not ours (ALPHA_MAP_FAR_TOWN's, 1-3 turns away) fights its garrison, its visitor and the strongest hero of its owner that can be home before we arrive, together)
+			far = pick("move_mask").bool() & (pick("w_turns") >= 1) & on_town
+			their_strength = torch.where(far, self.far_defence(f, decision, towns_here, heroes_here, pick("w_turns")), their_strength)
 		our_strength = ours(f.hero_strength)
 		ratio = (our_strength[:, None, None] - their_strength) * has_enemy  # log of ours / theirs
 		# What the fight takes from a rival: its hero's or garrison's army, and a town of its own (wandering monsters, banks
@@ -1843,6 +1918,11 @@ class CustomFeatures(nn.Module):
 		# The fight's expected return (gold): win it and gain its experience and the enemy's loss, minus what it costs
 		sharpness = ft.bounded(self.fight_sharpness, 0.5, 8.0, 4.0, CORRECTION_STEP)
 		loss, win = ft.expected_loss(ratio, has_enemy), ft.win_chance(ratio, sharpness)
+		measured = getattr(self, "fight_measured_on", False)
+		if measured:  # (fight_measured: a hero-less army as our battles measured it; an enemy hero and a town as before)
+			heroless = has_enemy & ~on_hero & ~on_town & ~bank & ~armed_here.any(dim=-1)  # (a bank's guards and a garrison as before: e5 07:22, the mask by kind; no garrison battle in the calibration)
+			loss = torch.where(heroless, ft.expected_loss_measured(ratio, has_enemy), loss)
+			win = torch.where(heroless, ft.win_chance_measured(ratio), win)
 		gain = their_gold * self.gain(self.enemy_value) + ft.experience_value(ours(x["h_exp"].clamp(min=0).float())[:, None, None], their_health, ours(f.level_gain)[:, None, None], self)
 		# What a lost battle takes besides the army: the hero's worth (a fresh one's HERO_BASE and what it has gained since)
 		# and the rest of a hire's price (a fresh hero's loss: a hire's 2,500, as before skills were priced)
@@ -1872,6 +1952,8 @@ class CustomFeatures(nn.Module):
 		unseen = guarded & ~ft.next_to_monster(monster)
 		unseen_ratio = ft.window_worst(ratio, monster, UNSEEN_GUARD_RATIO)
 		unseen_loss, unseen_win = ft.expected_loss(unseen_ratio, unseen), ft.win_chance(unseen_ratio, sharpness)
+		if measured:  # (an unseen guard is a monster: hero-less)
+			unseen_loss, unseen_win = ft.expected_loss_measured(unseen_ratio, unseen), ft.win_chance_measured(unseen_ratio)
 		fight_ratio = torch.where(unseen, unseen_ratio, fight_ratio)
 		fight = torch.where(unseen, ft.fight_return(unseen_win, unseen_loss, ours(f.hero_gold)[:, None, None], hero[:, None, None], 0.0), fight)
 		loss, win = torch.where(unseen, unseen_loss, loss), torch.where(unseen, unseen_win, win)
@@ -1929,6 +2011,7 @@ class CustomFeatures(nn.Module):
 		# The object is ours only if we win the fight in front of it (a bank's guards, a monster's zone, a town's garrison)
 		meeting = self.meeting_value(x, f, decision, heroes, on_tile, f.army_main)  # (the value the network reads: the strongest army's hero as the main)
 		value = object_gold * torch.where(fights, win, torch.ones_like(win)) + fight + explore * self.explore_gold() + meeting
+		parts = {"object": object_gold * torch.where(fights, win, torch.ones_like(win)), "fight": fight, "explore": explore * self.explore_gold(), "meeting": meeting}  # (readings only: tile_parts, e5 11-27 07:38)
 		meeting_shift = self.meeting_value(x, f, decision, heroes, on_tile, f.main, f.main_score) - meeting if self.main_on else None  # (M: MOVE's prior with the new main's GATHER and the exchange's receiver by own score)
 		# The value as gold a day (e5 for the user, 2026-11-15; features.move_rate), and over the hero's capital (its IRR:
 		# features.hero_capital): before the time discount and the danger below, model_v2's MOVE pair reads their four
@@ -1949,6 +2032,7 @@ class CustomFeatures(nn.Module):
 		)
 		discount = ft.movement_discount(days, ft.bounded(self.travel_exponent, 0.7, 2.0, 1.3, CORRECTION_STEP))
 		value = value * discount ** self.move_discount_power()
+		parts["discount"] = (discount ** self.move_discount_power()).expand_as(value)
 		if meeting_shift is not None:
 			meeting_shift = meeting_shift * discount ** self.move_discount_power()
 		# Danger: the enemy heroes we see, their reach to the tile x P(they beat this hero); what ending the move there
@@ -1964,6 +2048,7 @@ class CustomFeatures(nn.Module):
 		at_stake = (ours(f.hero_gold) + hero) * self.gain(self.danger_gain)
 		danger_value = (here[:, None, None] - danger) * at_stake[:, None, None]
 		value = value + danger_value
+		parts["danger_value"] = danger_value
 		# The night (2026-11-10): what ending the day there instead of where the hero stands changes in P(it is lost
 		# tonight) x what a lost battle takes, in gold like a pickup (night_weight: 1 at the start). In a town of ours the
 		# hero is not alone: an enemy must beat the town's defence with it (features.sheltered_danger), on the town's tile
@@ -1979,10 +2064,36 @@ class CustomFeatures(nn.Module):
 		stands_in = ((x["t_pos"][:, :TO].index_select(0, decision) == stand[:, None, :, 0, 0]).all(dim=-1) & own_towns.index_select(0, decision) & open_).float()  # [K, TO]
 		night_here = torch.where(stands_in.amax(dim=-1) > 0, (stands_in * sheltered).amax(dim=-1), here)
 		night_value = (night_here[:, None, None] - night) * ((ours(f.hero_gold) + hero) * self.night_weight())[:, None, None]
+		parts["night_own"] = night_value
+		parts["night_towns"] = torch.zeros_like(night_value)
 		if self.town_night:  # (and our towns' night: features.town_night, ALPHA_TOWN_NIGHT=1)
 			ends = torch.stack([tile_x, tile_y, tile_z], dim=-1).reshape(k, -1, 3)
 			towns = ft.town_night(x, f.hero_strength, manned, f.town_strength, f.town_stakes, decision, torch.remainder(heroes, HO), enemies, ends, f.phi_total if self.town_night == 2 else None, sortie=getattr(self, "town_sortie_on", False) and getattr(self, "loss_linear_on", False))
 			night_value = night_value + towns.reshape(k, W, W) * self.night_weight()
+			parts["night_towns"] = towns.reshape(k, W, W) * self.night_weight()
+		if getattr(self, "far_town_on", False) and "travel_night" in f:  # (far_town, e5 16:13: a MOVE onto the entrance of a town not ours 1-3 turns away (the client's ALPHA_MAP_FAR_TOWN mask) is priced at night where the hero stands tonight: TRAVEL's night for that hero and the tile's area, in place of the tile's own)
+			far = pick("move_mask").bool() & (pick("w_turns") >= 1) & on_town  # [K, W, W]
+			side = (2 * ft.block_side(x)).index_select(0, decision)[:, None, None]
+			row = torch.div(tile_y.clamp(min=0), side, rounding_mode="floor").clamp(max=c.TRAVEL_GRID - 1)
+			column = torch.div(tile_x.clamp(min=0), side, rounding_mode="floor").clamp(max=c.TRAVEL_GRID - 1)
+			area = ((tile_z.clamp(min=0, max=c.MAP_LEVELS - 1) * c.TRAVEL_GRID + row) * c.TRAVEL_GRID + column).long()  # [K, W, W] (features.area_index's)
+			tn = f["travel_night"].reshape(-1, f["travel_night"].shape[-1]).index_select(0, decision * HO + torch.remainder(heroes, HO))  # [K, A]
+			far_night = tn.gather(1, area.reshape(area.shape[0], -1)).reshape(area.shape)
+			far_night = torch.where(far_night < 0, FAR_NIGHTS * pick("w_turns").clamp(min=1).to(far_night.dtype) * far_night, far_night)  # (e5 16:33: a far MOVE of k turns is 2k nights away from home; a loss grows with the exposure, a gain is priced once)
+			night_view = night_value  # (e5 16:19: the views keep the old night on the far tiles: the arm changes the mask and the logits' night only)
+			night_value = torch.where(far, far_night, night_value)
+			parts["night_own"] = torch.where(far, far_night, parts["night_own"])
+			parts["night_towns"] = torch.where(far, torch.zeros_like(far_night), parts["night_towns"])
+		if getattr(self, "meet_no_night_on", False):  # (meet_no_night, b1 for e5 2026-11-28 12:17: a MOVE onto a tile where another hero of ours stands is a meeting: the mover stops short of it, on the tile before, and spends the night where that leaves it, not on the tile. Its night term (the danger there against where the mover stands) was a phantom: LS2F's 07r1 d49 and 10r0 d52, a hero on a gate's entrance with an enemy in reach, our hero on the exit across it, +17,718 and +4,979 gold for "ending the day" on the exit; the engine makes the meeting, the exchange ENDs, nothing changes, and the same pull picks it again (NO_EFFECT, 3 of LS2F's 3 failed actions). Such a tile's night is 0 here, the night of where the mover stands; the meeting's own term, the network's inputs and the views unchanged)
+			mover = torch.remainder(heroes, HO)
+			others = on_tile(x["h_pos"][:, :HO], ft.own_heroes(x)) & (torch.arange(HO, device=mover.device)[None, None, None, :] != mover[:, None, None, None])  # [K, W, W, HO]
+			# (v2, b1 12:5x after the K3/FIN1 replay: in a hero's own window the mover stops on the tile before ours and sleeps next to it, so that night is about the tile's: v1's 0 everywhere took a true penalty off meetings near enemies (own-window first meetings d8+ 0.171 -> 0.238 a decision). The phantom is only where the mover stops away from the tile: a further window's (past a gate or a monolith: it stops on the entrance) or a tile next to where it stands (it does not move))
+			further = (x["w_extra"][:, :HO].reshape(-1).index_select(0, windows) != 0)[:, None, None]  # [K, 1, 1]
+			beside = (tile_z == stand[:, 2]) & (torch.maximum((tile_x - stand[:, 0]).abs(), (tile_y - stand[:, 1]).abs()) <= 1)  # [K, W, W]
+			meet = others.any(dim=-1) & (further | beside)
+			night_value = torch.where(meet, torch.zeros_like(night_value), night_value)
+			parts["night_own"] = torch.where(meet, torch.zeros_like(parts["night_own"]), parts["night_own"])
+			parts["night_towns"] = torch.where(meet, torch.zeros_like(parts["night_towns"]), parts["night_towns"])
 		defend = (on_tile(x["t_pos"][:, :TO], own_towns).float() * f.town_danger.index_select(0, decision)[:, None, None, :]).amax(dim=-1)
 		move_left = pick("w_move_left")
 		left = (move_left.clamp(min=0).float() / ours(x["h_move_max"]).clamp(min=1).float()[:, None, None]).clamp(max=1) * (move_left >= 0)
@@ -2013,11 +2124,18 @@ class CustomFeatures(nn.Module):
 			fit = ft._fits_gold(xk, self, mover[:, None].expand(k, HO), torch.arange(HO, device=mover.device)[None, :].expand(k, HO), less_kept=True)  # [K, HO]
 			fit = fit * (torch.arange(HO, device=mover.device)[None, :] != mover[:, None])
 			fits = (on_tile(x["h_pos"][:, :HO], ft.own_heroes(x)).float() * fit[:, None, None, :]).amax(dim=-1)
-		rest_prior = rest_prior + ft.move_entry_terms(self, ours(f.hero_gold), of(on_tile(x["h_pos"][:, :HO], ft.own_heroes(x)), f.hero_gold[:, :HO]), pick("w_turns"), flags, ferry_weight * pulls[..., 2], fits)  # (the collector of MOVE's prior terms: 0 with their switches off)
+		entry_terms = ft.move_entry_terms(self, ours(f.hero_gold), of(on_tile(x["h_pos"][:, :HO], ft.own_heroes(x)), f.hero_gold[:, :HO]), pick("w_turns"), flags, ferry_weight * pulls[..., 2], fits)
+		parts["safety"] = -self.safety_weight() * hopeless * torch.ones_like(value)
+		parts["pulls"] = rest_prior - parts["safety"]
+		parts["entry_terms"] = entry_terms * torch.ones_like(value)
+		rest_prior = rest_prior + entry_terms  # (the collector of MOVE's prior terms: 0 with their switches off)
+		parts["meeting_shift"] = meeting_shift if meeting_shift is not None else torch.zeros_like(value)
 		prior = ft.value_logit(value) + rest  # (the network's input, as before the night term)
 		value_prior = value + meeting_shift if meeting_shift is not None else value
 		logits = self.loss_logit(value_prior - danger_value + night_value, f.phi_total.index_select(0, decision)[:, None, None]) + rest_prior  # (the MOVE prior's logits: tile_prior; loss_linear: a net loss charged linearly)
 		view = ft.value_logit(value - danger_value + night_value) + rest if self.main_on else logits  # (model_v2's views: tile_prior_view)
+		if getattr(self, "far_town_on", False) and "travel_night" in f:  # (far_town: the views as with the tile's own night)
+			view = ft.value_logit(value - danger_value + night_view) + rest if self.main_on else self.loss_logit(value_prior - danger_value + night_view, f.phi_total.index_select(0, decision)[:, None, None]) + rest_prior
 		# model_v2's MOVE features beside MOVE_FEATURES, relative so they keep their meaning on any map and day (the user,
 		# 2026-11-04): hopeless (above); the object as a share of our Φ (log(1 + 100 x share) / 3: 1% 0.23, 10% 0.8); where
 		# a fight starts, what losing it takes (the army, the hero, its replacement) and what winning it takes (the enemy's
@@ -2063,6 +2181,7 @@ class CustomFeatures(nn.Module):
 		)  # CELL_FEATURES
 		return {
 			"tile_value": value, "tile_prior": self.plain_grouped(x, logits, obj, fights, on_tile, ours_here, pick("move_mask"), fight, explore=explore, flags=flags), "tile_prior_raw": logits, "tile_prior_view": view, "tile_night": night, "tile_shift": logits - prior, "move_features": move, "cell_features": cells, "tile_object_gold": object_gold, "tile_fight_gold": fight, "tile_fight_ratio": fight_ratio, "tile_fights": fights.float(),
+			"tile_fight_win": win, "tile_fight_loss": loss, "tile_fight_behind": behind, "tile_parts": torch.stack([parts[n] for n in TILE_PARTS], dim=-1),  # (readings: the fight's parts as the prior prices them, e5 11-27 07:03)
 			"tile_stacks": (monster | guarded).float(),  # (a wandering monster or its zone: model_v2's battle head)
 			"move_strength": ft.strength_view(torch.cat([this_hero, main_army], dim=-1)), "move_relative": relative,  # (model_v2: MOVE_STRENGTH, MOVE_RELATIVE)
 			"move_rate": rate,  # (model_v2: the MOVE pair's gain-per-movement and IRR views, MOVE_RATE)

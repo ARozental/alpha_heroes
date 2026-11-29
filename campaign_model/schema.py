@@ -23,6 +23,11 @@ W, HD, O, R = c.WINDOW, c.N_HOLDERS, c.N_OPTIONS, c.N_RESOURCES
 MO, G, L, TG = c.MAP_OBJECTS, c.MAP_GRID, c.MAP_LEVELS, c.TRAVEL_GRID
 
 
+LS = c.LAST_SEEN
+# (schema 23) the h_* fields a listed hero not ours has (AlphaMapAI::encodeHeroes' InfoAboutHero branch), the last-seen rows' fields
+LS_FIELDS = ("owner", "type", "class", "pos", "primary", "mana", "mana_max", "luck", "morale", "army_creature", "army_count", "detailed")
+
+
 def _i(name, shape, doc, fill=0):
 	return TensorSpec(name, "int64", tuple(shape), fill, doc)
 
@@ -251,7 +256,16 @@ INPUTS = (
 	_m("hall_next", (TO, c.N_BUILDINGS), "each town of ours' hall chain target: the first of Town Hall, City Hall, Capitol not built, else (its prerequisites missing) the cheapest missing prerequisite, down to one that is allowed or short of resources (AlphaMapAI::hallNext, NK2's BuildAnalyzer walk)"),
 	_m("build_save", (TO, c.N_BUILDINGS), "a BUILD entry that is a save: the hall target short of resources that our market's trades cannot cover; choosing it builds nothing and the town buys nothing (BUILD, RECRUIT) for the rest of the day"),
 	_m("t_saving", (TO,), "this town of ours saved today (no BUILD or RECRUIT entries of it until tomorrow)"),
+	# Schema 23 (spec LS, e5 for the user 2026-11-28; the user's design of 11-24): the last-seen table of rival heroes. Each
+	# hero not ours that a decision lists overwrites its row with the raw fields of that sighting (as its h_* slot had them:
+	# quantity ids where not detailed) and the day; a row goes when the engine removes that hero (lost, dismissed) or its
+	# owner is out. A decision carries up to LAST_SEEN rows of heroes it does NOT list, most recently seen first. At the
+	# end, every fill 0 (an older record, a client without ALPHA_MAP_LAST_SEEN: no row)
+	_m("ls_present", (LS,), "a row: a rival hero seen before and not listed in this decision"),
+	_i("ls_age", (LS,), "game days since that sighting (0: seen earlier today, not listed now)"),
 )
+_H_SPECS = {s.name: s for s in INPUTS}
+INPUTS = INPUTS + tuple(TensorSpec("ls_" + name, _H_SPECS["h_" + name].dtype, (LS,) + _H_SPECS["h_" + name].shape[1:], 0, f"its h_{name} at that sighting") for name in LS_FIELDS)
 
 
 def _o(name, shape, doc):

@@ -264,3 +264,37 @@ def test_a_narrow_record_widens_back_exactly_and_every_reader_gives_the_wide_row
 	found = narrow_misses(wide.inputs)
 	assert list(found) == ["g_day"] and found["g_day"][1] == 100000 and found["g_day"][3] < 100000
 	assert narrow_misses(rows[0].inputs) == {} and narrow_misses(narrow[0].inputs) == {}
+
+
+def test_a_schema_22_narrow_row_reads_as_its_inputs_with_no_last_seen_row():
+	"""(schema 23, b1 2026-11-28) a narrow NK2 row made before the ls_* (it ends where ls_present starts) decodes, on the CPU and the
+	card path, to the inputs it was made from, with every ls_* at 0 (checked on the run's own schema-22 nk2_heldout rows too)."""
+	from types import SimpleNamespace
+
+	import torch
+
+	from campaign_model.records import NARROW_SHORT_RECORDS, NARROW_TAG, _NARROW_AT, _STARTS, decode_wire_narrow, inputs_on_device, narrow_row
+
+	from campaign_model.schema import empty_inputs
+
+	x = empty_inputs(2)  # (the fills, then a few values as a game has them; random_inputs' do not fit the narrow types)
+	x["g_day"][:] = [3, 17]
+	x["h_present"][:, [0, 9]] = True
+	x["h_owner"][:, 9] = c.OWNER_SELF + 1
+	x["h_pos"][:, 9] = [12, 20, 0]
+	x["h_army_creature"][:, 9, 0] = 13
+	x["h_army_count"][:, 9, 0] = 4
+	x["t_present"][:, 1] = True
+	rows = []
+	for b in range(2):
+		wide = b"".join(np.ascontiguousarray(x[name][b].astype(wire)).tobytes() for name, _, wire, _, _ in IN_LAYOUT)
+		narrow = narrow_row(np.frombuffer(wide, dtype=np.uint8))
+		assert narrow is not None
+		cut = narrow[: _NARROW_AT["ls_present"][0]]
+		assert len(cut) in NARROW_SHORT_RECORDS and len(wide) - len(narrow) != 0 and _STARTS["ls_present"] < len(wide)
+		rows.append(SimpleNamespace(inputs=NARROW_TAG + zlib.compress(cut)))
+	cpu = decode_inputs(rows)
+	card = inputs_on_device(torch.from_numpy(decode_wire_narrow(rows)))
+	for name in x:
+		assert np.array_equal(cpu[name], x[name].astype(cpu[name].dtype)), name
+		assert np.array_equal(card[name].numpy(), x[name].astype(cpu[name].dtype)), name
