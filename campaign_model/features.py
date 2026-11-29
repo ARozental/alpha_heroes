@@ -9,6 +9,7 @@ value_logit maps gold to a logit for the fixed priors. The game's rules used her
 is the hit points of the creatures killed, +500 for beating a hero or taking a town (BattleResultProcessor.cpp).
 """
 import math
+import os
 
 import torch
 from torch.nn import functional as F
@@ -139,6 +140,125 @@ def hero_strength(primary, power):
 	getTotalStrength); for a town's garrison, power alone (primary 0)."""
 	p = primary.clamp(min=0).float()
 	return torch.log1p(power) + 0.5 * torch.log((1 + 0.05 * p[..., 0]) * (1 + 0.05 * p[..., 1]))
+
+
+LS_DAYS, LS_REACH, GUARD_TURNS = 7, 16, 15  # (far_guard, e5 for the user 2026-11-28 10:09: a rival hero defends its town if it can be home before we arrive: a listed one (age 0) or a last-seen row at most LS_DAYS days old, within LS_REACH tiles (about a window radius, a day's walk) x (its age + our turns to the town); our turns counted up to GUARD_TURNS)
+
+
+def last_seen_strength(x, t):
+	"""(far_guard) each last-seen row's log strength [B, LAST_SEEN] (schema 23's ls_*), as a listed rival hero's: its army
+	as seen (army: quantity ids where not detailed) and its attack and defense (hero_strength)."""
+	return hero_strength(x["ls_primary"], army(x["ls_army_creature"], x["ls_army_count"], x["ls_detailed"], t)[1])
+
+
+def _feature_guard_turns(x, pos, owner, present, age):
+	"""(far_guard) the fewest turns [B, T, N] we may take to a town before rival hero n (its owner's, on its level) could
+	be there: ceil(its tiles away / LS_REACH) - its age, at least 0; GUARD_TURNS + 1 where it can never count."""
+	tiles = (x["t_pos"][:, :, None, :2] - pos[:, None, :, :2]).abs().amax(dim=-1)
+	need = (torch.div(tiles + LS_REACH - 1, LS_REACH, rounding_mode="floor") - age[:, None, :]).clamp(min=0)
+	ok = present[:, None, :] & (owner[:, None, :] == x["t_owner"][:, :, None]) & (x["t_pos"][:, :, None, 2] == pos[:, None, :, 2])
+	return torch.where(ok, need, torch.full_like(need, GUARD_TURNS + 1))
+
+
+def _feature_guard_by_turns(turns, power):
+	"""(far_guard) the strongest guard [B, T, GUARD_TURNS + 1] at each of our turns 0..GUARD_TURNS: the largest power
+	(exp of a log strength) of the heroes whose turns [B, T, N] are at most that; 0 none."""
+	steps = torch.arange(GUARD_TURNS + 1, device=turns.device)
+	able = turns.unsqueeze(-1) <= steps  # [B, T, N, S]
+	return (able.float() * power[:, None, :, None]).amax(dim=2)
+
+
+GUARD_STEEP_REACH = float(os.environ.get("ALPHA_GUARD_STEEP_REACH", "") or 4.0)  # (spec LW step 2: the readiness sigmoid's steepness a turn; fixed)
+GUARD_STEEP_MEMORY = float(os.environ.get("ALPHA_GUARD_STEEP_MEMORY", "") or 2.0)  # (spec LW step 2: the memory sigmoid's steepness a day; fixed)
+
+
+def _feature_guard_ready(x, pos, owner, present, age, reach):
+	"""(far_guard, spec LW step 2) each rival hero's readiness [B, T, N, GUARD_TURNS + 1] to be home by our turn k:
+	sigmoid(GUARD_STEEP_REACH x (k + age - (tiles - 0.5) / reach)), the hard rule's ceil(tiles / reach) - age <= k made smooth
+	(tiles are whole: its edge between tiles = reach x n, in, and reach x n + 1, out); 0 where it can never count (another
+	owner, another level, absent). reach: tiles a turn, a tensor (the model's guard_reach)."""
+	tiles = (x["t_pos"][:, :, None, :2] - pos[:, None, :, :2]).abs().amax(dim=-1).float()
+	ok = present[:, None, :] & (owner[:, None, :] == x["t_owner"][:, :, None]) & (x["t_pos"][:, :, None, 2] == pos[:, None, :, 2])
+	steps = torch.arange(GUARD_TURNS + 1, device=tiles.device, dtype=tiles.dtype)
+	ready = torch.sigmoid(GUARD_STEEP_REACH * (steps + age.float()[:, None, :, None] - (tiles[..., None] - 0.5) / reach))
+	return ready * ok[..., None]
+
+
+def guard_memory_weight(age, present, memory):
+	"""(far_guard, spec LW step 2) a last-seen row's weight [B, LAST_SEEN]: sigmoid(GUARD_STEEP_MEMORY x (memory + 0.5 - age)),
+	the hard rule's age <= LS_DAYS made smooth (ages are whole days: its edge between memory, in, and memory + 1, out);
+	0 for an empty row. memory: days, a tensor (the model's guard_memory)."""
+	return torch.sigmoid(GUARD_STEEP_MEMORY * (memory + 0.5 - age.float())) * present
+
+
+def _feature_owner_unseen(x):
+	"""(far_guard) [B, T]: a rival's town whose owner has no hero listed now and none in a last-seen row of at most LS_DAYS
+	days: that rival's army is unknown."""
+	owner = x["t_owner"][:, :, None]
+	listed = (x["h_present"][:, None, :] & (x["h_owner"][:, None, :] == owner)).any(dim=-1)
+	seen = (x["ls_present"][:, None, :] & (x["ls_age"][:, None, :] <= LS_DAYS) & (x["ls_owner"][:, None, :] == owner)).any(dim=-1)
+	rival = x["t_present"] & (x["t_owner"] != c.OWNER_NONE) & (x["t_owner"] != c.OWNER_SELF)
+	return rival & ~listed & ~seen
+
+
+def _feature_visitor_is_garrison(x):
+	"""(far_guard) [B, H]: a rival hero on a town's tile whose army as seen is exactly that town's garrison as seen (a hero
+	in the town: VCMI shows its army as the town's), so the two are one army, counted once."""
+	on = (x["h_pos"][:, :, None, :] == x["t_pos"][:, None, :, :]).all(dim=-1) & x["t_present"][:, None, :]  # [B, H, T]
+	same = (x["h_army_creature"][:, :, None, :] == x["t_garrison_creature"][:, None, :, :]).all(dim=-1) & (x["h_army_count"][:, :, None, :] == x["t_garrison_count"][:, None, :, :]).all(dim=-1)
+	stacked = (x["t_garrison_creature"] >= 0).any(dim=-1)[:, None, :]
+	return (on & same & stacked).any(dim=-1) & x["h_present"]
+
+
+def _feature_far_entry(x):
+	"""(far_travel) [B, HO, T]: hero slot q of ours has a far MOVE entry onto town t this decision (the town's tile in its own
+	window, legal, w_turns >= 1: ALPHA_MAP_FAR_TOWN's)."""
+	hp, tp = x["h_pos"][:, :HO, None, :], x["t_pos"][:, None, :, :]
+	row, column = tp[..., 1] - hp[..., 1] + c.WINDOW_RADIUS, tp[..., 0] - hp[..., 0] + c.WINDOW_RADIUS  # [B, HO, T]
+	inside = (row >= 0) & (row < c.WINDOW) & (column >= 0) & (column < c.WINDOW) & (tp[..., 2] == hp[..., 2]) & (x["w_extra"][:, :HO, None] == 0) & x["h_present"][:, :HO, None]
+	flat = (row.clamp(0, c.WINDOW - 1) * c.WINDOW + column.clamp(0, c.WINDOW - 1)).reshape(row.shape[0], HO, -1)
+	legal = x["move_mask"][:, :HO].reshape(row.shape[0], HO, -1).gather(2, flat).reshape(row.shape).bool()
+	far = x["w_turns"][:, :HO].reshape(row.shape[0], HO, -1).gather(2, flat).reshape(row.shape) >= 1
+	return inside & legal & far & x["t_present"][:, None, :]
+
+
+def far_guard(x, listed_strength, seen_strength, our_strength, unseen_scale=1.0, reach=None, memory=None):
+	"""(far_guard) each town's guard [B, T, GUARD_TURNS + 1] as a power (exp of a log strength; 0 none), by our turns to
+	it: the strongest hero of its owner that can be home before we arrive, among today's listed heroes not on its tile (its
+	visitor, counted apart) and the last-seen rows at most LS_DAYS old (_feature_guard_turns); where that owner has no hero
+	seen in LS_DAYS days, our own strongest hero's power at every turn (the rival taken as our equal until seen).
+	listed_strength [B, H], seen_strength [B, LAST_SEEN] log strengths; our_strength [B] our strongest hero's; unseen_scale (spec LW:
+	the model's unseen_guard_weight, 1 the rule as it was) times that power in the unknown branch. reach and memory (spec LW
+	step 2: the model's guard_reach and guard_memory, tensors): the smooth rule, the guard at our turn k the largest power x
+	readiness (x a row's memory weight), the owner unseen as 1 - the largest weight among its listed heroes (1) and rows,
+	the unknown branch mixed by it; None: the hard rule as it was."""
+	if reach is not None:
+		return _far_guard_smooth(x, listed_strength, seen_strength, our_strength, unseen_scale, reach, memory)
+	off_tile = ~(x["t_pos"][:, :, None, :] == x["h_pos"][:, None, :, :]).all(dim=-1)
+	listed_present = x["h_present"] & (x["h_owner"] != c.OWNER_SELF)
+	listed = torch.where(off_tile, _feature_guard_turns(x, x["h_pos"], x["h_owner"], listed_present, torch.zeros_like(x["h_owner"])), GUARD_TURNS + 1)
+	seen = _feature_guard_turns(x, x["ls_pos"], x["ls_owner"], x["ls_present"] & (x["ls_age"] <= LS_DAYS), x["ls_age"])
+	guard = torch.maximum(_feature_guard_by_turns(listed, torch.exp(listed_strength.float())), _feature_guard_by_turns(seen, torch.exp(seen_strength.float())))
+	unknown = _feature_owner_unseen(x)[..., None]
+	rival = (x["t_present"] & (x["t_owner"] != c.OWNER_NONE) & (x["t_owner"] != c.OWNER_SELF))[..., None]
+	return torch.where(unknown, (torch.exp(our_strength.float()) * unseen_scale)[:, None, None].expand_as(guard), guard) * rival
+
+
+def _far_guard_smooth(x, listed_strength, seen_strength, our_strength, unseen_scale, reach, memory):
+	"""(spec LW step 2) far_guard by the smooth readiness and memory: see far_guard."""
+	off_tile = ~(x["t_pos"][:, :, None, :] == x["h_pos"][:, None, :, :]).all(dim=-1)  # [B, T, H]
+	listed_present = x["h_present"] & (x["h_owner"] != c.OWNER_SELF)
+	ready_listed = _feature_guard_ready(x, x["h_pos"], x["h_owner"], listed_present, torch.zeros_like(x["h_owner"]), reach) * off_tile[..., None]
+	weight = guard_memory_weight(x["ls_age"], x["ls_present"], memory)  # [B, LS]
+	ready_seen = _feature_guard_ready(x, x["ls_pos"], x["ls_owner"], x["ls_present"], x["ls_age"], reach) * weight[:, None, :, None]
+	guard = torch.maximum((ready_listed * torch.exp(listed_strength.float())[:, None, :, None]).amax(dim=2), (ready_seen * torch.exp(seen_strength.float())[:, None, :, None]).amax(dim=2))
+	owner = x["t_owner"][:, :, None]
+	listed = (x["h_present"][:, None, :] & (x["h_owner"][:, None, :] == owner)).any(dim=-1).float()
+	seen = (weight[:, None, :] * (x["ls_owner"][:, None, :] == owner)).amax(dim=-1)
+	rival = (x["t_present"] & (x["t_owner"] != c.OWNER_NONE) & (x["t_owner"] != c.OWNER_SELF)).float()
+	unseen = ((1.0 - torch.maximum(listed, seen)) * rival)[..., None]  # [B, T, 1]
+	ours = (torch.exp(our_strength.float()) * unseen_scale)[:, None, None]
+	return (unseen * ours + (1.0 - unseen) * guard) * rival[..., None]
 
 
 # ---- a fight's strength, several ways (the user, 2026-11-04: estimates that agree are easier to act on) ----
@@ -846,6 +966,30 @@ def expected_loss(ratio, has_enemy):
 def win_chance(ratio, sharpness):
 	"""P(we win) from the log-ratio of the strengths (ours / theirs): 1/2 when even."""
 	return torch.sigmoid(sharpness * ratio)
+
+
+# fight_measured (e5 for the user, 2026-11-27 06:28): against a HERO-LESS army (wandering monsters, a guard, a bank, a
+# garrison) P(win) and a won fight's loss share as our own battles measured them (b1_work/armygap/calfight.py: the battles
+# we started, matched to the MOVE's entry, in the prior's own ratio): win = sigmoid(a + b ratio), loss = min(1, c exp(-d ratio)).
+# ALPHA_FIGHT_MEASURED "a,b,c,d" overrides (a replay's); an enemy hero and a town as before
+# (calfight 2026-11-27 07:28, 682 battles of every arm's full records vs NK2: P(win) from the battles the old prior gave under
+# 0.6 (n 40: a 1.311, b 3.274, a little under the pooled 1.547 / 4.211; e5's rule: the lower curve), the loss share pooled (655 won)
+FIGHT_MEASURED = (1.311, 3.274, 0.308, 1.000)
+
+
+def fight_measured_constants():
+	value = os.environ.get("ALPHA_FIGHT_MEASURED")
+	return tuple(float(v) for v in value.split(",")) if value else FIGHT_MEASURED
+
+
+def win_chance_measured(ratio):
+	a, b, _, _ = fight_measured_constants()
+	return torch.sigmoid(a + b * ratio)
+
+
+def expected_loss_measured(ratio, has_enemy):
+	_, _, cc, d = fight_measured_constants()
+	return has_enemy * torch.minimum(torch.clamp(cc * torch.exp(-d * ratio), max=1.0), torch.exp(-2 * torch.relu(ratio)))  # (never above the old formula: e5 07:38, an easy fight not priced worse than before)
 
 
 def town_take_chance(x, hero_strength, town_strength, sharpness, areas):

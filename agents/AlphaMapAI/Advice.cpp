@@ -20,6 +20,7 @@
 #include "lib/mapObjects/CGTownInstance.h"
 #endif
 #endif
+#include "lib/mapObjects/CGObjectInstance.h" // (objectRemoved's last-seen hook reads obj->ID: the recorder target builds without ALPHA_MAP_NK2_ADVICE, so the includes above are not there)
 
 #include <chrono>
 #include <set>
@@ -777,8 +778,12 @@ std::string AlphaMapAI::adviceJson() const
 #define ALPHA_ADVISE(call)
 #endif
 
+void lastSeenForget(const AlphaMapAI * ai, ObjectInstanceID hero); // (Encoder.cpp, ALPHA_MAP_LAST_SEEN's table)
+
 void AlphaMapAI::objectRemoved(const CGObjectInstance * obj, const PlayerColor & initiator)
 {
+	if(obj && obj->ID == Obj::HERO) // (spec LS: a rival hero that lost a battle and left the map, or was dismissed: its last-seen row goes)
+		lastSeenForget(this, obj->id);
 	ALPHA_ADVISE(objectRemoved(obj, initiator))
 }
 

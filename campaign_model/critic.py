@@ -130,7 +130,7 @@ class FreeHead(nn.Module):
 		}
 
 
-POLICY_ONLY_SCALARS = ("hall_bonus", "save_day_cost", "force_loss", "recruit_idle", "stronger_take", "bring_gain", "delay_gain", "chain_hire_gain", "chain_out_gain", "opening_gain", "pause_share")  # (batch 2, 2026-11-23: CustomFeatures' scalars only the policy's decide reads; recruit_idle: arm A, 18:1x)
+POLICY_ONLY_SCALARS = ("hall_bonus", "save_day_cost", "force_loss", "recruit_idle", "stronger_take", "bring_gain", "delay_gain", "chain_hire_gain", "chain_out_gain", "opening_gain", "pause_share", "far_town_gain", "far_nights", "unseen_guard", "guard_reach", "guard_memory")  # (batch 2, 2026-11-23: CustomFeatures' scalars only the policy's decide reads; recruit_idle: arm A, 18:1x; spec LW's five, e5 2026-11-28 23:3x: read only under the far_town / far_guard / far_travel switches, which the critic's body never has; without them here joint10c's resume died in load_critic, "missing body.features.far_nights ...")
 
 
 class Critic(nn.Module):

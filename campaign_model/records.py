@@ -236,8 +236,11 @@ def decode_wire_narrow(decisions, out=None):
 	for i, d in enumerate(decisions):
 		if d.inputs[:2] != NARROW_TAG:
 			raise ValueError("decode_wire_narrow: a wide record")
-		if inflate(d.inputs[2:], out[i], address + i * NARROW_BYTES) != NARROW_BYTES:
-			raise ValueError("a narrow record of another length")
+		n = inflate(d.inputs[2:], out[i], address + i * NARROW_BYTES)
+		if n != NARROW_BYTES:
+			if n not in NARROW_SHORT_RECORDS:
+				raise ValueError("a narrow record of another length")
+			out[i, n:] = 0  # (a narrow row of an older schema: zeros where it ends, NARROW_SHORT_RECORDS)
 	return out
 
 
@@ -286,7 +289,7 @@ def _libz():
 # Records made before inputs were added at the end (schema 10: mem; schema 11: the question's guards and armed objects,
 # from o_battle on) end where those start: decoded with zeros there, which each of them reads as none (no memory, no
 # guard, no battle, no armed object)
-TAIL_STARTS = ("mem", "o_battle", "artifact_mask", "multi_mask", "x_take_creature", "army_slot_mask", "w_extra", "travel_stop", "w_arrive_left", "g_days_no_town", "x_pair_today", "hall_next")  # (schema 20's from g_days_no_town: a record of 19 reads as owning a town, nothing known empty; schema 21's from x_pair_today: a record of 20 reads as no exchange today)
+TAIL_STARTS = ("mem", "o_battle", "artifact_mask", "multi_mask", "x_take_creature", "army_slot_mask", "w_extra", "travel_stop", "w_arrive_left", "g_days_no_town", "x_pair_today", "hall_next", "ls_present")  # (schema 23 from ls_present: a record of 22 reads as no last-seen row)  # (schema 20's from g_days_no_town: a record of 19 reads as owning a town, nothing known empty; schema 21's from x_pair_today: a record of 20 reads as no exchange today)
 _STARTS = {entry[0]: sum(e[-1] for e in IN_LAYOUT[:i]) for i, entry in enumerate(IN_LAYOUT)}
 SHORT_RECORDS = frozenset(_STARTS[name] for name in TAIL_STARTS if name in _STARTS)  # the byte lengths of older records
 MEM_BYTES = IN_BYTES - _STARTS["mem"]  # what a record of schema 9 (before the memory) lacks
@@ -386,7 +389,10 @@ def narrow_row(wide):
 
 
 def wide_row(narrow):
-	"""Narrow bytes (narrow_row's) as the wide row's bytes, exactly."""
+	"""Narrow bytes (narrow_row's) as the wide row's bytes, exactly (a narrow row of an older schema given zeros where it ends:
+	NARROW_SHORT_RECORDS)."""
+	if len(narrow) in NARROW_SHORT_RECORDS:
+		narrow = bytes(narrow) + bytes(NARROW_BYTES - len(narrow))
 	parts, offset = [], 0
 	for name, shape, nd, dtype, nbytes, base, wire in NARROW_LAYOUT:
 		values = np.frombuffer(narrow[offset : offset + nbytes], dtype=nd)
@@ -471,6 +477,11 @@ def heroes_in(decoded):
 
 _WIRE_AT = {entry[0]: (offset, entry) for entry, offset in zip(IN_LAYOUT, itertools.accumulate((entry[-1] for entry in IN_LAYOUT), initial=0))}
 _NARROW_AT = {entry[0]: (offset, entry) for entry, offset in zip(NARROW_LAYOUT, itertools.accumulate((entry[4] for entry in NARROW_LAYOUT), initial=0))}
+# Narrow rows made before inputs were added at the end (narrow rows began at schema 19's tail; schema 23's ls_* from ls_present)
+# end where those start: their tensors there have no narrow type (base 0), so zero bytes read as zero values, every fill there
+# (a schema-22 NK2 record: no last-seen row). The narrow byte lengths of older narrow rows
+NARROW_SHORT_RECORDS = frozenset(_NARROW_AT[name][0] for name in ("ls_present",))
+assert all(_NARROW_AT[e[0]][1][5] == 0 and _NARROW_AT[e[0]][1][2] == _NARROW_AT[e[0]][1][6] for e in NARROW_LAYOUT[[n for n, *_ in NARROW_LAYOUT].index("ls_present"):]), "a tail tensor with a narrow type: zero bytes would not read as 0"
 
 
 def inputs_on_device(wire):

@@ -126,9 +126,12 @@ AlphaMapAI::AlphaMapAI()
 {
 }
 
+void lastSeenRelease(const AlphaMapAI * ai); // (Encoder.cpp, ALPHA_MAP_LAST_SEEN's table)
+
 AlphaMapAI::~AlphaMapAI()
 {
 	finish();
+	lastSeenRelease(this);
 }
 
 std::string AlphaMapAI::getBattleAIName() const
