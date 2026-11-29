@@ -837,7 +837,42 @@ def shelter_open(x, decision, hero):
 	return (garrison == me) | ((garrison < 0) & ((visitor < 0) | (visitor == me)))
 
 
-def town_night(x, hero_strength, manned, unmanned, stakes, decision, hero, foes, pos, last=None, sortie=False):
+DAY_RETURN_MARGIN = 1.15  # (day_return: the way back priced as the way out plus the way from here to the town, 15% for terrain asymmetry)
+DAY_RETURN_STEP = 150.0  # (day_return, e5 11:06: a step costs by one end's terrain, so the walk reversed can cost up to a tile's difference more, whatever its length: a flat step on every tile but the town's own)
+
+
+def town_return(x, decision, hero, extra, left, turns, tile_x, tile_y, tile_z):
+	"""(switch day_return, e5 for the user 2026-11-27 10:51: the rivals do not move during our turn, so a town is exposed only
+	where the hero stands at END, and town_night priced every step out of a town as the day's end) [K, W, W, OWN_TOWNS] whether
+	the hero (K windows: decision [K], hero [K] its slot, extra [K] the window's w_extra) could still be inside town T tonight
+	after a MOVE onto the tile: the tile reached today (w_turns 0, w_move_left >= 0), the window its own (w_extra 0; a further
+	window never), T's tile in that window reached today too, shelter_open for T, T ours, and w_move_left there >=
+	DAY_RETURN_MARGIN x ((h_move - left there) + (h_move - left at T's tile)) + DAY_RETURN_STEP (on every tile but T's own).
+	left, turns, tile_x/y/z: [K, W, W]."""
+	to = c.OWN_TOWNS
+	tpos = x["t_pos"][:, :to].index_select(0, decision)  # [K, TO, 3]
+	at = (tile_x.unsqueeze(-1) == tpos[:, None, None, :, 0]) & (tile_y.unsqueeze(-1) == tpos[:, None, None, :, 1]) & (tile_z.unsqueeze(-1) == tpos[:, None, None, :, 2])  # [K, W, W, TO]
+	today = (turns == 0) & (left >= 0)  # [K, W, W]
+	lf = left.float()
+	town_left = torch.where(at & today.unsqueeze(-1), lf.unsqueeze(-1), torch.full_like(at, -1.0, dtype=lf.dtype)).amax(dim=(1, 2))  # [K, TO] (-1: not reached today in this window)
+	h_move = x["h_move"][:, :HO].index_select(0, decision).gather(1, hero[:, None]).float()  # [K, 1]
+	back = DAY_RETURN_MARGIN * ((h_move[:, :, None] - lf).unsqueeze(-1) + (h_move - town_left)[:, None, None, :]) + DAY_RETURN_STEP * (~at).to(lf.dtype)  # [K, W, W, TO]
+	town_ok = (town_left >= 0) & shelter_open(x, decision, hero) & own_towns(x).index_select(0, decision) & (extra == 0)[:, None]  # [K, TO]
+	return today.unsqueeze(-1) & (lf.unsqueeze(-1) >= back) & town_ok[:, None, None, :]
+
+
+def _feature_town_stronger_rival(x, hero_strength, decision, hero, foes):
+	"""(switch return_unthreatened, e5 for the user 2026-11-29: "if we are actively hiding from a stronger enemy that's ok")
+	[K, OWN_TOWNS]: a listed rival hero of town_night's own set (foes: enemies() per K) on town T's level within DANGER_RANGE
+	of it (reach() >= 1/2, the charge's own reach) whose log strength (hero_strength [B, H]) is above hero `hero`'s [K] of
+	decision [K]. day_return's way back is not offered for such a town: the hero hides as before."""
+	tpos = x["t_pos"][:, :c.OWN_TOWNS].index_select(0, decision)  # [K, TO, 3]
+	near, theirs = reach(foes, tpos[..., 0], tpos[..., 1], tpos[..., 2])  # [K, TO, E], [K, 1, E]
+	mine = hero_strength.index_select(0, decision).gather(1, hero[:, None])  # [K, 1]
+	return ((near >= 0.5) & (theirs > mine.unsqueeze(-1))).any(dim=-1)
+
+
+def town_night(x, hero_strength, manned, unmanned, stakes, decision, hero, foes, pos, last=None, sortie=False, feasible=None):
 	"""What a hero of ours ending its day at pos [K, N, 3] (K: its decision, decision [K], and slot, hero [K]; foes enemies()
 	of the decisions) changes in our towns' expected loss tonight [K, N] (gold; above 0 it lowers it): over our towns,
 	(P(taken) as they stand - P(taken) after) x town_stakes, P the reach of the enemy heroes we see x P(it beats the
@@ -868,6 +903,8 @@ def town_night(x, hero_strength, manned, unmanned, stakes, decision, hero, foes,
 	inside = (visiting == me) | (garrisoned == me)
 	p_now = torch.where(inside, p_with, p_without)
 	after = (pos.unsqueeze(2) == tpos.unsqueeze(1)).all(dim=-1) & shelter_open(x, decision, hero).unsqueeze(1)  # [K, N, TO]
+	if feasible is not None:  # (day_return: a tile it can walk back from tonight leaves the town as with it inside: town_return [K, N, TO])
+		after = after | feasible
 	p_after = torch.where(after, p_with.unsqueeze(1), p_without.unsqueeze(1))
 	if sortie:  # (town_sortie, e5 for the user 2026-11-27 05:19: an entry onto a listed foe's tile attacks it, and a win removes it: P(taken) after it w x the max over the other foes + (1 - w) x as before, w = sigmoid(2 x (our log strength - its)); the town's term charged the attack as leaving the town)
 		q = near * torch.sigmoid(2 * (theirs - without.unsqueeze(-1)))  # [K, TO, E]
@@ -2998,6 +3035,23 @@ def town_plan_move(x, t, known):
 		return grid[:, : W * W].reshape(b, HO, W, W)
 
 	exempt = onto_window(tpos, slot_savior_cost, True)  # (its entry onto the town it saves keeps its gain)
+	if getattr(t, "day_return_on", False):  # (day_return: and its tiles it can walk back to that town from tonight, town_return; ported onto the lean window grids 2026-11-29)
+		cols = torch.arange(W, device=centre.device)
+		tx = (centre[..., 0, None] + cols - R)[:, :, None, :]  # [B, slot, 1, W]
+		ty = (centre[..., 1, None] + cols - R)[:, :, :, None]  # [B, slot, W, 1]
+		tz = centre[..., 2, None, None].expand(-1, -1, W, W)
+		feasible = town_return(
+			x, torch.arange(b, device=centre.device).repeat_interleave(HO), slot_hero.reshape(-1), ext.reshape(-1),
+			x["w_move_left"][:, :HO].reshape(b * HO, W, W), x["w_turns"][:, :HO].reshape(b * HO, W, W),
+			tx.expand(-1, -1, W, -1).reshape(b * HO, W, W), ty.expand(-1, -1, -1, W).reshape(b * HO, W, W), tz.reshape(b * HO, W, W),
+		).reshape(b, HO, W, W, TO)
+		at = (tx.expand(-1, -1, W, -1).unsqueeze(-1) == tpos[:, None, None, None, :, 0]) & (ty.expand(-1, -1, -1, W).unsqueeze(-1) == tpos[:, None, None, None, :, 1]) & (tz.unsqueeze(-1) == tpos[:, None, None, None, :, 2])  # [B, slot, W, W, TO]
+		if getattr(t, "return_unthreatened_on", False):  # (return_unthreatened: no way back for a town a stronger listed rival is near)
+			decision = torch.arange(b, device=centre.device).repeat_interleave(HO)
+			foes = tuple(v.index_select(0, decision) for v in enemies(x, known.hero_strength))
+			stronger = _feature_town_stronger_rival(x, known.hero_strength, decision, slot_hero.reshape(-1), foes).reshape(b, HO, TO)
+			feasible = feasible & ~stronger[:, :, None, None, :]
+		exempt = exempt + ((feasible & ~at).to(slot_savior_cost.dtype) * slot_savior_cost[:, :, None, None, :]).sum(dim=-1)  # (as the original's (at | feasible) x cost)
 	gate_cost = onto_window(tpos, slot_gate, True)
 	sortie = 0.0
 	if getattr(t, "town_sortie_on", False):  # (town_sortie, e5 05:19: the savior's entry onto a listed foe's tile pays unit x max(p_e - p_with(S), 0) x stake in place of unit x need x stake, p_e = w x p_now without that foe + (1 - w) x p_now)
