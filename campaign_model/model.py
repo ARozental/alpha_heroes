@@ -1683,15 +1683,17 @@ class CustomFeatures(nn.Module):
 		it, x the class's correction class_gain) x usable by this hero (features._feature_object_usable: MOVE's gate) x P(win)
 		where it is guarded, + the fight's return there, by the same functions and weights as MOVE's: a bank's guards
 		(bank_guards), the wandering monster whose zone holds the entrance (features._feature_zone_guard; flagged with none
-		seen: UNSEEN_GUARD_RATIO, as MOVE's unseen guard), its garrison or revealed guards (a_*). Towns, heroes and monsters
+		seen: the worst monster seen in the WINDOW x WINDOW around the entrance, else UNSEEN_GUARD_RATIO, as MOVE's unseen guard
+		with no gain), the first TV_OBJECTS listed objects, its garrison or revealed guards (a_*). Towns, heroes and monsters
 		add nothing here (B2's take-a-town and far_travel price towns)."""
+		x = ft.tv_objects(x)  # (the first TV_OBJECTS listed objects: a fixed shape)
 		obj, subtype = x["m_object"], x["m_subtype"]
 		kind = ft.object_classes(x)
 		worth = self.object_gold(obj, subtype) * self.gain(self.class_gain)[kind.clamp(min=0)] * (kind >= 0)  # [B, MO]
 		usable = ft._feature_object_usable(x)  # [B, HO, MO]
 		bank_power, bank_health = self.bank_guards(obj, subtype)
 		bank = bank_power > 0
-		zone_power, zone_health = ft._feature_zone_guard(x, self)
+		zone_power, zone_health, around = ft._feature_zone_guard(x, self)
 		zone = ft.bit(x["m_flags"], c.OBJECT_GUARDED) & (obj >= 0)
 		unseen = zone & (zone_power <= 0) & ~bank
 		armed_power, armed_health = ft._feature_armed_object(x, f.armed_power, f.armed_health)
@@ -1699,7 +1701,8 @@ class CustomFeatures(nn.Module):
 		fights = bank | zone | armed
 		theirs = torch.maximum(torch.maximum(torch.log1p(bank_power) * bank, torch.log1p(zone_power) * zone), torch.log1p(armed_power) * armed)  # [B, MO]
 		ratio = f.hero_strength[:, :HO, None] - theirs[:, None, :]  # [B, HO, MO]
-		ratio = torch.where(unseen[:, None, :], torch.full_like(ratio, UNSEEN_GUARD_RATIO), ratio)
+		unseen_ratio = torch.where(around[:, None, :] > 0, f.hero_strength[:, :HO, None] - torch.log1p(around)[:, None, :], torch.full_like(ratio, UNSEEN_GUARD_RATIO))  # (MOVE's unseen guard: the worst monster seen around, else UNSEEN_GUARD_RATIO)
+		ratio = torch.where(unseen[:, None, :], unseen_ratio, ratio)
 		sharpness = ft.bounded(self.fight_sharpness, 0.5, 8.0, 4.0, CORRECTION_STEP)
 		live = fights[:, None, :].expand_as(ratio).float()
 		win, loss = ft.win_chance(ratio, sharpness), ft.expected_loss(ratio, live)

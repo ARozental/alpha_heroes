@@ -995,6 +995,14 @@ def expected_loss_measured(ratio, has_enemy):
 # ---- travel_exact (spec TV, the user via e5 2026-11-28 night: a target's value for a hero is one op at every distance) ----
 
 
+TV_OBJECTS = int(os.environ.get("ALPHA_TV_OBJECTS", "") or 1024)  # (travel_exact: the listed objects it prices, the first ones (the list is packed, nearest first: 122 at most on the 36 x 36 maps of 25,000 decisions; a cap of 1,024 costs +3% a forward on the CPU, 8,192 +28%); a fixed shape for Apple's GPU)
+
+
+def tv_objects(x):
+	"""(travel_exact) the inputs travel_exact reads with the object list cut to its first TV_OBJECTS rows."""
+	return {k: (v[:, :TV_OBJECTS] if k.startswith("m_") else v) for k, v in x.items()}
+
+
 def _feature_object_cells(x):
 	"""(travel_exact) each listed object's entrance as a whole-map cell index [B, MO] into tile_*'s L x MAP_TILES^2 (a tile a
 	cell on a map up to MAP_TILES a side, a block_side x block_side block on a bigger one), -1 for none."""
@@ -1010,21 +1018,23 @@ def _feature_zone_guard(x, t):
 	"""(travel_exact) the wandering monster guarding each listed object's entrance [B, MO] as (power, hit points): where the
 	object is OBJECT_GUARDED (its entrance in a monster's zone, VCMI's guardingCreaturePosition), the strongest monster of
 	the whole-map grid (tile_creature at typical counts) in the 3 x 3 cells around it (a monster guards its 8 neighbours);
-	0 elsewhere, and 0 where the flag is set with no monster seen there (the caller's unseen guard)."""
+	0 elsewhere, and 0 where the flag is set with no monster seen there (the caller's unseen guard). Third: the strongest
+	monster seen in the WINDOW x WINDOW cells around the entrance on its level (MOVE's unseen guard, window_worst, anchored
+	at the object), 0 where none."""
 	b = x["tile_creature"].shape[0]
 	creature = x["tile_creature"]
 	count = typical_counts(x["tile_count"], bit(x["tile_flags"], c.TILE_EXACT_COUNT), t) * (creature >= 0)
 	index = vocab_index(creature, c.CREATURE_VOCAB)
 	grids = torch.stack([count * t.fight_value[index], count * t.creature_health[index]], dim=1).reshape(b * L, 2, c.MAP_TILES, c.MAP_TILES)
-	power = F.max_pool2d(grids[:, :1], 3, stride=1, padding=1).reshape(b, L * c.MAP_TILES * c.MAP_TILES)
-	# (the hit points of the strongest one: the pooled power's argmax cell's)
-	cols = F.unfold(grids, 3, padding=1).reshape(b * L, 2, 9, -1)  # [B L, 2, 9, cells]
-	pick = cols[:, 0].argmax(dim=1, keepdim=True)  # [B L, 1, cells]
-	health = cols[:, 1].gather(1, pick).reshape(b, L * c.MAP_TILES * c.MAP_TILES)
+	pooled, where = F.max_pool2d(grids[:, :1], 3, stride=1, padding=1, return_indices=True)  # (where: the strongest one's cell)
+	power = pooled.reshape(b, L * c.MAP_TILES * c.MAP_TILES)
+	health = grids[:, 1].reshape(b * L, -1).gather(1, where.reshape(b * L, -1)).reshape(b, L * c.MAP_TILES * c.MAP_TILES)  # (the hit points of the strongest one)
+	rows = F.max_pool2d(grids[:, :1], (c.WINDOW, 1), stride=1, padding=(c.WINDOW_RADIUS, 0))  # (a max over a square, rows then columns)
+	around = F.max_pool2d(rows, (1, c.WINDOW), stride=1, padding=(0, c.WINDOW_RADIUS)).reshape(b, L * c.MAP_TILES * c.MAP_TILES)
 	cell = _feature_object_cells(x)
 	guarded = bit(x["m_flags"], c.OBJECT_GUARDED) & (cell >= 0)
 	at = cell.clamp(min=0)
-	return power.gather(1, at) * guarded, health.gather(1, at) * guarded
+	return power.gather(1, at) * guarded, health.gather(1, at) * guarded, around.gather(1, at) * guarded
 
 
 def _feature_armed_object(x, armed_power, armed_health):
