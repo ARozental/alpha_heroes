@@ -292,12 +292,13 @@ PRESETS = {
 	"h6cok3ft": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True},  # (arm FT, e5 for the user 2026-11-27 16:13: h6cok3 + far_town, with ALPHA_MAP_SAVE_FIRST and ALPHA_MAP_FAR_TOWN on in its arm; Mac arms tree only)
 	"h6cok3ftg": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True, "far_guard": True},  # (arm LS, e5 for the user 2026-11-28: h6cok3ft + far_guard, with ALPHA_MAP_SAVE_FIRST, ALPHA_MAP_FAR_TOWN and ALPHA_MAP_LAST_SEEN on in its arm; Mac arms tree only)
 	"h6cok3ftgt": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True, "far_guard": True, "far_travel": True},  # (arm LS, e5 for the user 2026-11-28 10:09: h6cok3ftg with far_guard's reach rule + far_travel; ALPHA_MAP_SAVE_FIRST, ALPHA_MAP_FAR_TOWN and ALPHA_MAP_LAST_SEEN on in its arm; Mac arms tree only)
+	"h6cok3ftgtx": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True, "far_guard": True, "far_travel": True, "travel_exact": True},  # (spec TV, e5 for the user 2026-11-28 night: h6cok3ftgt + travel_exact, TRAVEL's area value per hero, object by object as MOVE's tile)
 	"h6cok3ftgtm": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "recruit_idle": True, "spend_pause": True, "hall_wide": True, "hall_delay": True, "opening_order": True, "take_stronger": True, "take_best_only": True, "bring_army": True, "bring_two": True, "pair_plain": True, "bring_fits": True, "leave_behind": True, "first_day_free": True, "main_keeps": True, "plain_frontier_own": True, "loss_linear": True, "town_plan": True, "town_sortie": True, "hall_delay_charge": True, "pause_past_city": True, "hall_save": True, "save_blocks_recruit": True, "capitol_need": True, "save_gate": True, "pause_per_town": True, "hire_danger_free": True, "far_town": True, "far_guard": True, "far_travel": True, "meet_no_night": True},  # (b1 2026-11-28 for e5 12:17: h6cok3ftgt + meet_no_night; Mac arms tree only)
 	"h5g": {"recruit_offer": True, "move_plain_group": True, "fight_group": True, "recruit_same": True, "cast_bias": True, "hall_bonus": True, "charge_linear": True, "force_loss_15": True, "group_table_only": True},  # (h5 + the groups one option in the table only, if other36 picks it)
 }
 FAR_NIGHTS = float(os.environ.get("ALPHA_FAR_NIGHTS", "") or 3.0)  # (far_town, e5 for the user 2026-11-27 16:33 / 17:00: the nights away a far MOVE costs, per turn of the walk: 2 is there and back; 3 the margin the pre-set rule chose, passed by .001)
 TILE_PARTS = ("object", "fight", "explore", "meeting", "discount", "danger_value", "night_own", "night_towns", "pulls", "safety", "entry_terms", "meeting_shift")  # (readings only: tile_features' "tile_parts", the MOVE prior's additive parts)
-SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits", "leave_behind", "first_day_free", "main_keeps", "top_army", "loss_linear", "town_plan", "town_sortie", "capitol_need", "save_gate", "pause_per_town", "hire_danger_free", "fight_measured", "far_town", "far_guard", "far_travel", "meet_no_night")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
+SWITCHES = ("recruit_offer", "move_plain_group", "travel_other_group", "army_group", "fight_group", "recruit_same", "army_return", "cast_bias", "charge_ratio", "charge_net", "hall_bonus", "hall_save", "charge_linear", "force_loss_high", "save_blocks_recruit", "save_recruit_price", "force_loss_convex", "army_return_gate", "force_loss_15", "group_table_only", "recruit_idle", "hall_city_only", "spend_pause", "recruit_take", "pause_hires", "take_stronger", "bring_army", "idle_moves", "hall_delay", "hall_delay_charge", "hall_wide", "bring_two", "town_chain", "opening_order", "pause_past_city", "pause_build_only", "save_past_city", "plain_frontier_own", "plain_frontier_group", "take_best_only", "pair_plain", "bring_fits", "leave_behind", "first_day_free", "main_keeps", "top_army", "loss_linear", "town_plan", "town_sortie", "capitol_need", "save_gate", "pause_per_town", "hire_danger_free", "fight_measured", "far_town", "far_guard", "far_travel", "meet_no_night", "travel_exact")  # (bring_two: e5 2026-11-24 01:50, arm NCG2, Mac arms tree only; the last eleven before it: e5 for the user 2026-11-23 18:1x-21:23, arms A, N, T, N2, G, GI, R and NC; appended, so an older switches buffer pads with off)
 
 
 class CustomFeatures(nn.Module):
@@ -1676,6 +1677,44 @@ class CustomFeatures(nn.Module):
 		best = torch.where(in_area.unsqueeze(1), town.unsqueeze(-1), torch.full_like(town, -1e30).unsqueeze(-1)).amax(dim=2)  # [B, HO, A]
 		return torch.where(best > -1e29, best, value)
 
+	def travel_exact_value(self, x, f, areas):
+		"""(spec TV, switch travel_exact) each hero's TRAVEL area values [B, HO, areas], undiscounted, from the listed objects
+		(m_*) one by one as MOVE's tile prices its object (tile_features): worth (object_gold, the bank table's reward with
+		it, x the class's correction class_gain) x usable by this hero (features._feature_object_usable: MOVE's gate) x P(win)
+		where it is guarded, + the fight's return there, by the same functions and weights as MOVE's: a bank's guards
+		(bank_guards), the wandering monster whose zone holds the entrance (features._feature_zone_guard; flagged with none
+		seen: UNSEEN_GUARD_RATIO, as MOVE's unseen guard), its garrison or revealed guards (a_*). Towns, heroes and monsters
+		add nothing here (B2's take-a-town and far_travel price towns)."""
+		obj, subtype = x["m_object"], x["m_subtype"]
+		kind = ft.object_classes(x)
+		worth = self.object_gold(obj, subtype) * self.gain(self.class_gain)[kind.clamp(min=0)] * (kind >= 0)  # [B, MO]
+		usable = ft._feature_object_usable(x)  # [B, HO, MO]
+		bank_power, bank_health = self.bank_guards(obj, subtype)
+		bank = bank_power > 0
+		zone_power, zone_health = ft._feature_zone_guard(x, self)
+		zone = ft.bit(x["m_flags"], c.OBJECT_GUARDED) & (obj >= 0)
+		unseen = zone & (zone_power <= 0) & ~bank
+		armed_power, armed_health = ft._feature_armed_object(x, f.armed_power, f.armed_health)
+		armed = armed_power > 0
+		fights = bank | zone | armed
+		theirs = torch.maximum(torch.maximum(torch.log1p(bank_power) * bank, torch.log1p(zone_power) * zone), torch.log1p(armed_power) * armed)  # [B, MO]
+		ratio = f.hero_strength[:, :HO, None] - theirs[:, None, :]  # [B, HO, MO]
+		ratio = torch.where(unseen[:, None, :], torch.full_like(ratio, UNSEEN_GUARD_RATIO), ratio)
+		sharpness = ft.bounded(self.fight_sharpness, 0.5, 8.0, 4.0, CORRECTION_STEP)
+		live = fights[:, None, :].expand_as(ratio).float()
+		win, loss = ft.win_chance(ratio, sharpness), ft.expected_loss(ratio, live)
+		if getattr(self, "fight_measured_on", False):  # (a monster's zone: hero-less, as MOVE's monsters; a bank's guards and a garrison as before)
+			heroless = (zone & ~bank & ~armed)[:, None, :]
+			win = torch.where(heroless, ft.win_chance_measured(ratio), win)
+			loss = torch.where(heroless, ft.expected_loss_measured(ratio, live), loss)
+		health = torch.maximum(torch.maximum(bank_health * bank, zone_health * zone), armed_health * armed)  # [B, MO]
+		gained = ft.experience_value(x["h_exp"][:, :HO].clamp(min=0).float()[..., None], health[:, None, :], f.level_gain[:, :HO, None], self)
+		hero = (f.hero_worth[:, :HO] + (HERO_HIRE_COST - self.hero_base) * self.gain(self.hero_value))[..., None]
+		fight = ft.fight_return(win, loss, f.hero_gold[:, :HO, None], hero, gained) * live
+		take = torch.where(fights[:, None, :], win, torch.ones_like(win))
+		values = usable.float() * (worth[:, None, :] * take + fight)
+		return ft._feature_sum_by_area(x, values, areas)
+
 	def travel_prior(self, x, f):
 		"""TRAVEL's prior [B, HO, L * TG^2] as the network reads it and as its logits, and each area's value in gold
 		undiscounted [B, HO, L * TG^2] (model_v2's views; each hero's: B2's take-a-town term): each area's value in gold (its
@@ -1687,10 +1726,13 @@ class CustomFeatures(nn.Module):
 		ours the town's defence with the hero). Of joint7's 18 big heroes killed on the enemy's turn in 12 games against
 		Nullkiller2 (v2728), 16 had ended their day with a TRAVEL, 10 of them out of a town of ours."""
 		contents, hidden = ft.area_contents(x, f.object_counts)
-		value = (contents * self.class_value * self.gain(self.class_gain)).sum(dim=-1) + hidden * self.explore_gold()
+		if getattr(self, "travel_exact_on", False):  # (spec TV: each hero's, object by object as MOVE's tile; the land to reveal as before)
+			value = self.travel_exact_value(x, f, contents.shape[1]) + (hidden * self.explore_gold()).unsqueeze(1)  # [B, HO, A]
+		else:
+			value = (contents * self.class_value * self.gain(self.class_gain)).sum(dim=-1) + hidden * self.explore_gold()
 		# (B2: taking a town not ours while we have none, each hero's by its best chance of winning one in the area)
 		chance = ft.town_take_chance(x, f.hero_strength, f.town_strength, ft.bounded(self.fight_sharpness, 0.5, 8.0, 4.0, CORRECTION_STEP), value.shape[-1])
-		value = value.unsqueeze(1) + f.town_take_gain[:, None, None] * chance  # [B, HO, A]
+		value = (value if value.dim() == 3 else value.unsqueeze(1)) + f.town_take_gain[:, None, None] * chance  # [B, HO, A]
 		days = (x["travel_days"][:, :HO].reshape(value.shape[0], HO, -1).float() / 100).clamp(min=0)  # (-1: not legal, masked)
 		discount = ft.movement_discount(days, ft.bounded(self.travel_exponent, 0.7, 2.0, 1.3, CORRECTION_STEP))
 		home, defend, ferry, _, _ = self.pull_weights()

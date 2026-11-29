@@ -992,6 +992,70 @@ def expected_loss_measured(ratio, has_enemy):
 	return has_enemy * torch.minimum(torch.clamp(cc * torch.exp(-d * ratio), max=1.0), torch.exp(-2 * torch.relu(ratio)))  # (never above the old formula: e5 07:38, an easy fight not priced worse than before)
 
 
+# ---- travel_exact (spec TV, the user via e5 2026-11-28 night: a target's value for a hero is one op at every distance) ----
+
+
+def _feature_object_cells(x):
+	"""(travel_exact) each listed object's entrance as a whole-map cell index [B, MO] into tile_*'s L x MAP_TILES^2 (a tile a
+	cell on a map up to MAP_TILES a side, a block_side x block_side block on a bigger one), -1 for none."""
+	side = block_side(x)[:, None]
+	pos = x["m_pos"]
+	row = torch.div(pos[..., 1].clamp(min=0), side, rounding_mode="floor").clamp(max=c.MAP_TILES - 1)
+	column = torch.div(pos[..., 0].clamp(min=0), side, rounding_mode="floor").clamp(max=c.MAP_TILES - 1)
+	cell = (pos[..., 2].clamp(min=0, max=L - 1) * c.MAP_TILES + row) * c.MAP_TILES + column
+	return torch.where((x["m_object"] >= 0) & (pos[..., 2] >= 0) & (pos[..., 2] < L), cell, torch.full_like(cell, -1))
+
+
+def _feature_zone_guard(x, t):
+	"""(travel_exact) the wandering monster guarding each listed object's entrance [B, MO] as (power, hit points): where the
+	object is OBJECT_GUARDED (its entrance in a monster's zone, VCMI's guardingCreaturePosition), the strongest monster of
+	the whole-map grid (tile_creature at typical counts) in the 3 x 3 cells around it (a monster guards its 8 neighbours);
+	0 elsewhere, and 0 where the flag is set with no monster seen there (the caller's unseen guard)."""
+	b = x["tile_creature"].shape[0]
+	creature = x["tile_creature"]
+	count = typical_counts(x["tile_count"], bit(x["tile_flags"], c.TILE_EXACT_COUNT), t) * (creature >= 0)
+	index = vocab_index(creature, c.CREATURE_VOCAB)
+	grids = torch.stack([count * t.fight_value[index], count * t.creature_health[index]], dim=1).reshape(b * L, 2, c.MAP_TILES, c.MAP_TILES)
+	power = F.max_pool2d(grids[:, :1], 3, stride=1, padding=1).reshape(b, L * c.MAP_TILES * c.MAP_TILES)
+	# (the hit points of the strongest one: the pooled power's argmax cell's)
+	cols = F.unfold(grids, 3, padding=1).reshape(b * L, 2, 9, -1)  # [B L, 2, 9, cells]
+	pick = cols[:, 0].argmax(dim=1, keepdim=True)  # [B L, 1, cells]
+	health = cols[:, 1].gather(1, pick).reshape(b, L * c.MAP_TILES * c.MAP_TILES)
+	cell = _feature_object_cells(x)
+	guarded = bit(x["m_flags"], c.OBJECT_GUARDED) & (cell >= 0)
+	at = cell.clamp(min=0)
+	return power.gather(1, at) * guarded, health.gather(1, at) * guarded
+
+
+def _feature_armed_object(x, armed_power, armed_health):
+	"""(travel_exact) each listed object's garrison or revealed guards (a_*, an armed object on its entrance) [B, MO] as
+	(power, hit points), 0 none; armed_power, armed_health [B, ARMED_OBJECTS] (Features.armed_*)."""
+	on = (x["m_pos"].unsqueeze(2) == x["a_pos"].unsqueeze(1)).all(dim=-1) & x["a_present"].unsqueeze(1) & (x["m_object"] >= 0).unsqueeze(2)  # [B, MO, A]
+	return (on.float() * armed_power.unsqueeze(1)).amax(dim=-1), (on.float() * armed_health.unsqueeze(1)).amax(dim=-1)
+
+
+def _feature_object_usable(x):
+	"""(travel_exact) [B, HO, MO]: hero slot h may take listed object o, MOVE's gate from the list: an object's entrance,
+	not a hero, a wandering monster or a town (towns: B2's take-a-town and far_travel), not ours, not visited by us, not
+	visited by hero h (bit h of m_visitors) and not empty for it (bit h of m_empty, B1b's), for a hero in the slot."""
+	obj = x["m_object"]
+	base = (obj >= 0) & (obj != OBJ_HERO) & (obj != OBJ_MONSTER) & (obj != OBJ_TOWN) & (x["m_owner"] != c.OWNER_SELF) & ~bit(x["m_flags"], c.OBJECT_VISITED_BY_PLAYER)
+	powers = 2 ** torch.arange(HO, device=obj.device, dtype=x["m_visitors"].dtype)
+	of_hero = lambda mask: torch.remainder(torch.div(mask.unsqueeze(1), powers[None, :, None], rounding_mode="floor"), 2) == 1  # noqa: E731 ([B, HO, MO])
+	return base.unsqueeze(1) & ~of_hero(x["m_visitors"]) & ~of_hero(x["m_empty"]) & x["h_present"][:, :HO].unsqueeze(-1)
+
+
+def _feature_sum_by_area(x, values, areas):
+	"""(travel_exact) values [B, HO, MO] summed into the listed objects' TRAVEL areas [B, HO, areas] (a hero a row: a 2-D
+	index_add, town_take_chance's reason)."""
+	b = values.shape[0]
+	index = area_index(x, x["m_pos"])
+	index = torch.where((index >= 0) & (x["m_object"] >= 0), index, torch.full_like(index, areas)).repeat_interleave(HO, dim=0)  # [B HO, MO]
+	flat = (index + torch.arange(b * HO, device=index.device)[:, None] * (areas + 1)).reshape(-1)
+	out = values.new_zeros(b * HO * (areas + 1)).index_add(0, flat, values.reshape(-1))
+	return out.reshape(b * HO, areas + 1)[:, :areas].reshape(b, HO, areas)
+
+
 def town_take_chance(x, hero_strength, town_strength, sharpness, areas):
 	"""B2's take-a-town chance [B, HO, areas] (e5's (a), 2026-11-13): for each hero of ours and each TRAVEL area, its
 	best P(win) (win_chance at MOVE's fight sharpness) over the towns not ours there, each at its strength as MOVE's fight
