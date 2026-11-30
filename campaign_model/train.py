@@ -39,7 +39,7 @@ import torch.nn.functional as F
 
 from battle_model import play as battle_play
 from battle_model.inference import InferenceServer
-from battle_model.device import memory_line, note_memory
+from battle_model.device import memory_line, note_memory, release_mps
 from battle_model.optim import clip_gradients, moments_by_name, signal_fraction
 
 from . import constants as c
@@ -3010,7 +3010,9 @@ def ppo_update(
 	sync_timers = want > _TIMER_SYNC_UPDATES and torch.cuda.is_available()
 	_TIMER_SYNC_UPDATES += int(sync_timers)
 
-	mac_peaks = {}  # (e5 2026-11-30, a reading on the Mac: each part's highest footprint and GPU memory over its ends)
+	mac_peaks = {}  # (e5 2026-11-30, a reading on the Mac: each part's highest footprint and GPU memory, sampled)
+	release_mps(device)  # (what the critic's day-start pass left cached, as the card's before the policy's update)
+	note_memory(mac_peaks, None)
 
 	def tick(name, since):
 		if sync_timers:
@@ -3296,6 +3298,7 @@ def ppo_update(
 			gc.collect()
 			torch.cuda.empty_cache()
 			print(f"campaign: the prepass critic graph: {c_graph_reads} chunks replayed, {c_graph_fallbacks} fallbacks to eager; its pool released: reserved {held:.2f} -> {torch.cuda.memory_reserved(device) / 2**30:.2f} GiB", flush=True)
+		release_mps(device)  # (the prepass's blocks, before the steps)
 		clock["prepass"] = time.perf_counter() - prepass_started
 	t_mid = time.perf_counter()  # (e5 17:03: the stretch between the prepass and the steps, timed in three parts)
 	masked = lambda x, valid: ((x * valid).sum(dim=0) / valid.sum(dim=0).clamp(min=1)).sum()
@@ -3703,6 +3706,7 @@ def ppo_update(
 	by_game = bool(getattr(config, "batch_by_game", False)) and streams is not None  # (the user, 2026-11-24: no game in more than one backprop)
 	micro_rows = size // max(1, config.micro_batches)
 	group_stats = None
+	release_mps(device)  # (the probes' blocks, before the steps)
 	t_mid = tick("mid_order", t_mid)  # (the advantage head's rows, the noise and split probes, the groups' order)
 	for pass_number in range(1, (1 if by_game else config.passes) + 1):
 		t_pass = time.perf_counter()
@@ -3980,7 +3984,7 @@ def ppo_update(
 	predicted, actual = predicted - prior.cpu().numpy()[:, None], actual - prior.cpu().numpy()[:, None]
 	metrics = {key: value / max(steps, 1) for key, value in totals.items()}
 	if mac_peaks:
-		print("campaign update memory on the Mac (GB, each part's highest over its ends: footprint/GPU live/GPU held): " + memory_line(mac_peaks), flush=True)
+		print("campaign update memory on the Mac (GB, each part's highest, sampled: footprint/GPU live/GPU held): " + memory_line(mac_peaks), flush=True)
 	metrics.update(
 		steps=steps,
 		stopped=stopped,

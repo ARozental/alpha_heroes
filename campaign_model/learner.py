@@ -3629,7 +3629,8 @@ class CampaignLearner:
 
 		slept = [("taken", 0.0)]  # (config.critic_pace: the pacer's sleep total at each mark, the stages' sleeps apart)
 
-		mac_peaks = {}  # (e5 2026-11-30, a reading on the Mac: each stage's footprint and GPU memory at its end)
+		mac_peaks = {}  # (e5 2026-11-30, a reading on the Mac: each stage's highest footprint and GPU memory, sampled)
+		note_memory(mac_peaks, None)
 
 		def mark(stage):
 			note_memory(mac_peaks, stage)
@@ -3699,7 +3700,7 @@ class CampaignLearner:
 		if all(value == value for _, value in memory):
 			print("campaign critic memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
 		if mac_peaks:
-			print("campaign critic memory on the Mac (GB at each stage's end: footprint/GPU live/GPU held): " + memory_line(mac_peaks), flush=True)
+			print("campaign critic memory on the Mac (GB, each stage's highest, sampled: footprint/GPU live/GPU held): " + memory_line(mac_peaks), flush=True)
 		if any(value == value for _, value in pins):
 			print("campaign critic pinned host (GB): " + "  ".join(f"{stage} {value:.2f}" for stage, value in pins), flush=True)
 		print(f"campaign critic update {self.version}: {n_groups} game-days, {metrics.get('critic_rows_pool', 0)} rows, {metrics.get('critic_steps_pool', 0)} steps, {seconds:.0f} s", flush=True)

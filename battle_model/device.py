@@ -8,6 +8,8 @@ import contextlib
 import functools
 import os
 import sys
+import threading
+import time
 
 import torch
 
@@ -129,17 +131,63 @@ def footprint_gb(pid=None):
 	return info[9] / 2**30
 
 
+_HIGHS = [0.0, 0.0, 0.0]  # (the sampler's: the highest footprint, GPU live and GPU held since the last note_memory)
+_SAMPLER = []  # (its one thread, once started)
+SAMPLE_SECONDS = 0.05
+
+
+def _memory_now():
+	"""(footprint, the GPU's live tensors, the GPU's held memory) of this process in GB."""
+	mps = torch.backends.mps.is_available()
+	return (footprint_gb() or 0.0, torch.mps.current_allocated_memory() / 2**30 if mps else 0.0, torch.mps.driver_allocated_memory() / 2**30 if mps else 0.0)
+
+
+def _sample_memory():
+	"""The sampler's loop: _HIGHS raised to what the process holds, every SAMPLE_SECONDS. torch.mps keeps no peak of its
+	own, and a part's end is after its tensors are let go (e5 2026-11-30: 0.3 GB live at every part's end beside 4.4 to
+	6.5 GB held; what was live inside a part was not read)."""
+	while True:
+		try:
+			with autorelease_pool():
+				now = _memory_now()
+			for index in range(3):
+				if now[index] > _HIGHS[index]:
+					_HIGHS[index] = now[index]
+		except Exception:  # noqa: BLE001
+			pass
+		time.sleep(SAMPLE_SECONDS)
+
+
+def _start_sampler():
+	if not _SAMPLER:
+		_SAMPLER.append(threading.Thread(target=_sample_memory, name="memory-sampler", daemon=True))
+		_SAMPLER[0].start()
+
+
 def note_memory(peaks, name):
-	"""On macOS, peaks[name] = the highest (footprint, the GPU's live tensors, the GPU's held memory) in GB over the
-	calls with this name; nothing elsewhere. A reading for the update's memory line (memory_line), never an error."""
+	"""On macOS, peaks[name] = the highest (footprint, the GPU's live tensors, the GPU's held memory) in GB since the
+	note before this one (sampled every SAMPLE_SECONDS by a thread started at the first note, and read here), kept as
+	the highest over the calls with this name; name None: the sampler's highs dropped, nothing kept (an update's
+	start). Nothing off macOS. A reading for the update's memory line (memory_line), never an error."""
 	if _LIBPROC is None:
 		return
 	try:
-		mps = torch.backends.mps.is_available()
-		now = (footprint_gb() or 0.0, torch.mps.current_allocated_memory() / 2**30 if mps else 0.0, torch.mps.driver_allocated_memory() / 2**30 if mps else 0.0)
-		peaks[name] = tuple(max(a, b) for a, b in zip(peaks.get(name, (0.0, 0.0, 0.0)), now))
+		_start_sampler()
+		now = tuple(max(a, b) for a, b in zip(_memory_now(), _HIGHS))
+		_HIGHS[:] = [0.0, 0.0, 0.0]
+		if name is not None:
+			peaks[name] = tuple(max(a, b) for a, b in zip(peaks.get(name, (0.0, 0.0, 0.0)), now))
 	except Exception:  # noqa: BLE001
 		pass
+
+
+def release_mps(device):
+	"""On Apple's GPU: the allocator's cached blocks given back, at a hand-over between an update's parts. The card's
+	are at the same places (torch.cuda.empty_cache: before the policy's update, after its prepass, after its probes);
+	Apple's were not, and the policy's steps ran beside 4.4 to 6.5 GB held with 0.3 GB live at every part's end
+	(e5 2026-11-30, the update's memory line). Nothing on another device."""
+	if getattr(device, "type", None) == "mps":
+		torch.mps.empty_cache()
 
 
 def memory_line(peaks):
