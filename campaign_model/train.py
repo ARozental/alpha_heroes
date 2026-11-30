@@ -2336,7 +2336,7 @@ def gap_readings(d_share, d_grow, daily_real, value_daily_logit, growth_daily_lo
 	share change at the same weights): the self-play check."""
 	from .belly import belly_weights
 
-	to = lambda t: t.detach().double().cpu().numpy()  # noqa: E731
+	to = lambda t: t.detach().cpu().double().numpy()  # noqa: E731 (to the CPU first: Apple's GPU has no float64, and this reading failed on every update of the Mac's run, e5 2026-11-30)
 	dg, ds = to(d_grow), to(d_share)
 	real_g = np.clip(np.asarray(daily_real[1], dtype=np.float64) - to(log_phi)[:, None], -GROWTH_CAP, GROWTH_CAP)
 	fc_g = 1 / (1 + np.exp(-to(growth_daily_logit))) * 2 * GROWTH_CAP - GROWTH_CAP
