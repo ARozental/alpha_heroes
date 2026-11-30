@@ -42,7 +42,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from battle_model import play as battle_play
-from battle_model.device import use_fused
+from battle_model.device import autorelease_pool, use_fused
 from battle_model.optim import calibrated_clips, clip_settings, stale_clips
 from battle_model.inference import InferenceServer
 from battle_model.supply import trim_memory
@@ -1360,7 +1360,8 @@ class CampaignLearner:
 		of the wall time and releases its cached GPU memory, for another job's compute and memory. Never the run's end."""
 		self._step_started = time.monotonic()
 		self.gpu_mode = gpu_mode()
-		done = CampaignLearner._step(self, epoch)  # (through the class: the tests drive step() with a SimpleNamespace for self)
+		with autorelease_pool():  # (e5 2026-11-30: the Mac's driver objects autoreleased during an update, let go at its end; battle_model.device)
+			done = CampaignLearner._step(self, epoch)  # (through the class: the tests drive step() with a SimpleNamespace for self)
 		if done:
 			now = time.monotonic()
 			self._last_update_end = now

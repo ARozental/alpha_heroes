@@ -4,8 +4,10 @@ torch.tensor(values, device=...) or a CPU tensor's .to(device) inside a forward 
 GPU such a copy waits for every kernel queued before it: 21 of them were three quarters of a battle training step's
 time (2026-10-29: a step of 256 decisions 508 -> 376 ms with them made once).
 """
+import contextlib
 import functools
 import os
+import sys
 
 import torch
 
@@ -55,3 +57,41 @@ def sync(device):
 		torch.mps.synchronize()
 	elif device.type == "cuda":
 		torch.cuda.synchronize()
+
+
+def _objc_pool():
+	"""libobjc's (objc_autoreleasePoolPush, objc_autoreleasePoolPop) on macOS, else None."""
+	if sys.platform != "darwin":
+		return None
+	try:
+		import ctypes
+
+		lib = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+		lib.objc_autoreleasePoolPush.restype = ctypes.c_void_p
+		lib.objc_autoreleasePoolPop.argtypes = [ctypes.c_void_p]
+		lib.objc_autoreleasePoolPop.restype = None
+		return lib.objc_autoreleasePoolPush, lib.objc_autoreleasePoolPop
+	except Exception:  # noqa: BLE001 (no pool: as before)
+		return None
+
+
+_OBJC_POOL = _objc_pool()
+
+
+@contextlib.contextmanager
+def autorelease_pool():
+	"""An Objective-C autorelease pool around the block, on macOS; nothing elsewhere. Apple's GPU driver hands PyTorch
+	command buffers and compute encoders that are autoreleased, and a Python thread has no run loop to drain its pool:
+	they stay until the thread ends. The Mac trainer, 9 h up, held 15,340,221 AGXG16XFamilyComputeContext (2.45 GB),
+	83,139 command buffers and 38,823 pages of pool content on its main thread (e5 2026-11-30, `heap -s`; the campaign
+	model's forward on a living thread leaves 3 to 4 a batch, none inside a pool: b1_work/e5_readings/mac_run/
+	mps_leak_model.py). PyTorch keeps its own references to what it still uses, so the pop frees only the leftovers.
+	Pushed and popped on the calling thread; a pool is its thread's."""
+	if _OBJC_POOL is None:
+		yield
+		return
+	token = _OBJC_POOL[0]()
+	try:
+		yield
+	finally:
+		_OBJC_POOL[1](token)
