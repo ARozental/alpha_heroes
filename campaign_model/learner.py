@@ -42,7 +42,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from battle_model import play as battle_play
-from battle_model.device import autorelease_pool, use_fused
+from battle_model.device import autorelease_pool, memory_line, note_memory, use_fused
 from battle_model.optim import calibrated_clips, clip_settings, stale_clips
 from battle_model.inference import InferenceServer
 from battle_model.supply import trim_memory
@@ -1362,6 +1362,11 @@ class CampaignLearner:
 		self.gpu_mode = gpu_mode()
 		with autorelease_pool():  # (e5 2026-11-30: the Mac's driver objects autoreleased during an update, let go at its end; battle_model.device)
 			done = CampaignLearner._step(self, epoch)  # (through the class: the tests drive step() with a SimpleNamespace for self)
+			if done and getattr(getattr(self, "device", None), "type", None) == "mps":
+				# (e5 2026-11-30: the trainer held 3.3 GB of GPU memory from an update's end to the next one's start, about
+				# half of each cycle, against 0.2 GB before its first update; the cached blocks among it are let go here,
+				# as after the policy's steps, and the next update takes its blocks again)
+				torch.mps.empty_cache()
 		if done:
 			now = time.monotonic()
 			self._last_update_end = now
@@ -3624,7 +3629,10 @@ class CampaignLearner:
 
 		slept = [("taken", 0.0)]  # (config.critic_pace: the pacer's sleep total at each mark, the stages' sleeps apart)
 
+		mac_peaks = {}  # (e5 2026-11-30, a reading on the Mac: each stage's footprint and GPU memory at its end)
+
 		def mark(stage):
+			note_memory(mac_peaks, stage)
 			memory.append((stage, rss_gb()))
 			pins.append((stage, pinned_gb()))
 			clock.append((stage, time.time()))
@@ -3690,6 +3698,8 @@ class CampaignLearner:
 		pins.append(("trimmed", pinned_gb()))
 		if all(value == value for _, value in memory):
 			print("campaign critic memory (GB, this process): " + "  ".join(f"{stage} {value:.1f}" for stage, value in memory), flush=True)
+		if mac_peaks:
+			print("campaign critic memory on the Mac (GB at each stage's end: footprint/GPU live/GPU held): " + memory_line(mac_peaks), flush=True)
 		if any(value == value for _, value in pins):
 			print("campaign critic pinned host (GB): " + "  ".join(f"{stage} {value:.2f}" for stage, value in pins), flush=True)
 		print(f"campaign critic update {self.version}: {n_groups} game-days, {metrics.get('critic_rows_pool', 0)} rows, {metrics.get('critic_steps_pool', 0)} steps, {seconds:.0f} s", flush=True)
@@ -5013,13 +5023,18 @@ def unspool(games):
 
 
 def rss_gb():
-	"""This process's resident memory (GB) on Linux, else nan: the update's stages are logged with it (2026-10-30: the
-	PC's main process grew 7 GB in 20 s around an update, and the memory guard stopped the run)."""
+	"""This process's resident memory (GB) on Linux; on macOS its physical footprint (battle_model.device.footprint_gb,
+	e5 2026-11-30: the stage lines printed nothing on the Mac's run, and the Mac's budget is counted in footprint); else
+	nan: the update's stages are logged with it (2026-10-30: the PC's main process grew 7 GB in 20 s around an update,
+	and the memory guard stopped the run)."""
 	try:
 		with open("/proc/self/status") as status:
 			return next(int(line.split()[1]) for line in status if line.startswith("VmRSS:")) / 2**20
 	except (OSError, StopIteration):
-		return float("nan")
+		from battle_model.device import footprint_gb
+
+		value = footprint_gb()
+		return float("nan") if value is None else value
 
 
 def pinned_gb():

@@ -95,3 +95,53 @@ def autorelease_pool():
 		yield
 	finally:
 		_OBJC_POOL[1](token)
+
+
+def _libproc():
+	"""libproc's proc_pid_rusage on macOS, else None."""
+	if sys.platform != "darwin":
+		return None
+	try:
+		import ctypes
+
+		call = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage
+		call.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+		call.restype = ctypes.c_int
+		return call, ctypes
+	except Exception:  # noqa: BLE001 (no reading: as before)
+		return None
+
+
+_LIBPROC = _libproc()
+
+
+def footprint_gb(pid=None):
+	"""A process's physical footprint in GB on macOS (this process's by default), None elsewhere or when it cannot be
+	read: Activity Monitor's Memory, the GPU's share and the compressed pages included (rusage_info_v0's
+	ri_phys_footprint: the eighth 64-bit field after the 16-byte uuid). The Mac's budget is counted in it (e5
+	2026-11-30: the resident size leaves the GPU's memory out)."""
+	if _LIBPROC is None:
+		return None
+	call, ctypes = _LIBPROC
+	info = (ctypes.c_uint64 * 64)()  # (v0 is 12 words; room to spare)
+	if call(os.getpid() if pid is None else int(pid), 0, ctypes.byref(info)) != 0:
+		return None
+	return info[9] / 2**30
+
+
+def note_memory(peaks, name):
+	"""On macOS, peaks[name] = the highest (footprint, the GPU's live tensors, the GPU's held memory) in GB over the
+	calls with this name; nothing elsewhere. A reading for the update's memory line (memory_line), never an error."""
+	if _LIBPROC is None:
+		return
+	try:
+		mps = torch.backends.mps.is_available()
+		now = (footprint_gb() or 0.0, torch.mps.current_allocated_memory() / 2**30 if mps else 0.0, torch.mps.driver_allocated_memory() / 2**30 if mps else 0.0)
+		peaks[name] = tuple(max(a, b) for a, b in zip(peaks.get(name, (0.0, 0.0, 0.0)), now))
+	except Exception:  # noqa: BLE001
+		pass
+
+
+def memory_line(peaks):
+	"""'name footprint/live/held ...' of note_memory's peaks, in the order noted."""
+	return "  ".join(f"{name} {a:.1f}/{b:.1f}/{c:.1f}" for name, (a, b, c) in peaks.items())

@@ -39,6 +39,7 @@ import torch.nn.functional as F
 
 from battle_model import play as battle_play
 from battle_model.inference import InferenceServer
+from battle_model.device import memory_line, note_memory
 from battle_model.optim import clip_gradients, moments_by_name, signal_fraction
 
 from . import constants as c
@@ -3009,11 +3010,14 @@ def ppo_update(
 	sync_timers = want > _TIMER_SYNC_UPDATES and torch.cuda.is_available()
 	_TIMER_SYNC_UPDATES += int(sync_timers)
 
+	mac_peaks = {}  # (e5 2026-11-30, a reading on the Mac: each part's highest footprint and GPU memory over its ends)
+
 	def tick(name, since):
 		if sync_timers:
 			torch.cuda.synchronize()
 		now = time.perf_counter()
 		timers[name] += now - since
+		note_memory(mac_peaks, name)
 		return now  # where the update's time goes (logged: the PC's step ran at half the GPU's pace, 2026-10-30)
 	# The foresight's labels (foresight.game_labels, v2), each decision's row: its loss joins the minibatch's, a share
 	# per micro-batch as the others'; the shared layers' gradient from it against the PPO losses', on the first one
@@ -3975,6 +3979,8 @@ def ppo_update(
 	actual = np.asarray(targets if labels is None else labels, dtype=np.float32)
 	predicted, actual = predicted - prior.cpu().numpy()[:, None], actual - prior.cpu().numpy()[:, None]
 	metrics = {key: value / max(steps, 1) for key, value in totals.items()}
+	if mac_peaks:
+		print("campaign update memory on the Mac (GB, each part's highest over its ends: footprint/GPU live/GPU held): " + memory_line(mac_peaks), flush=True)
 	metrics.update(
 		steps=steps,
 		stopped=stopped,
