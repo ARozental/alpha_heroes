@@ -1222,6 +1222,23 @@ NKP_PREPASS = 8  # nk_predict's fit (config.nk_predict_weight): read on the prep
 
 CRITIC_SPLIT_GAMES = os.environ.get("ALPHA_CRITIC_SPLIT_GAMES", "") == "1"  # (the Mac's, e5 2026-11-28: a whole-games step's chunk never above critic_batch rows; a 220-row game with its gradient did not fit Apple's GPU at 5.3 GB. Unset: a game alone may be a larger chunk, as before)
 MPS_EMPTY_EACH_CHUNK = os.environ.get("ALPHA_MPS_EMPTY_EACH_CHUNK", "") == "1" and torch.backends.mps.is_available()  # (the Mac's, e5 2026-11-28 14:52: a critic take of 47 games (104 chunks) ran out at 6.0 GB where 31 games (79 chunks) fit: the cache grew with the chunks' sizes. Unset: nothing)
+MPS_RELEASE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime", "mps_release")
+
+
+def mps_release_every(path=None):
+	"""(the Mac's, e5 2026-11-30) (N, M) from the file's two numbers: Apple's GPU cache given back after every N chunks
+	of the policy's prepass and every M micro-batches of its steps; 0: never there, and (0, 0) when the file is missing
+	or unreadable. v2193: the prepass held 4.8 GB with at most 1.5 GB live, the steps 4.5 GB with at most 3.0 GB live
+	(every chunk and micro-batch its own shape, a block kept for each). Read at each update's start, so a size is tried
+	without a restart (a restart drops our games in flight)."""
+	try:
+		with open(path or MPS_RELEASE_FILE) as file:
+			pre, step = (max(0, int(v)) for v in file.read().split()[:2])
+		return pre, step
+	except Exception:  # noqa: BLE001
+		return 0, 0
+
+
 CRITIC_OOM_FLOOR = 64  # the critic's steps halve on running out of the GPU's memory down to this many rows
 CRITIC_PREPASS_CHUNKS = 2  # (was 4: 512 rows a call asked one 6.3-6.5 GiB block, more than the card had free beside the step graph's pool from each process's second update, joint9 v13 x8, 2026-11-18; 256 rows ~3.3 GiB, halved on running out: critic_states) # the prepass's chunks the critic's trunk takes at once (eager: its cost was its launches, 3x the policy's prepass at 128 rows a call, joint9's first updates)
 
@@ -3012,6 +3029,8 @@ def ppo_update(
 
 	mac_peaks = {}  # (e5 2026-11-30, a reading on the Mac: each part's highest footprint and GPU memory, sampled)
 	release_mps(device)  # (what the critic's day-start pass left cached, as the card's before the policy's update)
+	release_pre, release_step = mps_release_every() if device.type == "mps" else (0, 0)
+	pre_chunks = 0
 	note_memory(mac_peaks, None)
 
 	def tick(name, since):
@@ -3215,6 +3234,9 @@ def ppo_update(
 		t_ = prepass_started
 		for rows, raw, heroes in _prefetched(chunks, decode, device, fed, config.decode_threads, measure=heroes_in if window_balance else batch_heroes):
 			t_ = tick("pre_decode", t_)
+			pre_chunks += 1
+			if release_pre and pre_chunks % release_pre == 0:
+				torch.mps.empty_cache()
 			if window_balance:  # (each row's windows, kept for the passes; the chunk's total as before)
 				row_windows[rows] = heroes
 				heroes = int(np.asarray(heroes).sum())
@@ -3909,6 +3931,8 @@ def ppo_update(
 					nkp_rows += max(1, len(part) // NKP_ROWS)
 					clock["nkp"] += time.perf_counter() - mark
 				micro_count += 1
+				if release_step and micro_count % release_step == 0:
+					torch.mps.empty_cache()
 				t_ = tick("post_micro", t_)
 			t_ = time.perf_counter()
 			mark = time.perf_counter()
@@ -3984,7 +4008,7 @@ def ppo_update(
 	predicted, actual = predicted - prior.cpu().numpy()[:, None], actual - prior.cpu().numpy()[:, None]
 	metrics = {key: value / max(steps, 1) for key, value in totals.items()}
 	if mac_peaks:
-		print("campaign update memory on the Mac (GB, each part's highest, sampled: footprint/GPU live/GPU held): " + memory_line(mac_peaks), flush=True)
+		print(f"campaign update memory on the Mac (GB, each part's highest, sampled: footprint/GPU live/GPU held; the cache given back every {release_pre} prepass chunks and {release_step} micro-batches, 0 never): " + memory_line(mac_peaks), flush=True)
 	metrics.update(
 		steps=steps,
 		stopped=stopped,
